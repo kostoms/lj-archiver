@@ -917,8 +917,25 @@ async def run(args):
         return 0 if failed_count == 0 else 1
 
 # -------------------- CLI --------------------
-def main():
-    """CLI entry point."""
+def build_parser() -> argparse.ArgumentParser:
+    """Build the CLI argument parser.
+
+    Environment variables are read here, at call time (not captured at
+    import time via the module-level ``DEFAULT_*`` constants), so callers
+    and tests can monkeypatch the environment before building the parser.
+    """
+    start_year = int(os.getenv("LJ_START_YEAR", "2000"))
+    end_year = int(os.getenv("LJ_END_YEAR", "2100"))
+    output = os.getenv("LJ_ARCHIVE_DIR", "archive")
+    enable_pdf = os.getenv("LJ_ENABLE_PDF", "1") == "1"
+    enable_md = os.getenv("LJ_ENABLE_MD", "1") == "1"
+    enable_epub = os.getenv("LJ_ENABLE_EPUB", "0") == "1"
+    enable_warc = os.getenv("LJ_ENABLE_WARC", "0") == "1"
+    enable_pdf_a = os.getenv("LJ_ENABLE_PDF_A", "0") == "1"
+    read_only = os.getenv("LJ_READ_ONLY", "0") == "1"
+    headless = os.getenv("LJ_HEADLESS", "1") == "1"
+    verbose = os.getenv("LJ_VERBOSE", "0") == "1"
+
     parser = argparse.ArgumentParser(
         description="LiveJournal Archiver - Archive your LJ posts with comments",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -965,33 +982,39 @@ Environment Variables:
                        help="LiveJournal password (or set LJ_PASSWORD env var)")
     
     # Optional arguments
-    parser.add_argument("--start-year", type=int, default=DEFAULT_START_YEAR,
-                       help=f"Start year (default: {DEFAULT_START_YEAR})")
-    parser.add_argument("--end-year", type=int, default=DEFAULT_END_YEAR,
-                       help=f"End year (default: {DEFAULT_END_YEAR})")
-    parser.add_argument("--output", default=str(DEFAULT_BASE_DIR),
-                       help=f"Output directory (default: {DEFAULT_BASE_DIR})")
-    
+    parser.add_argument("--start-year", type=int, default=start_year,
+                       help=f"Start year (default: {start_year})")
+    parser.add_argument("--end-year", type=int, default=end_year,
+                       help=f"End year (default: {end_year})")
+    parser.add_argument("--output", default=output,
+                       help=f"Output directory (default: {output})")
+
     # Format options
-    parser.add_argument("--pdf", action="store_true", default=DEFAULT_ENABLE_PDF,
+    parser.add_argument("--pdf", action=argparse.BooleanOptionalAction, default=enable_pdf,
                        help="Generate PDF files")
-    parser.add_argument("--md", action="store_true", default=DEFAULT_ENABLE_MD,
+    parser.add_argument("--md", action=argparse.BooleanOptionalAction, default=enable_md,
                        help="Generate Markdown files")
-    parser.add_argument("--epub", action="store_true", default=DEFAULT_ENABLE_EPUB,
+    parser.add_argument("--epub", action=argparse.BooleanOptionalAction, default=enable_epub,
                        help="Generate EPUB book (requires ebooklib)")
-    parser.add_argument("--warc", action="store_true", default=DEFAULT_ENABLE_WARC,
+    parser.add_argument("--warc", action=argparse.BooleanOptionalAction, default=enable_warc,
                        help="Save WARC archives")
-    parser.add_argument("--pdfa", action="store_true", default=DEFAULT_ENABLE_PDF_A,
+    parser.add_argument("--pdfa", action=argparse.BooleanOptionalAction, default=enable_pdf_a,
                        help="Convert PDFs to PDF/A format (requires Ghostscript)")
-    
+
     # Mode options
-    parser.add_argument("--read-only", action="store_true", default=DEFAULT_READ_ONLY,
+    parser.add_argument("--read-only", action=argparse.BooleanOptionalAction, default=read_only,
                        help="Check existing archives without downloading")
-    parser.add_argument("--headless", action="store_true", default=DEFAULT_HEADLESS,
-                       help=f"Run browser in headless mode (default: {DEFAULT_HEADLESS})")
-    parser.add_argument("--verbose", action="store_true", default=DEFAULT_VERBOSE,
+    parser.add_argument("--headless", action=argparse.BooleanOptionalAction, default=headless,
+                       help=f"Run browser in headless mode (default: {headless})")
+    parser.add_argument("--verbose", action=argparse.BooleanOptionalAction, default=verbose,
                        help="Enable verbose logging")
-    
+
+    return parser
+
+
+def main():
+    """CLI entry point."""
+    parser = build_parser()
     args = parser.parse_args()
     
     # Validate required arguments
