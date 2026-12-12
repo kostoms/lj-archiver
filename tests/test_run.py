@@ -289,6 +289,27 @@ def test_run_missing_epub_entry_file_returns_1_and_builds_rest(
     assert captured["data"] == [good_entry]
 
 
+def test_run_saves_checkpoint_periodically(tmp_path, monkeypatch):
+    posts = [
+        _post(f"https://alice.livejournal.com/2020/01/{i:02d}/{i}.html")
+        for i in range(1, 26)
+    ]
+    results = {p["url"]: True for p in posts}
+    _setup_with_posts(tmp_path, monkeypatch, posts, results)
+    saves = {"n": 0}
+    real_save = lj_archiver.save_checkpoint
+
+    def counting_save(base_dir, checkpoint):
+        saves["n"] += 1
+        return real_save(base_dir, checkpoint)
+
+    monkeypatch.setattr(lj_archiver, "save_checkpoint", counting_save)
+    assert asyncio.run(lj_archiver.run(_make_args(tmp_path))) == 0
+    # Meta matches (no collect save) and load/migration never saves:
+    # posts 10 and 20 plus the final save.
+    assert saves["n"] == 3
+
+
 def test_run_collection_failure_returns_1(tmp_path, monkeypatch):
     _setup(tmp_path, monkeypatch, True)
 

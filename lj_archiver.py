@@ -1391,12 +1391,21 @@ async def run(args):
                     failed_count += 1
                 
                 pbar.update(1)
-                save_checkpoint(base_dir, checkpoint)
-                
+                # Periodic saves: EPUB entry files are durable per
+                # post and refs are tiny, so checkpoint serialization
+                # every post is wasted work. A crash loses at most
+                # CHECKPOINT_SAVE_EVERY - 1 ref registrations; those
+                # posts simply redo idempotently on the next run.
+                if idx % CHECKPOINT_SAVE_EVERY == 0:
+                    save_checkpoint(base_dir, checkpoint)
+
                 # Rate limiting
                 if idx < total:
                     await asyncio.sleep(DEFAULT_RATE_LIMIT)
-            
+
+            # Final save so a completed run persists all progress.
+            save_checkpoint(base_dir, checkpoint)
+
             # With no posts, archive_post never runs: still verify the
             # EPUB book file itself in read-only mode.
             if args.read_only and args.epub and total == 0 and not epub_path.exists():
