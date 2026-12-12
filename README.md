@@ -106,30 +106,30 @@ python lj_archiver.py
 
 ## Archive Structure
 
-Files are named `{date}_{time}.{sanitized_title}.{ext}`, e.g. `2005-03-15_14-30.My_First_Post.pdf`.
+Files are named `{date}_{time}.{sanitized_title}.{post_id}.{ext}`, e.g. `2005-03-15_14-30.My_First_Post.123456789.pdf`. The `post_id` is the numeric LiveJournal ID from the post URL (unique within your journal), so two posts that share a date, minute and sanitized title can never overwrite each other. A post whose URL carries no ID keeps the plain name — with a synthetic `.n1`/`.n2` suffix only if another such post would otherwise collide. One output directory belongs to one journal: `checkpoint.json` records its owner username, and the program refuses to run on a directory made for a different `--username`.
 
 ```
 archive/
 ├── pdf/
 │   ├── 2005/
-│   │   ├── 2005-03-15_14-30.My_First_Post.pdf
-│   │   └── 2005-03-20_09-15.Another_Post.pdf
+│   │   ├── 2005-03-15_14-30.My_First_Post.123456789.pdf
+│   │   └── 2005-03-20_09-15.Another_Post.123456790.pdf
 │   └── 2006/
-│       └── 2006-01-01_00-05.New_Year_Post.pdf
+│       └── 2006-01-01_00-05.New_Year_Post.123456791.pdf
 ├── pdfa/        # only when --pdfa is enabled
 │   └── 2005/
-│       └── 2005-03-15_14-30.My_First_Post.pdf
+│       └── 2005-03-15_14-30.My_First_Post.123456789.pdf
 ├── md/
 │   ├── 2005/
-│   │   ├── 2005-03-15_14-30.My_First_Post.md
-│   │   └── 2005-03-15_14-30.My_First_Post/
+│   │   ├── 2005-03-15_14-30.My_First_Post.123456789.md
+│   │   └── 2005-03-15_14-30.My_First_Post.123456789/
 │   │       └── images/
 │   │           ├── 2005-03-15-1.jpg
 │   │           └── 2005-03-15-2.png
 │   └── 2006/
 ├── warc/        # WARC files when --warc is enabled
 │   └── 2005/
-│       └── 2005-03-15_14-30.My_First_Post.warc
+│       └── 2005-03-15_14-30.My_First_Post.123456789.warc
 ├── your_username_lj_archive.epub
 ├── logs/
 │   ├── archiver_20250104_143022.log
@@ -146,7 +146,7 @@ archive/
 - **\*.epub**: EPUB book containing all posts (if --epub enabled; language auto-detected: `ru` if Cyrillic, else `en`)
 - **logs/**: Detailed operation logs and error tracking
 - **epub-data/**: Per-post EPUB entry files (HTML + base64 images), one JSON file per post (only with `--epub`); `checkpoint.json` stores only small refs (`id`, `url`, `title`, `date`) to these files, so the checkpoint stays small and saves are fast
-- **checkpoint.json**: Resume state (automatically managed)
+- **checkpoint.json**: Resume state (automatically managed); records the owner username — the program exits with an error if `--username` does not match it (use a separate output directory per journal)
 
 ## Command Line Options
 
@@ -319,7 +319,7 @@ python lj_archiver.py --username myuser
 
 Progress bars will show remaining work.
 
-The checkpoint records the username and year range it was made for. If you re-run with a different username or year range, only the cached post list is discarded and posts are collected again for the new range; per-post progress (which formats are already done) is retained, so already-archived posts are not downloaded again. Collected EPUB data is retained only when the username stays the same (and is then filtered to the requested year range); on a username change it is discarded so another user's posts cannot leak into the EPUB book.
+The checkpoint records the username and year range it was made for. Re-running with a different year range discards only the cached post list and collects posts again for the new range; per-post progress (which formats are already done) is retained, so already-archived posts are not downloaded again, and collected EPUB data is filtered to the requested year range. Re-running with a different username on the same output directory stops with an error before anything is touched: each output directory belongs to one journal — use a separate `--output` per journal (or an empty directory to start over; deleting only `checkpoint.json` from a populated directory is not enough, leftover files may collide or be mistaken for current).
 
 ### Images That Fail to Download
 
@@ -328,11 +328,12 @@ If an image cannot be downloaded after retries, the post is still archived witho
 ### Known Trade-offs
 
 1. If one month fails to load after all retry attempts (3 attempts; 5s and 10s waits by default), collection stops with an error and a non-zero exit code. Posts from months that loaded successfully are not saved to `checkpoint.json`, and the next run collects the post list again from the beginning. This takes longer, but an incomplete post list is never treated as complete.
-2. If `checkpoint.json` has no username (legacy file) or the username changes, the collected EPUB refs are removed from `checkpoint.json`. Marks for finished PDF, Markdown, WARC and PDF/A formats remain, and existing files are not deleted (now-orphaned `epub-data/*.json` files of the previous setup also stay on disk). If EPUB is requested, the affected posts are processed again and their images are downloaded again.
+2. One output directory belongs to one journal. If `checkpoint.json` records a different username than the `--username` given, the program exits with an error (code 1) and an explanation, without launching the browser or modifying anything — use a separate `--output` per journal. A legacy checkpoint without a recorded username is adopted by the current user instead. (The guard trusts `checkpoint.json`; deleting it defeats the check, which is why starting over should use an empty directory.)
 3. Markdown counts as finished only if both the `.md` file and its `images/` folder exist. If the `images/` folder is missing, the Markdown file is created again and the images are downloaded again. This is extra work, but it prevents Markdown files that link to missing images.
 4. If `checkpoint.json` cannot be written, the program stops and exits with a non-zero code. Posts after the last successful save are not processed in that run. After the disk problem is fixed, the next run performs that work.
 5. `checkpoint.json` is saved periodically during a run (every 10 posts) and once more at the end, instead of after every post. If the program is interrupted between two saves, up to 9 already-processed posts are not recorded and will be redone on the next run; per-post EPUB entry files in `epub-data/` are written immediately and are not lost.
 6. A legacy `checkpoint.json` with inline EPUB data (full HTML/base64 images) is migrated automatically on first load: entries are moved to `epub-data/<id>.json` files and replaced by refs. Downgrade compatibility is not provided: an older version reading a migrated checkpoint would not find the inline HTML and would build an incomplete EPUB — keep a backup of the legacy checkpoint if you need to roll back.
+7. Existing archives are migrated to the ID-suffixed filenames automatically on the next normal run: files are renamed in place (including Markdown `images/` folders, with links inside the `.md` files fixed), nothing is re-downloaded if the checkpoint already marks posts done. If two posts collided under the old naming, one file was already overwritten in the past and cannot be recovered by renaming — after migration, delete a suspect file (and for Markdown its `images/` folder) and re-run; it will be regenerated because a format counts as done only when its file exists.
 
 ### Corrupted Checkpoint
 
