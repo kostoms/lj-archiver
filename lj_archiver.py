@@ -734,6 +734,32 @@ def checkpoint_matches(cp: dict, username: str, start_year: int, end_year: int) 
         "end_year": end_year,
     }
 
+def _canonical_username(username) -> str:
+    """Canonical LJ username form: stripped, lowercased, '-' for '_'."""
+    if not isinstance(username, str):
+        return ""
+    return username.strip().lower().replace("_", "-")
+
+def foreign_checkpoint_owner(cp: dict, username: str) -> Optional[str]:
+    """Stored checkpoint owner iff it is a *different* user.
+
+    Returns the owner username recorded in checkpoint meta when it
+    does not match `username` under canonicalization (case and
+    '-' vs '_' variants count as the same user). Returns None when
+    the users match or when the checkpoint records no owner (absent
+    file, empty/absent/non-dict meta — legacy checkpoints adopt the
+    current username instead of blocking).
+    """
+    meta = cp.get("meta") if isinstance(cp, dict) else None
+    if not isinstance(meta, dict):
+        return None
+    owner = meta.get("username")
+    if not isinstance(owner, str) or not owner.strip():
+        return None
+    if _canonical_username(owner) != _canonical_username(username):
+        return owner
+    return None
+
 def refresh_checkpoint_meta(cp: dict, username: str, start_year: int, end_year: int) -> dict:
     """Refresh checkpoint meta on mismatch, keeping per-post progress.
 
@@ -1509,7 +1535,26 @@ async def run(args):
         logger.warning("EPUB requested but EbookLib not installed. Install: pip install ebooklib")
     
     checkpoint = load_checkpoint(base_dir)
-    
+
+    # One output directory belongs to one journal: if the checkpoint
+    # was made for a different username, refuse before launching the
+    # browser or touching any files. Mixing two journals in one
+    # directory would let per-post files/help data collide.
+    foreign_owner = foreign_checkpoint_owner(checkpoint, args.username)
+    if foreign_owner is not None:
+        logger.error(
+            f"Archive directory {base_dir} already belongs to user "
+            f"'{foreign_owner}' (stored in checkpoint.json), but "
+            f"--username '{args.username}' was given. Refusing to "
+            "mix two journals in one archive directory. Use a "
+            "separate --output directory per journal, or run with "
+            f"--username {foreign_owner} for this directory. To "
+            "start over, use an empty directory — deleting only "
+            "checkpoint.json may leave files that collide or look "
+            "current."
+        )
+        return 1
+
     # Main progress bar
     with tqdm(total=0, desc="Initializing", unit="post") as pbar:
         async with async_playwright() as pw:

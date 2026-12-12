@@ -324,3 +324,73 @@ def test_run_collection_failure_returns_1(tmp_path, monkeypatch):
         )
     )
     assert saved["posts"] == []
+
+
+# --- checkpoint owner guard (issue #2) -----------------------------------------
+
+def test_run_refuses_foreign_username_without_browser(tmp_path, monkeypatch):
+    posts = [_post("https://alice.livejournal.com/2020/01/01/1.html")]
+    _setup_with_posts(tmp_path, monkeypatch, posts, {posts[0]["url"]: True})
+    cp_path = tmp_path / lj_archiver.CHECKPOINT_FILE
+    before = cp_path.read_text(encoding="utf-8")
+
+    def exploding_playwright():
+        raise AssertionError("browser must not launch for a foreign owner")
+
+    monkeypatch.setattr(lj_archiver, "async_playwright", exploding_playwright)
+    args = _make_args(tmp_path)
+    args.username = "bob"
+    assert asyncio.run(lj_archiver.run(args)) == 1
+    assert cp_path.read_text(encoding="utf-8") == before
+
+
+def test_run_refuses_foreign_username_in_read_only(tmp_path, monkeypatch):
+    posts = [_post("https://alice.livejournal.com/2020/01/01/1.html")]
+    _setup_with_posts(tmp_path, monkeypatch, posts, {posts[0]["url"]: True})
+
+    def exploding_playwright():
+        raise AssertionError("browser must not launch for a foreign owner")
+
+    monkeypatch.setattr(lj_archiver, "async_playwright", exploding_playwright)
+    args = _make_args(tmp_path)
+    args.username = "bob"
+    args.read_only = True
+    assert asyncio.run(lj_archiver.run(args)) == 1
+
+
+def test_run_allows_username_format_variant(tmp_path, monkeypatch):
+    post = _post("https://alice.livejournal.com/2020/01/01/1.html")
+    calls = _setup_with_posts(tmp_path, monkeypatch, [post], {post["url"]: True})
+    # Stored owner uses the hyphen form; the user types the underscore
+    # form. The guard must let this through (canonical comparison).
+    cp_path = tmp_path / lj_archiver.CHECKPOINT_FILE
+    saved = json.loads(cp_path.read_text(encoding="utf-8"))
+    saved["meta"]["username"] = "alice-smith"
+    cp_path.write_text(json.dumps(saved), encoding="utf-8")
+
+    async def fake_collect(page, username, start_year, end_year, pbar):
+        return [post]
+
+    monkeypatch.setattr(lj_archiver, "collect_posts", fake_collect)
+    args = _make_args(tmp_path)
+    args.username = "alice_smith"
+    assert asyncio.run(lj_archiver.run(args)) == 0
+    assert calls == [post["url"]]
+
+
+def test_run_legacy_checkpoint_without_meta_adopts_username(tmp_path, monkeypatch):
+    monkeypatch.setattr(lj_archiver, "async_playwright", _fake_async_playwright)
+    monkeypatch.setattr(lj_archiver, "login", _fake_login)
+    monkeypatch.setattr(lj_archiver, "create_epub", lambda data, user, path: True)
+    monkeypatch.setattr(lj_archiver, "DEFAULT_RATE_LIMIT", 0)
+    cp_path = tmp_path / lj_archiver.CHECKPOINT_FILE
+    cp_path.write_text(json.dumps({"posts": [], "epub_data": []}),
+                       encoding="utf-8")
+
+    async def fake_collect(page, username, start_year, end_year, pbar):
+        return []
+
+    monkeypatch.setattr(lj_archiver, "collect_posts", fake_collect)
+    assert asyncio.run(lj_archiver.run(_make_args(tmp_path))) == 0
+    saved = json.loads(cp_path.read_text(encoding="utf-8"))
+    assert saved["meta"]["username"] == "alice"

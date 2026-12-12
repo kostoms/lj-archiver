@@ -8,6 +8,7 @@ from lj_archiver import (
     _empty_checkpoint,
     add_unique,
     checkpoint_matches,
+    foreign_checkpoint_owner,
     load_checkpoint,
     save_checkpoint,
 )
@@ -221,3 +222,40 @@ def test_failed_save_preserves_original(tmp_path, monkeypatch):
     assert path.read_text(encoding="utf-8") == original
     assert load_checkpoint(tmp_path)["posts"] == [{"url": "https://x/1.html"}]
     assert list(tmp_path.glob("checkpoint.json.tmp*")) == []
+
+
+# --- checkpoint owner guard (issue #2) ----------------------------------------
+
+def _cp_with_owner(username):
+    cp = _empty_checkpoint()
+    cp["meta"] = {"username": username, "start_year": 2020, "end_year": 2020}
+    return cp
+
+
+def test_foreign_owner_exact_match_is_none():
+    assert foreign_checkpoint_owner(_cp_with_owner("alice"), "alice") is None
+
+
+def test_foreign_owner_different_user_returns_stored_owner():
+    assert foreign_checkpoint_owner(_cp_with_owner("alice"), "bob") == "alice"
+
+
+def test_foreign_owner_case_and_underscore_variants_match():
+    assert foreign_checkpoint_owner(
+        _cp_with_owner("Alice_Smith"), "alice-smith") is None
+    assert foreign_checkpoint_owner(
+        _cp_with_owner("alice-smith"), "ALICE_SMITH") is None
+    assert foreign_checkpoint_owner(
+        _cp_with_owner(" alice "), "alice") is None
+
+
+def test_foreign_owner_missing_or_empty_meta_is_none():
+    assert foreign_checkpoint_owner({}, "alice") is None
+    assert foreign_checkpoint_owner({"meta": {}}, "alice") is None
+    assert foreign_checkpoint_owner({"meta": None}, "alice") is None
+    assert foreign_checkpoint_owner(
+        {"meta": {"username": ""}}, "alice") is None
+    assert foreign_checkpoint_owner(
+        {"meta": {"username": "   "}}, "alice") is None
+    assert foreign_checkpoint_owner(
+        {"meta": {"username": 123}}, "alice") is None
