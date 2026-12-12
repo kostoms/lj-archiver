@@ -50,6 +50,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Style: long lines added by the review passes wrapped to the PEP 8 limit
 
 ### Changed
+- Docs: separate Linux/macOS and Windows PowerShell instructions (activation, test commands); cron/Task Scheduler examples now call the venv interpreter; dependencies described as minimum versions (`>=`), not pinned; examples no longer pass `--password` on the command line (use `LJ_PASSWORD`/`.env`)
 - License changed from MIT to GNU AGPL-3.0-or-later (see LICENSE; SPDX identifier added to `lj_archiver.py` header)
 - Minimum Python version documented as 3.9 (was 3.10): the code uses no 3.10-only features; the floor is set by `argparse.BooleanOptionalAction`
 

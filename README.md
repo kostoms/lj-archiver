@@ -37,14 +37,25 @@ Download and install Python 3.9 or later:
 
 ### 2. Install Dependencies
 
-Open your terminal (PowerShell on Windows, Terminal on macOS/Linux), create a virtual environment, and install the pinned dependencies from `requirements.txt` (includes `python-dotenv`):
+Open your terminal (PowerShell on Windows, Terminal on macOS/Linux), create a virtual environment, and install the dependencies from `requirements.txt` (minimum versions, `>=`; includes `python-dotenv`):
 
+**Linux/macOS:**
 ```bash
-python -m venv venv
-source venv/bin/activate        # Windows: venv\Scripts\activate
+python3 -m venv venv
+source venv/bin/activate
 pip install -r requirements.txt
 playwright install
 ```
+
+**Windows (PowerShell):**
+```powershell
+python -m venv venv
+.\venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+playwright install
+```
+
+> If PowerShell refuses to run `Activate.ps1` (execution policy), first run `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass` in that terminal.
 
 **Note**: `playwright install` will automatically download Chromium browser (~170MB). This is required for the archiver to work.
 
@@ -59,8 +70,11 @@ Only needed if you want PDF/A format:
 
 ### Basic Usage
 
+Set the password via the `LJ_PASSWORD` environment variable or a `.env` file — never pass it as a command-line argument (it would end up in shell history and the process list):
+
 ```bash
-python lj_archiver.py --username YOUR_USERNAME --password YOUR_PASSWORD
+export LJ_PASSWORD=your_password
+python lj_archiver.py --username YOUR_USERNAME
 ```
 
 This will archive all your posts in PDF and Markdown formats to the `archive/` directory, showing a progress bar.
@@ -136,7 +150,7 @@ archive/
 ### Required (or via environment variables)
 
 - `--username` - LiveJournal username (or `LJ_USERNAME` env var)
-- `--password` - LiveJournal password (or `LJ_PASSWORD` env var)
+- `--password` - LiveJournal password (prefer `LJ_PASSWORD` env var or `.env` — CLI arguments are visible in shell history/process lists)
 
 ### Optional
 
@@ -166,13 +180,13 @@ the environment variable only sets the default when no flag is given.
 ### Archive Specific Years
 
 ```bash
-python lj_archiver.py --username myuser --password mypass --start-year 2010 --end-year 2020
+python lj_archiver.py --username myuser --start-year 2010 --end-year 2020
 ```
 
 ### Create EPUB Book Only
 
 ```bash
-python lj_archiver.py --username myuser --password mypass --epub --no-pdf --no-md
+python lj_archiver.py --username myuser --epub --no-pdf --no-md
 ```
 
 (EPUB images are collected in memory; no `md/` directory is created.)
@@ -180,31 +194,31 @@ python lj_archiver.py --username myuser --password mypass --epub --no-pdf --no-m
 ### PDF with PDF/A Conversion
 
 ```bash
-python lj_archiver.py --username myuser --password mypass --pdf --pdfa
+python lj_archiver.py --username myuser --pdf --pdfa
 ```
 
 ### Check Existing Archives
 
 ```bash
-python lj_archiver.py --username myuser --password mypass --read-only
+python lj_archiver.py --username myuser --read-only
 ```
 
 ### Verbose Logging for Troubleshooting
 
 ```bash
-python lj_archiver.py --username myuser --password mypass --verbose
+python lj_archiver.py --username myuser --verbose
 ```
 
 ### Custom Output Directory
 
 ```bash
-python lj_archiver.py --username myuser --password mypass --output /backup/livejournal
+python lj_archiver.py --username myuser --output /backup/livejournal
 ```
 
 ### Run with Visible Browser (non-headless)
 
 ```bash
-python lj_archiver.py --username myuser --password mypass --no-headless
+python lj_archiver.py --username myuser --no-headless
 # or equivalently: export LJ_HEADLESS=0
 ```
 
@@ -297,7 +311,7 @@ If you experience issues accessing LiveJournal:
 The tool automatically saves progress to `checkpoint.json`. Simply re-run the same command to resume:
 
 ```bash
-python lj_archiver.py --username myuser --password mypass
+python lj_archiver.py --username myuser
 ```
 
 Progress bars will show remaining work.
@@ -327,7 +341,7 @@ Add to crontab (`crontab -e`):
 
 ```bash
 # Archive daily at 2 AM
-0 2 * * * cd /path/to/lj-archiver && /usr/bin/python3 lj_archiver.py >> logs/cron.log 2>&1
+0 2 * * * cd /path/to/lj-archiver && /path/to/lj-archiver/venv/bin/python /path/to/lj-archiver/lj_archiver.py >> logs/cron.log 2>&1
 ```
 
 Credentials must be available to the cron environment: put `LJ_USERNAME`/`LJ_PASSWORD` in a `.env` file in the project directory (see `.env.example`) or in the crontab environment. The exit code is non-zero if any post or the EPUB file failed to archive, so cron mail/logs will surface failures.
@@ -338,9 +352,9 @@ Credentials must be available to the cron environment: put `LJ_USERNAME`/`LJ_PAS
 2. Create Basic Task
 3. Set trigger (e.g., daily)
 4. Action: Start a Program
-   - Program: `python`
-   - Arguments: `C:\path\to\lj_archiver.py`
-   - Start in: `C:\path\to\`
+   - Program: `C:\path\to\lj-archiver\venv\Scripts\python.exe`
+   - Arguments: `C:\path\to\lj-archiver\lj_archiver.py`
+   - Start in: `C:\path\to\lj-archiver\`
 
 ## Privacy & Security
 
@@ -352,9 +366,18 @@ Credentials must be available to the cron environment: put `LJ_USERNAME`/`LJ_PAS
 
 ## Running Tests (local/offline)
 
+After activating the virtual environment, install the test dependencies and run pytest with the venv interpreter:
+
+**Linux/macOS:**
 ```bash
 pip install -r requirements-dev.txt
 venv/bin/python -m pytest -q
+```
+
+**Windows (PowerShell):**
+```powershell
+pip install -r requirements-dev.txt
+.\venv\Scripts\python.exe -m pytest -q
 ```
 
 Tests are offline: no network, Chromium, or LiveJournal access required.

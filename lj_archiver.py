@@ -1342,16 +1342,16 @@ def build_parser() -> argparse.ArgumentParser:
         epilog="""
 Examples:
   Basic usage:
-    python lj_archiver.py --username myuser --password mypass
+    python lj_archiver.py --username myuser
   
   Archive only PDFs from 2010-2020:
-    python lj_archiver.py --username myuser --password mypass --pdf --start-year 2010 --end-year 2020
+    python lj_archiver.py --username myuser --pdf --start-year 2010 --end-year 2020
   
   Check existing archives (read-only):
-    python lj_archiver.py --username myuser --password mypass --read-only
+    python lj_archiver.py --username myuser --read-only
   
   Create EPUB book:
-    python lj_archiver.py --username myuser --password mypass --epub
+    python lj_archiver.py --username myuser --epub
   
   Using environment variables:
     export LJ_USERNAME=myuser

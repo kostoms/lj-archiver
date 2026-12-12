@@ -37,14 +37,25 @@
 
 #### 2. Виртуальное окружение и зависимости
 
-В терминале (PowerShell в Windows, Terminal в macOS/Linux) создайте виртуальное окружение и установите зависимости из `requirements.txt` (включая `python-dotenv`):
+В терминале (PowerShell в Windows, Terminal в macOS/Linux) создайте виртуальное окружение и установите зависимости из `requirements.txt` (минимальные версии, `>=`; включая `python-dotenv`):
 
+**Linux/macOS:**
 ```sh
-python -m venv venv
-source venv/bin/activate   # Windows: venv\Scripts\activate
+python3 -m venv venv
+source venv/bin/activate
 pip install -r requirements.txt
 playwright install
 ```
+
+**Windows (PowerShell):**
+```powershell
+python -m venv venv
+.\venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+playwright install
+```
+
+> Если PowerShell не запускает `Activate.ps1` из-за политики выполнения, сначала выполните в этом терминале `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass`.
 
 **Примечание**: `playwright install` скачает браузер Chromium (~170МБ). Это необходимо для работы архиватора.
 
@@ -60,8 +71,11 @@ playwright install
 
 ### Базовое использование
 
+Задайте пароль через переменную окружения `LJ_PASSWORD` или в файле `.env` — никогда не передавайте его аргументом командной строки (он попадёт в историю shell и в список процессов):
+
 ```bash
-python lj_archiver.py --username ВАШ_ЛОГИН --password ВАШ_ПАРОЛЬ
+export LJ_PASSWORD=ваш_пароль
+python lj_archiver.py --username ВАШ_ЛОГИН
 ```
 
 Это создаст архив всех ваших постов в форматах PDF и Markdown в директории `archive/`, отображая прогресс-бар.
@@ -137,7 +151,7 @@ archive/
 ### Обязательные (или через переменные окружения)
 
 - `--username` - Имя пользователя LiveJournal (или переменная окружения `LJ_USERNAME`)
-- `--password` - Пароль LiveJournal (или переменная окружения `LJ_PASSWORD`)
+- `--password` - Пароль LiveJournal (предпочтительно переменная окружения `LJ_PASSWORD` или `.env` — аргументы командной строки видны в истории shell и списке процессов)
 
 ### Опциональные
 
@@ -167,13 +181,13 @@ archive/
 ### Архивирование определенных лет
 
 ```bash
-python lj_archiver.py --username мойлогин --password мойпароль --start-year 2010 --end-year 2020
+python lj_archiver.py --username мойлогин --start-year 2010 --end-year 2020
 ```
 
 ### Создание только EPUB-книги
 
 ```bash
-python lj_archiver.py --username мойлогин --password мойпароль --epub --no-pdf --no-md
+python lj_archiver.py --username мойлогин --epub --no-pdf --no-md
 ```
 
 (Изображения для EPUB собираются в памяти; директория `md/` не создаётся.)
@@ -181,31 +195,31 @@ python lj_archiver.py --username мойлогин --password мойпароль 
 ### PDF с конвертацией в PDF/A
 
 ```bash
-python lj_archiver.py --username мойлогин --password мойпароль --pdf --pdfa
+python lj_archiver.py --username мойлогин --pdf --pdfa
 ```
 
 ### Проверка существующих архивов
 
 ```bash
-python lj_archiver.py --username мойлогин --password мойпароль --read-only
+python lj_archiver.py --username мойлогин --read-only
 ```
 
 ### Подробное логирование для отладки
 
 ```bash
-python lj_archiver.py --username мойлогин --password мойпароль --verbose
+python lj_archiver.py --username мойлогин --verbose
 ```
 
 ### Пользовательская директория вывода
 
 ```bash
-python lj_archiver.py --username мойлогин --password мойпароль --output /backup/livejournal
+python lj_archiver.py --username мойлогин --output /backup/livejournal
 ```
 
 ### Запуск с видимым браузером (не headless)
 
 ```bash
-python lj_archiver.py --username мойлогин --password мойпароль --no-headless
+python lj_archiver.py --username мойлогин --no-headless
 # или эквивалентно: export LJ_HEADLESS=0
 ```
 
@@ -298,7 +312,7 @@ ERROR: Executable doesn't exist
 Инструмент автоматически сохраняет прогресс в `checkpoint.json`. Просто запустите ту же команду снова для возобновления:
 
 ```bash
-python lj_archiver.py --username мойлогин --password мойпароль
+python lj_archiver.py --username мойлогин
 ```
 
 Прогресс-бары покажут оставшуюся работу.
@@ -328,7 +342,7 @@ python lj_archiver.py --username мойлогин --password мойпароль
 
 ```bash
 # Архивировать ежедневно в 2 часа ночи
-0 2 * * * cd /path/to/lj-archiver && /usr/bin/python3 lj_archiver.py >> logs/cron.log 2>&1
+0 2 * * * cd /path/to/lj-archiver && /path/to/lj-archiver/venv/bin/python /path/to/lj-archiver/lj_archiver.py >> logs/cron.log 2>&1
 ```
 
 Учётные данные должны быть доступны окружению cron: поместите `LJ_USERNAME`/`LJ_PASSWORD` в файл `.env` в директории проекта (см. `.env.example`) или в окружение crontab. Код выхода ненулевой, если какой-либо пост или EPUB-файл не удалось заархивировать, поэтому сбои будут видны в логах cron.
@@ -339,9 +353,9 @@ python lj_archiver.py --username мойлогин --password мойпароль
 2. Создайте простую задачу
 3. Установите триггер (например, ежедневно)
 4. Действие: Запустить программу
-   - Программа: `python`
-   - Аргументы: `C:\path\to\lj_archiver.py`
-   - Рабочая папка: `C:\path\to\`
+   - Программа: `C:\path\to\lj-archiver\venv\Scripts\python.exe`
+   - Аргументы: `C:\path\to\lj-archiver\lj_archiver.py`
+   - Рабочая папка: `C:\path\to\lj-archiver\`
 
 ## Конфиденциальность и безопасность
 
@@ -353,9 +367,18 @@ python lj_archiver.py --username мойлогин --password мойпароль
 
 ## Запуск тестов (локально/офлайн)
 
+Активировав виртуальное окружение, установите тестовые зависимости и запустите pytest интерпретатором из venv:
+
+**Linux/macOS:**
 ```bash
 pip install -r requirements-dev.txt
 venv/bin/python -m pytest -q
+```
+
+**Windows (PowerShell):**
+```powershell
+pip install -r requirements-dev.txt
+.\venv\Scripts\python.exe -m pytest -q
 ```
 
 Тесты работают офлайн: сеть, Chromium и доступ к LiveJournal не требуются.
