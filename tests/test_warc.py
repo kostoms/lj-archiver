@@ -1,5 +1,4 @@
 import asyncio
-import datetime
 from pathlib import Path
 
 import lj_archiver
@@ -112,7 +111,14 @@ class StubPBar:
         pass
 
 
-def test_archive_post_writes_real_warc_and_dedupes(tmp_path):
+FIXED_CAPTURE_TIME = "2026-01-02T03:04:05Z"
+
+
+def test_archive_post_writes_real_warc_and_dedupes(tmp_path, monkeypatch):
+    # Freeze capture time so the WARC-Date assertion cannot flake
+    # around UTC midnight (real now could roll over between writing
+    # the WARC file and reading the date back in the test).
+    monkeypatch.setattr(lj_archiver, "_utc_now_iso", lambda: FIXED_CAPTURE_TIME)
     cp = lj_archiver._empty_checkpoint()
 
     def run():
@@ -140,9 +146,8 @@ def test_archive_post_writes_real_warc_and_dedupes(tmp_path):
     assert data.startswith(b"WARC/1.0")
     assert b"WARC-Type: warcinfo" in data
     assert b"WARC-Type: response" in data
-    # WARC-Date is capture time (today UTC), not the 2020 post date (#17).
-    today = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
-    assert f"WARC-Date: {today}T".encode("utf-8") in data
+    # WARC-Date is the (frozen) capture time, not the 2020 post date (#17).
+    assert data.count(f"WARC-Date: {FIXED_CAPTURE_TIME}".encode("utf-8")) == 2
     assert b"WARC-Date: 2020-01-01T10:00:00Z" not in data
     assert POST_HTML.encode("utf-8") in data
     assert cp["warc_done"] == [URL]

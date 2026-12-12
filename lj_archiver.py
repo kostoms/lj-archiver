@@ -253,6 +253,14 @@ def convert_pdf_to_pdfa(pdf_path: Path, pdfa_dir: Path) -> Optional[Path]:
         logger.error(f"PDF/A conversion failed: {e.stderr}")
         return None
 
+def _utc_now_iso() -> str:
+    """Current UTC time as an ISO-8601 `...Z` string (WARC-Date capture time).
+
+    Extracted so tests can freeze it via monkeypatching instead of
+    racing the real clock (e.g. around UTC midnight).
+    """
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
 def write_warc(path: Path, url: str, html: str, date_iso: str) -> None:
     """Write a minimal valid WARC 1.0 file: a warcinfo record plus a response
     record wrapping the HTML in a minimal HTTP/1.1 response. All
@@ -953,8 +961,7 @@ async def archive_post(context: BrowserContext, post_info: dict, base_dir: Path,
         # Save WARC
         if warc and url not in checkpoint.get("warc_done", []):
             try:
-                date_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-                write_warc(warc_path, url, html, date_iso)
+                write_warc(warc_path, url, html, _utc_now_iso())
                 logger.info(f"Saved WARC: {warc_path.name}")
                 add_unique(checkpoint, "warc_done", url)
             except Exception as e:
