@@ -442,33 +442,63 @@ async def login(page: Page, username: str, password: str) -> bool:
     logger.error("All login attempts failed")
     return False
 
+def has_comments(soup: BeautifulSoup) -> bool:
+    """Return True if the soup looks like a post with comments.
+
+    Looks for actual comment containers (not just the word
+    "comments") and rejects pages carrying a "no-comment" marker.
+    """
+    comment_indicators = [
+        soup.find('div', class_=re.compile(r'comments?-wrapper')),
+        soup.find('div', class_=re.compile(r'comments?-content')),
+        soup.find('div', id=re.compile(r'comments?')),
+        soup.find('ul', class_='b-leaf-inner'),
+        soup.find('div', class_='b-tree')
+    ]
+
+    # Also check that it's not "no comments" marker
+    no_comment_markers = soup.find_all(class_=re.compile(r'no-comment'))
+
+    return bool(any(comment_indicators) and not no_comment_markers)
+
 async def expand_comments(page: Page) -> None:
-    """Expand all comments on the page by scrolling and clicking."""
+    """Expand all comments on the page by scrolling and clicking.
+
+    Up to 3 passes of scroll + click; clicking may reveal further
+    expansion buttons, so stop early when a pass clicks nothing new.
+    """
     logger.debug("Expanding comments...")
-    
-    # Scroll to load lazy content
-    last_height = 0
-    for scroll_attempt in range(12):
-        height = await page.evaluate("document.body.scrollHeight")
-        if height == last_height:
+
+    total_expanded = 0
+    for pass_num in range(3):
+        # Scroll to load lazy content
+        last_height = 0
+        for scroll_attempt in range(12):
+            height = await page.evaluate("document.body.scrollHeight")
+            if height == last_height:
+                break
+            last_height = height
+            await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+            await page.wait_for_timeout(int(DEFAULT_SCROLL_PAUSE * 1000))
+
+        # Click comment expansion buttons
+        expanded = 0
+        for element in await page.query_selector_all("a, button, span[role='button']"):
+            try:
+                text = (await element.inner_text()).lower()
+                if any(keyword in text for keyword in COMMENT_KEYWORDS):
+                    await element.click()
+                    await page.wait_for_timeout(500)
+                    expanded += 1
+            except Exception:
+                continue
+
+        total_expanded += expanded
+        logger.debug(f"Pass {pass_num + 1}: clicked {expanded} comment expansion elements")
+        if expanded == 0:
             break
-        last_height = height
-        await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-        await page.wait_for_timeout(int(DEFAULT_SCROLL_PAUSE * 1000))
-    
-    # Click comment expansion buttons
-    expanded = 0
-    for element in await page.query_selector_all("a, button, span[role='button']"):
-        try:
-            text = (await element.inner_text()).lower()
-            if any(keyword in text for keyword in COMMENT_KEYWORDS):
-                await element.click()
-                await page.wait_for_timeout(500)
-                expanded += 1
-        except Exception:
-            continue
-    
-    logger.debug(f"Clicked {expanded} comment expansion elements")
+
+    logger.debug(f"Clicked {total_expanded} comment expansion elements")
     await page.wait_for_timeout(int(DEFAULT_RENDER_PAUSE * 1000))
 # -------------------- Collect Posts --------------------
 def parse_month_page(html: str, year: int, month: int) -> list[dict]:
@@ -589,36 +619,7 @@ async def collect_posts(page: Page, username: str, start_year: int, end_year: in
     for p in posts:
         logger.info(f"\t - {p['date']} {p['time']} - {p['url']}")
     return posts
-    
-async def expand_comments(page: Page) -> None:
-    """Expand all comments on the page by scrolling and clicking."""
-    logger.debug("Expanding comments...")
-    
-    # Scroll to load lazy content
-    last_height = 0
-    for scroll_attempt in range(12):
-        height = await page.evaluate("document.body.scrollHeight")
-        if height == last_height:
-            break
-        last_height = height
-        await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-        await page.wait_for_timeout(int(DEFAULT_SCROLL_PAUSE * 1000))
-    
-    # Click comment expansion buttons
-    expanded = 0
-    for element in await page.query_selector_all("a, button, span[role='button']"):
-        try:
-            text = (await element.inner_text()).lower()
-            if any(keyword in text for keyword in COMMENT_KEYWORDS):
-                await element.click()
-                await page.wait_for_timeout(500)
-                expanded += 1
-        except Exception:
-            continue
-    
-    logger.debug(f"Clicked {expanded} comment expansion elements")
-    await page.wait_for_timeout(int(DEFAULT_RENDER_PAUSE * 1000))
-    
+
 # -------------------- Archive Post --------------------
 async def archive_post(context: BrowserContext, post_info: dict, base_dir: Path, checkpoint: dict,
                        pdf: bool, md: bool, epub: bool, warc: bool, pdfa: bool, 
@@ -697,12 +698,7 @@ async def archive_post(context: BrowserContext, post_info: dict, base_dir: Path,
     
     try:
         # Navigate to post with longer timeout and retry
-        try:
-            await page.goto(url, wait_until="domcontentloaded", timeout=30000)
-        except Exception as e:
-            logger.warning(f"First navigation attempt failed: {e}, retrying...")
-            await page.wait_for_timeout(2000)
-            await page.goto(url, wait_until="domcontentloaded", timeout=30000)
+        await retry_async(page.goto, url, wait_until="domcontentloaded", timeout=30000)
         
         # Wait a bit for page to stabilize
         await page.wait_for_timeout(int(DEFAULT_PAGE_PAUSE * 1000))
@@ -713,21 +709,9 @@ async def archive_post(context: BrowserContext, post_info: dict, base_dir: Path,
         
         # Look for actual comment content, not just the word "comments"
         # Check for comment containers, not metadata
-        has_comments = False
-        comment_indicators = [
-            soup_check.find('div', class_=re.compile(r'comments?-wrapper')),
-            soup_check.find('div', class_=re.compile(r'comments?-content')),
-            soup_check.find('div', id=re.compile(r'comments?')),
-            soup_check.find('ul', class_='b-leaf-inner'),
-            soup_check.find('div', class_='b-tree')
-        ]
-        
-        # Also check that it's not "no comments" marker
-        no_comment_markers = soup_check.find_all(class_=re.compile(r'no-comment'))
-        
-        has_comments = any(indicator for indicator in comment_indicators) and not no_comment_markers
-        
-        if has_comments:
+        post_has_comments = has_comments(soup_check)
+
+        if post_has_comments:
             logger.debug("Post has comments, scrolling to load all content")
             try:
                 await expand_comments(page)
@@ -737,7 +721,7 @@ async def archive_post(context: BrowserContext, post_info: dict, base_dir: Path,
             logger.debug("Post has no comments, skipping scroll")
         
         # Get page content (refresh after scrolling if comments exist)
-        if has_comments:
+        if post_has_comments:
             html = await page.content()
         
         soup = BeautifulSoup(html, 'html.parser')
