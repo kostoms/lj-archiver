@@ -38,6 +38,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Calendar titles: HTML entities are decoded (`&amp;` → `&`) in `parse_month_page`
 - Documented intended behavior: posts with undownloadable images are archived partially and marked done; deleting the `.md` file forces a re-download on the next run
 
+### Fixed (third review pass)
+- Calendar collection: an HTTP error status (4xx/5xx) returned by `page.goto()` is treated as a failed month (retried, then collection fails) instead of being parsed as an empty month — Playwright does not raise on HTTP errors
+- Read-only EPUB check now also requires the book file (`<username>_lj_archive.epub`) to exist on disk, not only an `epub_data` checkpoint entry
+- EPUB: if the year-range filter leaves no entries, the stale book file from a previous run is removed and the run fails instead of leaving it in place looking like the new range's book
+- Docs: known trade-offs (collection restart after a failed month, `epub_data` reset on username change/legacy checkpoints, Markdown `images/` existence requirement, checkpoint save failures aborting the run) documented in README.md and README.ru.md
+
 ### Changed
 - Minimum Python version documented as 3.9 (was 3.10): the code uses no 3.10-only features; the floor is set by `argparse.BooleanOptionalAction`
 

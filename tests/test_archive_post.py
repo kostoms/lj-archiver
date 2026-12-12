@@ -461,6 +461,33 @@ def test_no_warc_dir_when_warc_disabled(tmp_path, monkeypatch):
     assert not (tmp_path / "warc").exists()
 
 
+# --- read_only EPUB book file ----------------------------------------------
+
+def _cp_with_epub_entry():
+    cp = lj_archiver._empty_checkpoint()
+    cp["epub_data"] = [{"url": URL, "title": "T", "date": "2020-01-01 10:00", "html": "<p>x</p>", "images": []}]
+    return cp
+
+
+def test_read_only_epub_book_file_missing_returns_false(tmp_path, monkeypatch):
+    monkeypatch.setattr(lj_archiver, "embed_images_and_save", _embed_stub)
+    cp = _cp_with_epub_entry()
+    epub_path = tmp_path / "alice_lj_archive.epub"
+    assert run_archive(
+        FakeContext(), cp, tmp_path, epub=True, read_only=True, epub_path=epub_path
+    ) is False
+
+
+def test_read_only_epub_book_file_present_returns_true(tmp_path, monkeypatch):
+    monkeypatch.setattr(lj_archiver, "embed_images_and_save", _embed_stub)
+    cp = _cp_with_epub_entry()
+    epub_path = tmp_path / "alice_lj_archive.epub"
+    epub_path.write_bytes(b"EPUB-fake")
+    assert run_archive(
+        FakeContext(), cp, tmp_path, epub=True, read_only=True, epub_path=epub_path
+    ) is True
+
+
 # --- #8 archive_post goto timeout -------------------------------------------
 
 def test_archive_post_goto_uses_default_page_timeout(tmp_path, monkeypatch):

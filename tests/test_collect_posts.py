@@ -212,16 +212,23 @@ def _one_post_html(year, month, day=15):
     """
 
 
+class _FakeResponse:
+    def __init__(self, status):
+        self.status = status
+
+
 class RoutingPage:
     """Fake Page serving per-(year, month) HTML parsed from the goto URL;
-    months in failing_months raise on navigation."""
+    months in failing_months raise on navigation, months in
+    status_by_month return a fake Response with that HTTP status."""
 
-    def __init__(self, html_by_month=None, failing_months=(), fail_times=None):
+    def __init__(self, html_by_month=None, failing_months=(), fail_times=None, status_by_month=None):
         self.goto_calls = []
         self._current_url = ""
         self.html_by_month = html_by_month or {}
         self.failing_months = set(failing_months)
         self.fail_times = dict(fail_times or {})
+        self.status_by_month = dict(status_by_month or {})
 
     def _ym(self):
         m = re.search(r"/(\d{4})/(\d{2})/", self._current_url)
@@ -235,6 +242,9 @@ class RoutingPage:
         if self.fail_times.get(self._ym(), 0) > 0:
             self.fail_times[self._ym()] -= 1
             raise RuntimeError("transient navigation failed")
+        if self._ym() in self.status_by_month:
+            return _FakeResponse(self.status_by_month[self._ym()])
+        return _FakeResponse(200)
 
     async def content(self):
         return self.html_by_month.get(self._ym(), "<html><body></body></html>")
@@ -296,6 +306,18 @@ def test_collect_posts_navigation_failure_raises_after_retries(monkeypatch):
     dec_calls = [u for u in page.goto_calls if "/2021/12/" in u]
     assert len(dec_calls) == lj_archiver.MAX_RETRIES
     assert "/2021/01/" in " ".join(page.goto_calls)
+
+
+def test_collect_posts_http_error_status_raises_after_retries(monkeypatch):
+    monkeypatch.setattr(lj_archiver, "RETRY_DELAY", 0)
+    html = {(2021, m): _one_post_html(2021, m) for m in range(1, 13)}
+    # Playwright does not raise on HTTP 500: goto returns a Response.
+    # December even has valid-looking HTML, but the status must fail.
+    page = RoutingPage(html, status_by_month={(2021, 12): 500})
+    with pytest.raises(RuntimeError, match=r"2021/12"):
+        asyncio.run(collect_posts(page, "example", 2021, 2021, FakePbar()))
+    dec_calls = [u for u in page.goto_calls if "/2021/12/" in u]
+    assert len(dec_calls) == lj_archiver.MAX_RETRIES
 
 
 def test_collect_posts_transient_navigation_failure_is_retried(monkeypatch):

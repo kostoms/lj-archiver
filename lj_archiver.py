@@ -765,7 +765,11 @@ async def collect_posts(page: Page, username: str, start_year: int, end_year: in
                 # calendar page is success (no posts), not a failure.
                 for attempt in range(MAX_RETRIES):
                     try:
-                        await page.goto(archive_url, wait_until="domcontentloaded", timeout=int(DEFAULT_PAGE_TIMEOUT * 1000))
+                        response = await page.goto(archive_url, wait_until="domcontentloaded", timeout=int(DEFAULT_PAGE_TIMEOUT * 1000))
+                        # Playwright does not raise on HTTP errors: a
+                        # 404/500 response must not pass as an empty month.
+                        if response is not None and response.status >= 400:
+                            raise RuntimeError(f"HTTP {response.status} for {archive_url}")
                         await page.wait_for_timeout(int(DEFAULT_PAGE_PAUSE * 1000))
                         html = await page.content()
                         break
@@ -813,7 +817,7 @@ async def collect_posts(page: Page, username: str, start_year: int, end_year: in
 # -------------------- Archive Post --------------------
 async def archive_post(context: BrowserContext, post_info: dict, base_dir: Path, checkpoint: dict,
                        pdf: bool, md: bool, epub: bool, warc: bool, pdfa: bool, 
-                       read_only: bool, pbar: tqdm) -> bool:
+                       read_only: bool, pbar: tqdm, epub_path: Path | None = None) -> bool:
     """Archive a single LiveJournal post in multiple formats.
     
     This function handles the complete archival workflow for a single post:
@@ -848,6 +852,8 @@ async def archive_post(context: BrowserContext, post_info: dict, base_dir: Path,
         pdfa: Whether to convert PDFs to archival PDF/A format
         read_only: If True, only checks status without downloading
         pbar: tqdm progress bar for visual feedback
+        epub_path: Path of the EPUB book file built by run() (read-only
+            EPUB checks also require this file to exist on disk)
     
     Returns:
         bool: True if archiving succeeded, False if failed
@@ -962,7 +968,8 @@ async def archive_post(context: BrowserContext, post_info: dict, base_dir: Path,
                 missing.append("pdfa")
             if md and not (post_md_path.exists() and (md_post_dir / "images").exists()):
                 missing.append("md")
-            if epub and not _epub_data_contains(checkpoint, url, stored_title, epub_date):
+            if epub and (not _epub_data_contains(checkpoint, url, stored_title, epub_date)
+                         or (epub_path is not None and not epub_path.exists())):
                 missing.append("epub")
             if warc and not warc_path.exists():
                 missing.append("warc")
@@ -1151,12 +1158,14 @@ async def run(args):
             
             success_count = 0
             failed_count = 0
-            
+            epub_path = base_dir / f"{args.username}_lj_archive.epub"
+
             for idx, post_info in enumerate(checkpoint["posts"], 1):
                 success = await archive_post(
                     context, post_info, base_dir, checkpoint,
                     pdf=args.pdf, md=args.md, epub=args.epub, warc=args.warc,
-                    pdfa=args.pdfa, read_only=args.read_only, pbar=pbar
+                    pdfa=args.pdfa, read_only=args.read_only, pbar=pbar,
+                    epub_path=epub_path
                 )
                 
                 if success:
@@ -1171,8 +1180,14 @@ async def run(args):
                 if idx < total:
                     await asyncio.sleep(DEFAULT_RATE_LIMIT)
             
+            # With no posts, archive_post never runs: still verify the
+            # EPUB book file itself in read-only mode.
+            if args.read_only and args.epub and total == 0 and not epub_path.exists():
+                logger.error(f"Read-only check: EPUB file missing: {epub_path}")
+                failed_count += 1
+
             await browser.close()
-            
+
             # Create EPUB if requested, restricted to the requested
             # year range (same-user range changes retain epub_data in
             # the checkpoint, which may hold out-of-range entries).
@@ -1187,9 +1202,17 @@ async def run(args):
                         f"Excluded {excluded} EPUB entries outside "
                         f"{args.start_year}-{args.end_year}"
                     )
-                if epub_entries:
+                if not epub_entries:
+                    # A book from a previous run must not remain and
+                    # look like the book for this (empty) range.
+                    logger.error(
+                        "No EPUB entries in the requested year range; "
+                        f"removing stale EPUB file: {epub_path}"
+                    )
+                    epub_path.unlink(missing_ok=True)
+                    failed_count += 1
+                else:
                     pbar.set_description("Creating EPUB")
-                    epub_path = base_dir / f"{args.username}_lj_archive.epub"
                     if not create_epub(epub_entries, args.username, epub_path):
                         logger.error("EPUB creation failed")
                         failed_count += 1
