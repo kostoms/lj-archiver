@@ -1,4 +1,5 @@
 import asyncio
+import re
 
 import lj_archiver
 from lj_archiver import collect_posts, parse_month_page
@@ -186,3 +187,91 @@ def test_collect_posts_uses_page_timeout_and_collects_posts():
     }
     # Sanity: DEFAULT_PAGE_TIMEOUT default is 30 seconds.
     assert lj_archiver.DEFAULT_PAGE_TIMEOUT == 30.0
+
+
+def _one_post_html(year, month, day=15):
+    return f"""
+    <html><body>
+    <dt><a href="https://example.livejournal.com/{year}/{month:02d}/{day:02d}/">{day}</a></dt>
+    <dd class="viewsubjects">09:05: <a href="https://example.livejournal.com/{year}/{month:02d}/{day:02d}/1.html">Post {year}-{month:02d}</a></dd>
+    </body></html>
+    """
+
+
+class RoutingPage:
+    """Fake Page serving per-(year, month) HTML parsed from the goto URL;
+    months in failing_months raise on navigation."""
+
+    def __init__(self, html_by_month=None, failing_months=()):
+        self.goto_calls = []
+        self._current_url = ""
+        self.html_by_month = html_by_month or {}
+        self.failing_months = set(failing_months)
+
+    def _ym(self):
+        m = re.search(r"/(\d{4})/(\d{2})/", self._current_url)
+        return (int(m.group(1)), int(m.group(2))) if m else None
+
+    async def goto(self, url, **kwargs):
+        self.goto_calls.append(url)
+        self._current_url = url
+        if self._ym() in self.failing_months:
+            raise RuntimeError("navigation failed")
+
+    async def content(self):
+        return self.html_by_month.get(self._ym(), "<html><body></body></html>")
+
+    async def wait_for_timeout(self, ms):
+        pass
+
+
+def _visited_year_months(page):
+    return {
+        (int(m.group(1)), int(m.group(2)))
+        for url in page.goto_calls
+        for m in [re.search(r"/(\d{4})/(\d{2})/", url)]
+    }
+
+
+def test_collect_posts_single_year_range_boundaries():
+    html = {(2021, m): _one_post_html(2021, m) for m in range(1, 13)}
+    page = RoutingPage(html)
+    posts = asyncio.run(collect_posts(page, "example", 2021, 2021, FakePbar()))
+    # Exactly the 12 months of 2021 are visited, nothing outside.
+    assert _visited_year_months(page) == {(2021, m) for m in range(1, 13)}
+    assert len(posts) == 12
+    # Collected posts come back sorted by (date, time) ascending.
+    assert posts[0]["date"] == "2021-01-15"
+    assert posts[-1]["date"] == "2021-12-15"
+
+
+def test_collect_posts_multi_year_range_is_inclusive():
+    html = {
+        (y, m): _one_post_html(y, m) for y in (2020, 2021) for m in range(1, 13)
+    }
+    page = RoutingPage(html)
+    posts = asyncio.run(collect_posts(page, "example", 2020, 2021, FakePbar()))
+    visited = _visited_year_months(page)
+    assert visited == {(y, m) for y in (2020, 2021) for m in range(1, 13)}
+    assert (2020, 1) in visited and (2021, 12) in visited
+    assert len(page.goto_calls) == 24
+    assert len(posts) == 24
+
+
+def test_collect_posts_empty_months_are_skipped():
+    page = RoutingPage({(2021, 6): _one_post_html(2021, 6)})
+    posts = asyncio.run(collect_posts(page, "example", 2021, 2021, FakePbar()))
+    assert len(page.goto_calls) == 12
+    assert len(posts) == 1
+    assert posts[0]["date"] == "2021-06-15"
+
+
+def test_collect_posts_navigation_failure_skips_month_and_continues():
+    html = {(2021, m): _one_post_html(2021, m) for m in range(1, 13)}
+    # December is visited first (descending iteration): failing there
+    # must not abort collection of the remaining months.
+    page = RoutingPage(html, failing_months={(2021, 12)})
+    posts = asyncio.run(collect_posts(page, "example", 2021, 2021, FakePbar()))
+    assert len(posts) == 11
+    assert all(not p["date"].startswith("2021-12") for p in posts)
+    assert "/2021/01/" in " ".join(page.goto_calls)
