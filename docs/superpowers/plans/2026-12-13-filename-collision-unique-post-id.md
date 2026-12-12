@@ -4,7 +4,7 @@
 
 **Goal:** Give every journal post a unique, stable filename so two different posts can never overwrite each other's PDF/PDF/A/Markdown/WARC files, and migrate existing archives (old-style filenames) forward automatically on the next run.
 
-**Architecture:** The post's LiveJournal ID, extracted from its URL, becomes the filename suffix: `{date}_{time}.{sanitized_title}.{post_id}`. A post whose URL has no extractable ID keeps the current name unchanged — unless another ID-less post in the same run would produce the same legacy name, in which case the colliding ID-less posts get sequential synthetic suffixes `n1`, `n2`, … (letter-prefixed so they can never be mistaken for a real post ID), assigned deterministically by sorted URL. `archive_post` computes both the new base and the legacy base; in normal mode it renames legacy files (PDF, PDF/A, WARC, the Markdown file + its `images/` companion dir, fixing image links inside the Markdown) to the new names before the existing existence/done checks, so an existing archive is migrated in place without re-downloading. Read-only mode never renames but accepts a legacy file as satisfying the existence check.
+**Architecture:** The post's LiveJournal ID, extracted from its URL, becomes the filename suffix: `{date}_{time}.{sanitized_title}.{post_id}`. A post whose URL has no extractable ID keeps the current name unchanged — unless another ID-less post in the same run would produce the same legacy name, in which case the colliding ID-less posts get sequential synthetic suffixes `n1`, `n2`, … (letter-prefixed so they can never be mistaken for a real post ID), assigned deterministically by sorted URL. `archive_post` computes both the new base and the legacy base; in normal mode it renames legacy files (PDF, PDF/A, WARC, the Markdown file + its `images/` companion dir, fixing image links inside the Markdown) to the new names before the existing existence/done checks, so an existing archive is migrated in place without re-downloading. Read-only mode never renames but accepts a legacy file as satisfying the existence check. Additionally, `run()` refuses to operate on an archive directory whose checkpoint belongs to a different username: `checkpoint.json` meta already stores the owner username, and a mismatch (canonicalized for case/`_` vs `-`) aborts with an explanatory error and exit code 1 before the browser is even launched — one output directory is one journal, enforced instead of merely documented.
 
 **Tech Stack:** Python ≥3.9, stdlib only (`re`, `urllib.parse` already used), existing offline pytest suite with `FakePage`/`FakeContext` fixtures.
 
@@ -15,7 +15,7 @@
 - Tests are offline only (no network, no real LiveJournal): reuse the fake-page patterns in `tests/test_archive_post.py`; run with `venv/bin/python -m pytest -q`.
 - Monolith stays: no module split; new pure helpers live next to `sanitize_filename()` / `normalize_url()` in `lj_archiver.py`.
 - Checkpoint format does not change: done-tracking stays keyed by URL (`pdf_done`, `md_done`, …). The filename resolution cache is a private in-memory key (`_filename_bases`, stripped by `save_checkpoint` like `_epub_url_set`) and is never persisted.
-- One output directory = one journal (documented assumption, see decision 5). Post IDs are unique within a journal; that is the uniqueness basis for the suffix.
+- One output directory = one journal, enforced by the checkpoint owner guard (decision 8), not just documented. Post IDs are unique within a journal; that is the uniqueness basis for the suffix.
 - Never read the contents of `archive*/` directories or `.env` values while working on this.
 - Local git commits only per task; push to `origin master` (Forgejo, HTTP) after the final task.
 - EPUB is unaffected: book filename is already per-username (`{username}_lj_archive.epub`), per-post EPUB entry files are already keyed by URL hash (`epub_entry_id`, `lj_archiver.py:438`), and chapter image names are index-prefixed in `create_epub`.
@@ -23,10 +23,11 @@
 ## Design decisions (made here, not left to the implementer)
 
 1. **Suffix = the post's LJ ID extracted from the URL** (`/(\d+)\.html$` on the last path segment of `normalize_url(url)`), e.g. `2020-05-12_14-30.My_Post.123456789.pdf`. Within one journal the ID is unique, human-meaningful, and stable. (A URL-hash suffix was considered and rejected by the user in favour of the readable ID.)
-2. **ID-less posts: no suffix unless they collide.** If `extract_post_id` returns `None` and no other ID-less post in the current post list shares the same legacy base, the filename is exactly today's name (zero churn for such posts). If two or more ID-less posts share a legacy base, they get `.n1`, `.n2`, … assigned in sorted-URL order (deterministic across runs given the same post list). The `n` prefix guarantees a synthetic suffix can never look like a real post ID. A mixed group (one post with ID, one without, same legacy base) is **not** a collision: names are `base.{id}` vs `base` and already differ.
+2. **ID-less posts: no suffix unless they collide.** If `extract_post_id` returns `None` and no other ID-less post in the current post list shares the same legacy base, the filename is exactly today's name (zero churn for such posts). If two or more ID-less posts share a legacy base, they get `.n1`, `.n2`, … assigned in sorted-URL order (deterministic across runs given the same post list). The `n` prefix guarantees a synthetic suffix can never look like a real post ID. A mixed group (one post with ID, one without, same legacy base) is **not** a collision: names are `base.{id}` vs `base` and already differ. Grouping for ID-less peers uses a filesystem-safe key — `NFC(legacy_base).casefold()` — so titles differing only by letter case (`Post` vs `post`) or by Unicode normalization form (NFC vs NFD `café`) also count as colliding and get `n*` suffixes; this keeps names unique on case-/normalization-insensitive filesystems (Windows/macOS), not just Linux.
 3. **Collision groups are computed once per run, not per post.** `build_filename_bases(posts)` groups by legacy base; `archive_post` caches the resulting `url → base` dict in `checkpoint["_filename_bases"]` on first use (private key, never serialized). This avoids re-scanning/sanitizing all posts for every post (the O(N²) mistake from issue #1 must not come back). If `post_info` is not in the cached map (direct/unit calls without a `posts` list), fall back to computing its base with `posts=[post_info]`.
 4. **Migration = rename, not regenerate.** On the first run after upgrade, `archive_post` renames legacy → new per format **before** the done/existence logic (and never in read-only mode; skipped entirely when new base == legacy base). If both new and legacy exist, new wins and legacy is left untouched. If a rename fails, log a warning and continue — the existence checks then simply regenerate that format at the new path (correct, just re-downloads). The Markdown companion dir is renamed too, and `./{legacy_base}/images/` links inside the Markdown are rewritten to `./{new_base}/images/`, otherwise migrated Markdown would link to a nonexistent directory.
-5. **No per-username subdirectories.** The tool archives the user's own journal into an output directory; per-user subdirs are unnecessary complexity and would relocate `checkpoint.json`, breaking existing archives. Accepted consequence: reusing one output directory for a *different* journal is unsupported (post IDs are only unique within a journal, so cross-journal collisions become possible again; the checkpoint already discards the previous journal's post list/`epub_data` on username change, but files would share `pdf/<year>/` etc.). Document "one output directory per journal" in README.
+5. **No per-username subdirectories.** The tool archives the user's own journal into an output directory; per-user subdirs are unnecessary complexity and would relocate `checkpoint.json`, breaking existing archives. Instead, cross-journal reuse of a directory is *refused* by the owner guard (decision 8). Document "one output directory per journal" in README.
+8. **Checkpoint owner guard (hard error on wrong directory).** `checkpoint.json` meta stores the username the archive was made for. In `run()`, immediately after `load_checkpoint` (before login/browser launch, in both normal and read-only modes), if a stored owner exists and does not match `--username` under canonicalization (strip, lowercase, `_` → `-`, so `Alice_Smith` ≡ `alice-smith`), log an explanation — directory belongs to user X, you passed Y, use a separate `--output` per journal (or `--username X` for this directory; to start over use an empty directory, merely deleting `checkpoint.json` in a populated dir risks collisions with leftover files) — and return 1 without touching anything. A checkpoint with no stored owner (absent file, empty/absent meta, legacy pre-meta file) does not block: the current username is adopted and recorded by the existing `refresh_checkpoint_meta` flow. The guard relies on `checkpoint.json` being present; deleting it defeats the guard (documented residual risk). Note this supersedes the previous "username change discards posts/epub_data and continues" behaviour of `run()` — `refresh_checkpoint_meta` itself is unchanged (still only reachable for same-user range changes and legacy adoption), and its epub-clearing on direct username change remains as defence in depth for non-`run()` callers.
 6. **Already-collided archives are only partially healable.** If two posts already shared one legacy file, the first post processed renames it (its content may actually be the other post's — undetectable in general), and the second finds no legacy file left and regenerates correctly. Document this limitation and the manual cure (delete the suspect suffixed file; the next run regenerates it because "done" requires the file to exist).
 7. **Codified byte budget:** title is capped at 100 chars / 200 UTF-8 bytes by `sanitize_filename()` (`lj_archiver.py:154-165`, `SANITIZE_MAX_BYTES=200`, tuned as "200 + 22 < 255B limit"). The suffix adds ≤13 bytes for realistic LJ IDs (≤12 digits + dot) and 3-4 bytes for `n1`/`n2`; worst realistic case `17 (date_time.) + 200 (title) + 13 (suffix) + 4 (.pdf) = 234 bytes < 255`. No change to the cap needed; a test pins the worst case with a 12-digit ID.
 
@@ -39,6 +40,8 @@
 5. Read-only mode against an un-migrated archive (legacy files only) must report complete, and must not rename anything.
 6. A past collision in a legacy archive: after the first post renames the shared legacy file, the second post (different URL, same legacy base) must regenerate its file instead of believing the renamed one is its own.
 7. Worst-case filename byte length (long emoji/Cyrillic title + 12-digit ID suffix + `.pdf`) stays ≤ 255 bytes; filename resolution for many posts is built once (cache), not recomputed per post.
+8. Every filename-collision variant has a dedicated test: identical date/time/title with different IDs; titles colliding via sanitize replacements (`A/B` vs `A?B`), via spaces-vs-underscores (`My post` vs `My_post`), via 100-char truncation, via byte-cap truncation (Cyrillic/emoji), via empty/punctuation-only titles → `untitled`; case-only differences (ID-less → `n*`); Unicode normalization differences (ID-less → `n*`); ID-less single/pair/trio; mixed ID + ID-less; same post re-run (stable name, no duplicates, http/https/query/trailing-slash URL forms give the same suffix).
+9. Wrong-directory protection: checkpoint with a different stored username → `run()` returns 1 before launching the browser or touching files, with the explanation logged; same username in a format variant (`alice-smith` vs `alice_smith`, case) proceeds; checkpoint without meta (legacy) adopts the current username instead of blocking.
 
 ---
 
@@ -102,6 +105,19 @@ def test_long_title_with_id_suffix_stays_within_255_bytes():  # Focus 7
         "2020-05-12", "14:30", "😀" * 100)
     assert len(f"{base}.pdf".encode("utf-8")) <= 255
 ```
+
+Plus one dedicated test per remaining Review Focus 8 variant (same file):
+- sanitize-replacement collisions: `A/B` vs `A?B`, `A:B` vs `A|B` (different IDs → distinct);
+- space-vs-underscore: `My post` vs `My_post` (different IDs → distinct);
+- 100-char truncation: `"a"*100 + "X"` vs `"a"*100 + "Y"` (different IDs → distinct);
+- byte-cap truncation: `"п"*100 + "X"` vs `"п"*100 + "Y"` (different IDs → distinct, ≤255B);
+- empty titles: `""`, `"   "`, `"..."` all sanitize to `untitled` (different IDs → distinct);
+- case-only titles `Post`/`post`: with IDs → distinct by ID; ID-less → `.n1`/`.n2` (casefold grouping);
+- Unicode normalization: `café` NFC vs NFD, ID-less → `.n1`/`.n2`;
+- ID-less trio → `.n1`/`.n2`/`.n3` by sorted URL; ID-less posts with different titles/dates → no suffix;
+- URL forms of the same post (`http`/`https`, trailing `/`, `?mode=reply`) → identical suffix;
+- duplicate URL entries in the post list → same base;
+- agreement: for a mixed post list, `post_filename_base(p..., posts)` equals `build_filename_bases(posts)[p.url]` for every post.
 
 - [ ] **Step 2: Run test to verify it fails**
 
@@ -200,7 +216,61 @@ git add lj_archiver.py tests/test_archive_post.py
 git commit -m "fix: per-post filenames with LJ ID suffix (n1/n2 fallback) + legacy rename migration"
 ```
 
-### Task 3: Docs (README EN/RU + CHANGELOG)
+### Task 3: Checkpoint owner guard in run()
+
+**Files:**
+- Modify: `lj_archiver.py` (pure predicate next to `checkpoint_matches` ~line 583; early check in `run()` right after `load_checkpoint` ~line 1325)
+- Test: `tests/test_checkpoint.py` (predicate unit tests), `tests/test_run.py` (integration)
+
+**Interfaces:**
+- Produces: `_canonical_username(username: str) -> str` — `strip().lower().replace("_", "-")` (non-str/empty → `""`).
+- Produces: `foreign_checkpoint_owner(cp: dict, username: str) -> str | None` — the stored owner username iff meta has a non-empty string `username` whose canonical form differs from the given one; otherwise `None` (match, or no owner recorded: absent/empty/non-dict meta).
+- `run()` behaviour: after `checkpoint = load_checkpoint(base_dir)`, if `foreign_checkpoint_owner(...)` is not `None`: `logger.error` the explanation (directory, stored owner, given username, separate `--output` per journal / correct `--username` / fresh empty directory advice) and `return 1` — before `async_playwright`, login, or any file writes. Applies in read-only mode too (same early position).
+
+- [ ] **Step 1: Write the failing tests**
+
+```python
+# tests/test_checkpoint.py — predicate matrix
+def test_foreign_owner_exact_match_is_none(): ...
+def test_foreign_owner_different_user_returns_owner(): ...
+def test_foreign_owner_case_and_underscore_variants_match(): ...
+    # meta "Alice_Smith" vs arg "alice-smith" and vice versa -> None
+def test_foreign_owner_missing_or_empty_meta_is_none(): ...
+    # {}, {"meta": {}}, {"meta": {"username": ""}}, {"meta": None} -> None
+
+# tests/test_run.py — integration (preset checkpoint file via _setup_with_posts)
+def test_run_refuses_foreign_username_without_browser(tmp_path, monkeypatch):
+    # meta username "alice", args.username "bob": async_playwright replaced
+    # with a raiser; run() == 1 and checkpoint file bytes unchanged.
+def test_run_allows_username_format_variant(tmp_path, monkeypatch):
+    # meta "alice-smith", args "alice_smith" (collect stubbed): run proceeds -> 0.
+def test_run_legacy_checkpoint_without_meta_adopts_username(tmp_path, monkeypatch):
+    # checkpoint file with no "meta" key: run proceeds and the saved
+    # checkpoint afterwards records meta.username == args.username.
+```
+
+- [ ] **Step 2: Run tests to verify they fail**
+
+Run: `venv/bin/python -m pytest tests/test_checkpoint.py tests/test_run.py -q -k "foreign or refuses or variant or adopts"`
+Expected: FAIL (`foreign_checkpoint_owner` undefined; run() currently proceeds).
+
+- [ ] **Step 3: Implement**
+
+Predicate after `checkpoint_matches`. In `run()`, insert the check immediately after `checkpoint = load_checkpoint(base_dir)` (logger is already configured there) and before the tqdm/browser block. Keep every added line ≤88 chars.
+
+- [ ] **Step 4: Run tests to verify they pass**
+
+Run: `venv/bin/python -m pytest -q`
+Expected: PASS — whole suite green, including all previous `run()` tests (their fixtures use matching username `alice`).
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add lj_archiver.py tests/test_checkpoint.py tests/test_run.py
+git commit -m "fix: refuse to run on an archive directory belonging to another username"
+```
+
+### Task 4: Docs (README EN/RU + CHANGELOG)
 
 **Files:**
 - Modify: `README.md`, `README.ru.md` (Archive Structure naming pattern line and tree example; Troubleshooting/Known Trade-offs notes)
@@ -211,7 +281,7 @@ git commit -m "fix: per-post filenames with LJ ID suffix (n1/n2 fallback) + lega
 
 - [ ] **Step 1: Update naming documentation**
 
-Pattern becomes `{date}_{time}.{sanitized_title}.{post_id}.{ext}` (posts whose URL carries no LJ ID keep the plain name, getting a synthetic `.n1`/`.n2` suffix only if another such post would otherwise collide). Tree example filenames gain the `.<id>` segment. Add the decision-5 assumption: **one output directory per journal**.
+Pattern becomes `{date}_{time}.{sanitized_title}.{post_id}.{ext}` (posts whose URL carries no LJ ID keep the plain name, getting a synthetic `.n1`/`.n2` suffix only if another such post would otherwise collide). Tree example filenames gain the `.<id>` segment. State the enforced rule: **one output directory per journal** — the checkpoint records its owner username and the program refuses to run on a directory belonging to a different `--username` (exit 1 with an explanation), in the Archive Structure bullets and by correcting the Interrupted Archiving paragraph / trade-off №2, which currently describe username-change-and-continue behaviour superseded by the owner guard.
 
 - [ ] **Step 2: Document migration + past-collision limitation**
 
@@ -219,10 +289,11 @@ Add to Known Trade-offs / Известные компромиссы (renumber ca
 
 - Existing archives are renamed automatically on the next run (old names → ID-suffixed names, Markdown links fixed); nothing is re-downloaded if the checkpoint already marks posts done.
 - If two posts collided under the old naming, one file was already overwritten in the past and cannot be recovered by renaming; after migration, delete a suspect file (and for Markdown its `images/` folder) and re-run — it will be regenerated because a format counts as done only when its file exists.
+- Re-running with a different `--username` on the same output directory now stops with an error (exit 1) instead of switching journals in place: use a separate `--output` per journal. To start a journal over, use an empty directory — deleting only `checkpoint.json` from a populated archive directory is not enough, leftover files (including the EPUB book of the other user) may then collide or be mistaken for current.
 
 - [ ] **Step 3: CHANGELOG entry**
 
-Under `## [Unreleased]`, new top subsection `### Fixed (filename collisions)`: per-post filenames now end with the LJ post ID from the post URL (ID-less URLs keep the plain name, or get `.n1`/`.n2` on collision); legacy-named files are renamed automatically on the next run; past-collision limitation noted.
+Under `## [Unreleased]`, new top subsection `### Fixed (filename collisions)`: per-post filenames now end with the LJ post ID from the post URL (ID-less URLs keep the plain name, or get `.n1`/`.n2` on collision); legacy-named files are renamed automatically on the next run; past-collision limitation noted. Add a `### Changed` bullet: running with a `--username` different from the one stored in the directory's `checkpoint.json` now exits 1 with an explanation instead of switching the archive to the new user in place (use a separate `--output` per journal).
 
 - [ ] **Step 4: Verify and commit**
 
@@ -239,7 +310,7 @@ git push origin master
 
 ## Self-review notes
 
-- Spec coverage: ID suffix (Tasks 1-2), sanitize-collision source (Task 1 test 2 + suffix by construction), ID-less fallback with `n`-prefix (Task 1 tests 3-5, Task 2 test 2), overwrite consequence (Task 2 test 1), checkpoint-by-URL interplay (migration before existence checks; past-collision test 5), read-only (test 4), docs (Task 3). Per-username directories: explicitly rejected with rationale (decision 5), per user instruction.
-- Review Focus items 1-7 map to tests: 1→Task2 test 1 (pdf+md+warc distinct; pdfa shares pdf's base by construction via `convert_pdf_to_pdfa(post_pdf_path.name)`), 2→Task1 test 2, 3→Task1 tests 3-5 + Task2 test 2, 4→Task2 test 3, 5→Task2 test 4, 6→Task2 test 5, 7→Task1 byte test + cache design (decision 3).
-- No interface drift: helpers produced in Task 1 with exact signatures; Task 2 consumes them unchanged; docs consume the final pattern in Task 3.
+- Spec coverage: ID suffix (Tasks 1-2), all sanitize/truncation/case/Unicode collision variants (Task 1 test matrix, Review Focus 8), ID-less fallback with `n`-prefix (Task 1 tests, Task 2 test 2), overwrite consequence (Task 2 test 1), checkpoint-by-URL interplay (migration before existence checks; past-collision test 5), read-only (test 4), checkpoint owner guard (Task 3), docs (Task 4). Per-username directories: explicitly rejected with rationale (decision 5), per user instruction.
+- Review Focus items 1-9 map to tests: 1→Task2 test 1 (pdf+md+warc distinct; pdfa shares pdf's base by construction via `convert_pdf_to_pdfa(post_pdf_path.name)`), 2→Task1 matrix, 3→Task1 tests 3-5 + Task2 test 2, 4→Task2 test 3, 5→Task2 test 4, 6→Task2 test 5, 7→Task1 byte test + cache design (decision 3), 8→Task1 full matrix + Task2 tests, 9→Task3 predicate + run() integration tests.
+- No interface drift: helpers produced in Task 1 with exact signatures; Task 2 consumes them unchanged; Task 3 predicate is independent; docs consume the final pattern in Task 4.
 - Known accepted edge: `n`-numbering is derived from the current post list (sorted URLs); if a new ID-less colliding post appears in a later collection, numbers of existing group members can shift, their files then miss the existence check and are regenerated under the new names (correct content, extra download, orphaned old `n*` files). Rare (requires ID-less URLs), accepted.
