@@ -134,6 +134,8 @@ archive/
 ├── logs/
 │   ├── archiver_20250104_143022.log
 │   └── errors.log
+├── epub-data/     # only when --epub is enabled
+│   └── <id>.json  # one file per post: HTML + base64 images
 └── checkpoint.json
 ```
 
@@ -143,6 +145,7 @@ archive/
 - **warc/**: WARC 1.0 files organized by year (only with `--warc`)
 - **\*.epub**: EPUB book containing all posts (if --epub enabled; language auto-detected: `ru` if Cyrillic, else `en`)
 - **logs/**: Detailed operation logs and error tracking
+- **epub-data/**: Per-post EPUB entry files (HTML + base64 images), one JSON file per post (only with `--epub`); `checkpoint.json` stores only small refs (`id`, `url`, `title`, `date`) to these files, so the checkpoint stays small and saves are fast
 - **checkpoint.json**: Resume state (automatically managed)
 
 ## Command Line Options
@@ -320,14 +323,16 @@ The checkpoint records the username and year range it was made for. If you re-ru
 
 ### Images That Fail to Download
 
-If an image cannot be downloaded after retries, the post is still archived without that image and marked done — this partial copy is accepted by design, and reruns will not retry the missing image automatically. To retry manually, delete the post's `.md` file (and its companion `images/` directory): the next run detects the missing file despite the checkpoint entry and downloads again. Alternatively, remove the post URL from `md_done`/`epub_data` in `checkpoint.json` (back it up first).
+If an image cannot be downloaded after retries, the post is still archived without that image and marked done — this partial copy is accepted by design, and reruns will not retry the missing image automatically. To retry manually, delete the post's `.md` file (and its companion `images/` directory): the next run detects the missing file despite the checkpoint entry and downloads again. Alternatively, remove the post URL from `md_done` or its ref from `epub_data` in `checkpoint.json` (back it up first).
 
 ### Known Trade-offs
 
 1. If one month fails to load after all retry attempts (3 attempts; 5s and 10s waits by default), collection stops with an error and a non-zero exit code. Posts from months that loaded successfully are not saved to `checkpoint.json`, and the next run collects the post list again from the beginning. This takes longer, but an incomplete post list is never treated as complete.
-2. If `checkpoint.json` has no username (legacy file) or the username changes, the collected EPUB data is removed from `checkpoint.json`. Marks for finished PDF, Markdown, WARC and PDF/A formats remain, and existing files are not deleted. If EPUB is requested, the affected posts are processed again and their images are downloaded again.
+2. If `checkpoint.json` has no username (legacy file) or the username changes, the collected EPUB refs are removed from `checkpoint.json`. Marks for finished PDF, Markdown, WARC and PDF/A formats remain, and existing files are not deleted (now-orphaned `epub-data/*.json` files of the previous setup also stay on disk). If EPUB is requested, the affected posts are processed again and their images are downloaded again.
 3. Markdown counts as finished only if both the `.md` file and its `images/` folder exist. If the `images/` folder is missing, the Markdown file is created again and the images are downloaded again. This is extra work, but it prevents Markdown files that link to missing images.
 4. If `checkpoint.json` cannot be written, the program stops and exits with a non-zero code. Posts after the last successful save are not processed in that run. After the disk problem is fixed, the next run performs that work.
+5. `checkpoint.json` is saved periodically during a run (every 10 posts) and once more at the end, instead of after every post. If the program is interrupted between two saves, up to 9 already-processed posts are not recorded and will be redone on the next run; per-post EPUB entry files in `epub-data/` are written immediately and are not lost.
+6. A legacy `checkpoint.json` with inline EPUB data (full HTML/base64 images) is migrated automatically on first load: entries are moved to `epub-data/<id>.json` files and replaced by refs. Downgrade compatibility is not provided: an older version reading a migrated checkpoint would not find the inline HTML and would build an incomplete EPUB — keep a backup of the legacy checkpoint if you need to roll back.
 
 ### Corrupted Checkpoint
 

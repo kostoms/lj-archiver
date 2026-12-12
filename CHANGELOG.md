@@ -50,6 +50,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Style: long lines added by the review passes wrapped to the PEP 8 limit
 
 ### Changed
+- EPUB storage split out of the checkpoint: per-post entries (HTML + base64 images) now live in `epub-data/<id>.json` files, `checkpoint.json` keeps only small refs (`id`, `url`, `title`, `date`); legacy inline checkpoints are migrated automatically on first load. No downgrade compatibility: older versions reading a migrated (refs-only) checkpoint would build an incomplete EPUB
+- EPUB lookup is now O(1) via an in-memory URL set instead of a linear scan of `epub_data` after every post
+- Checkpoint saves during the post loop are now periodic (every 10 posts) plus a final save, instead of a full serialization after every post; a crash between saves may redo up to 9 posts (EPUB entry files are written immediately and are not lost)
 - Docs: separate Linux/macOS and Windows PowerShell instructions (activation, test commands); cron/Task Scheduler examples now call the venv interpreter; dependencies described as minimum versions (`>=`), not pinned; examples no longer pass `--password` on the command line (use `LJ_PASSWORD`/`.env`)
 - License changed from MIT to GNU AGPL-3.0-or-later (see LICENSE; SPDX identifier added to `lj_archiver.py` header)
 - Minimum Python version documented as 3.9 (was 3.10): the code uses no 3.10-only features; the floor is set by `argparse.BooleanOptionalAction`
