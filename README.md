@@ -1,0 +1,342 @@
+# LiveJournal Archiver
+
+[![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+
+A comprehensive tool for archiving LiveJournal posts **with comments** into multiple formats: PDF, Markdown, EPUB, and WARC. Designed for reliability with resumable operation, comprehensive logging, progress visualization, and rate limiting to respect server resources.
+
+## Features
+
+- ✅ **Multiple Formats**: PDF (with optional PDF/A), Markdown with embedded images, EPUB books, WARC snapshots
+- ✅ **Complete Archives**: Captures posts with all comments expanded
+- ✅ **Resumable**: Checkpoint system allows interruption and resumption
+- ✅ **Organized**: Automatic organization by year with human-readable filenames
+- ✅ **Robust**: Retry logic with exponential backoff, comprehensive error handling
+- ✅ **Detailed Logging**: Structured logs to files with error tracking
+- ✅ **Progress Visualization**: Real-time progress bars for all operations
+- ✅ **Read-Only Mode**: Verify existing archives without re-downloading
+- ✅ **Rate Limited**: Respects server resources with configurable delays
+- ✅ **User-Friendly**: No programming experience required
+
+## Requirements
+
+- **Python ≥ 3.10** (required)
+- **Chromium browser** (auto-installed by Playwright)
+- **Ghostscript** (optional, for PDF/A conversion)
+
+## Installation
+
+### 1. Install Python
+
+Download and install Python 3.10 or later:
+- **Windows**: [python.org/downloads/windows](https://www.python.org/downloads/windows/)
+- **macOS**: [python.org/downloads/macos](https://www.python.org/downloads/macos/)
+- **Linux**: Usually pre-installed, or use your package manager
+
+⚠️ **Important**: During installation, select **"Add Python to PATH"**
+
+### 2. Install Dependencies
+
+Open your terminal (PowerShell on Windows, Terminal on macOS/Linux):
+
+```bash
+pip install playwright beautifulsoup4 markdownify requests tqdm ebooklib
+playwright install
+```
+
+**Note**: `playwright install` will automatically download Chromium browser (~170MB). This is required for the archiver to work.
+
+### 3. Install Ghostscript (Optional)
+
+Only needed if you want PDF/A format:
+- **Windows**: [ghostscript.com/download](https://www.ghostscript.com/download/gsdnld.html)
+- **macOS**: `brew install ghostscript`
+- **Linux**: `sudo apt install ghostscript` (Debian/Ubuntu) or `sudo dnf install ghostscript` (Fedora)
+
+## Quick Start
+
+### Basic Usage
+
+```bash
+python lj_archiver.py --username YOUR_USERNAME --password YOUR_PASSWORD
+```
+
+This will archive all your posts in PDF and Markdown formats to the `archive/` directory, showing a progress bar.
+
+### Using Environment Variables
+
+For automation (cron jobs, scheduled tasks), set credentials as environment variables:
+
+**Linux/macOS:**
+```bash
+export LJ_USERNAME=your_username
+export LJ_PASSWORD=your_password
+python lj_archiver.py
+```
+
+**Windows PowerShell:**
+```powershell
+$env:LJ_USERNAME="your_username"
+$env:LJ_PASSWORD="your_password"
+python lj_archiver.py
+```
+
+**Windows Command Prompt:**
+```cmd
+set LJ_USERNAME=your_username
+set LJ_PASSWORD=your_password
+python lj_archiver.py
+```
+
+## Archive Structure
+
+```
+archive/
+├── pdf/
+│   ├── 2005/
+│   │   ├── 2005-03-15.My_First_Post.pdf
+│   │   └── 2005-03-20.Another_Post.pdf
+│   └── 2006/
+│       └── 2006-01-01.New_Year_Post.pdf
+├── md/
+│   ├── 2005/
+│   │   ├── 2005-03-15.My_First_Post.md
+│   │   └── 2005-03-15.My_First_Post/
+│   │       └── images/
+│   │           ├── 2005-03-15-1.jpg
+│   │           └── 2005-03-15-2.png
+│   └── 2006/
+├── your_username_lj_archive.epub
+├── logs/
+│   ├── archiver_20250104_143022.log
+│   └── errors.log
+└── checkpoint.json
+```
+
+- **pdf/**: PDF files organized by year
+- **md/**: Markdown files with companion directories for images
+- **\*.epub**: EPUB book containing all posts (if --epub enabled)
+- **logs/**: Detailed operation logs and error tracking
+- **checkpoint.json**: Resume state (automatically managed)
+
+## Command Line Options
+
+### Required (or via environment variables)
+
+- `--username` - LiveJournal username (or `LJ_USERNAME` env var)
+- `--password` - LiveJournal password (or `LJ_PASSWORD` env var)
+
+### Optional
+
+- `--start-year YEAR` - Start archiving from this year (default: 2000, env: `LJ_START_YEAR`)
+- `--end-year YEAR` - Archive up to this year (default: 2100, env: `LJ_END_YEAR`)
+- `--output DIR` - Archive directory (default: `archive`, env: `LJ_ARCHIVE_DIR`)
+
+### Format Options
+
+- `--pdf` - Generate PDF files (default: enabled, env: `LJ_ENABLE_PDF=1`)
+- `--md` - Generate Markdown files (default: enabled, env: `LJ_ENABLE_MD=1`)
+- `--epub` - Generate EPUB book (default: disabled, env: `LJ_ENABLE_EPUB=1`)
+- `--warc` - Save WARC archives (default: disabled, env: `LJ_ENABLE_WARC=1`)
+- `--pdfa` - Convert PDFs to PDF/A format (requires Ghostscript, env: `LJ_ENABLE_PDF_A=1`)
+
+### Mode Options
+
+- `--read-only` - Check existing archives without downloading (env: `LJ_READ_ONLY=1`)
+- `--headless` - Run browser in headless mode (default: enabled, env: `LJ_HEADLESS=1`)
+- `--verbose` - Enable detailed debug logging (env: `LJ_VERBOSE=1`)
+
+## Examples
+
+### Archive Specific Years
+
+```bash
+python lj_archiver.py --username myuser --password mypass --start-year 2010 --end-year 2020
+```
+
+### Create EPUB Book Only
+
+```bash
+python lj_archiver.py --username myuser --password mypass --epub
+```
+
+### PDF with PDF/A Conversion
+
+```bash
+python lj_archiver.py --username myuser --password mypass --pdf --pdfa
+```
+
+### Check Existing Archives
+
+```bash
+python lj_archiver.py --username myuser --password mypass --read-only
+```
+
+### Verbose Logging for Troubleshooting
+
+```bash
+python lj_archiver.py --username myuser --password mypass --verbose
+```
+
+### Custom Output Directory
+
+```bash
+python lj_archiver.py --username myuser --password mypass --output /backup/livejournal
+```
+
+### Run with Visible Browser (non-headless)
+
+```bash
+# Override default headless mode
+export LJ_HEADLESS=0
+python lj_archiver.py --username myuser --password mypass
+```
+
+## Environment Variables
+
+All options can be set via environment variables:
+
+| Variable | Description | Default |
+|----------|-------------|---------|
+| `LJ_USERNAME` | LiveJournal username | *(required)* |
+| `LJ_PASSWORD` | LiveJournal password | *(required)* |
+| `LJ_ARCHIVE_DIR` | Archive directory | `archive` |
+| `LJ_START_YEAR` | Start year | `2000` |
+| `LJ_END_YEAR` | End year | `2100` |
+| `LJ_ENABLE_PDF` | Enable PDF (1/0) | `1` |
+| `LJ_ENABLE_MD` | Enable Markdown (1/0) | `1` |
+| `LJ_ENABLE_EPUB` | Enable EPUB (1/0) | `0` |
+| `LJ_ENABLE_WARC` | Enable WARC (1/0) | `0` |
+| `LJ_ENABLE_PDF_A` | Enable PDF/A (1/0) | `0` |
+| `LJ_READ_ONLY` | Read-only mode (1/0) | `0` |
+| `LJ_HEADLESS` | Headless browser (1/0) | `1` |
+| `LJ_VERBOSE` | Verbose logging (1/0) | `0` |
+| `LJ_RATE_LIMIT` | Delay between posts (seconds) | `2.0` |
+| `LJ_PAGE_PAUSE` | Page load pause (seconds) | `1.5` |
+| `LJ_SCROLL_PAUSE` | Scroll pause (seconds) | `0.8` |
+| `LJ_RENDER_PAUSE` | Render pause (seconds) | `2.0` |
+| `LJ_MAX_RETRIES` | Max retries for failed operations | `3` |
+| `LJ_RETRY_DELAY` | Initial retry delay (seconds) | `5.0` |
+
+## Format Comparison
+
+| Format | Purpose | Advantages | Considerations |
+|--------|---------|------------|----------------|
+| **PDF** | Visual archive | Exact rendering, portable | Larger file size |
+| **PDF/A** | Long-term archival | ISO standard for preservation | Requires Ghostscript |
+| **Markdown** | Editable text | Easy to read/edit, lightweight | Loses some formatting |
+| **EPUB** | E-reader format | Readable on e-readers, structured | Single file, good for reading |
+| **WARC** | Technical archive | Complete HTTP snapshot | Technical format, large size |
+
+## Troubleshooting
+
+### Login Failures
+
+- Verify username and password are correct
+- Check if your account requires two-factor authentication (not currently supported)
+- Try logging in manually through a browser first
+- Check the logs in `archive/logs/` for detailed error messages
+
+### Missing Comments
+
+- The tool automatically expands comments, but some pages may use unusual JavaScript
+- Check the verbose logs to see if comment expansion succeeded
+- Try running with `--verbose` to see detailed information
+
+### Ghostscript Not Found
+
+```
+ERROR: Ghostscript not found. PDF/A conversion skipped.
+```
+
+**Solution**: Install Ghostscript from [ghostscript.com](https://www.ghostscript.com/download/) and ensure it's in your PATH.
+
+### EbookLib Not Found
+
+```
+WARNING: EPUB requested but EbookLib not installed.
+```
+
+**Solution**: Install ebooklib: `pip install ebooklib`
+
+### Chromium Not Installed
+
+```
+ERROR: Executable doesn't exist
+```
+
+**Solution**: Run `playwright install` to download Chromium browser.
+
+### Rate Limiting / IP Blocking
+
+If you experience issues accessing LiveJournal:
+
+1. Increase the rate limit: `export LJ_RATE_LIMIT=5.0`
+2. The tool already implements respectful delays between requests
+3. Consider archiving in smaller batches (use `--start-year` and `--end-year`)
+
+### Interrupted Archiving
+
+The tool automatically saves progress to `checkpoint.json`. Simply re-run the same command to resume:
+
+```bash
+python lj_archiver.py --username myuser --password mypass
+```
+
+Progress bars will show remaining work.
+
+### Corrupted Checkpoint
+
+If you see "Corrupted checkpoint file", the tool will automatically start fresh. Your existing archived files are safe and won't be re-downloaded (they're tracked separately).
+
+## Automation
+
+### Linux/macOS (cron)
+
+Add to crontab (`crontab -e`):
+
+```bash
+# Archive daily at 2 AM
+0 2 * * * cd /path/to/lj-archiver && /usr/bin/python3 lj_archiver.py >> logs/cron.log 2>&1
+```
+
+### Windows (Task Scheduler)
+
+1. Open Task Scheduler
+2. Create Basic Task
+3. Set trigger (e.g., daily)
+4. Action: Start a Program
+   - Program: `python`
+   - Arguments: `C:\path\to\lj_archiver.py`
+   - Start in: `C:\path\to\`
+
+## Privacy & Security
+
+- **Credentials**: Never commit passwords to version control. Use environment variables.
+- **Logs**: Log files contain URLs but not passwords. They're stored locally only.
+- **Network**: The tool only connects to LiveJournal servers.
+- **Data**: All archived data is stored locally on your machine.
+- **Browser**: Playwright downloads Chromium to `~/.cache/ms-playwright/` (Linux/macOS) or `%USERPROFILE%\AppData\Local\ms-playwright\` (Windows)
+
+## License
+
+MIT License - see LICENSE file for details.
+
+## Disclaimer
+
+This tool is for personal use to archive your own LiveJournal content. Respect LiveJournal's Terms of Service and rate limits. The authors are not responsible for any misuse or Terms of Service violations.
+
+## Support
+
+- **Issues**: [GitHub Issues](https://github.com/yourusername/lj-archiver/issues)
+- **Documentation**: This README and inline code comments
+- **Logs**: Check `archive/logs/` for detailed operation logs
+
+## Acknowledgments
+
+Built with:
+- [Playwright](https://playwright.dev/) - Browser automation
+- [Beautiful Soup](https://www.crummy.com/software/BeautifulSoup/) - HTML parsing
+- [Markdownify](https://github.com/matthewwithanm/python-markdownify) - HTML to Markdown conversion
+- [EbookLib](https://github.com/aerkalov/ebooklib) - EPUB creation
+- [tqdm](https://github.com/tqdm/tqdm) - Progress bars

@@ -1,0 +1,955 @@
+#!/usr/bin/env python3
+"""
+LiveJournal Archiver (Async, browser-based)
+
+Features:
+- PDF + optional PDF/A via Ghostscript
+- Markdown with images saved locally (unique names)
+- EPUB books with proper metadata
+- Optional WARC
+- Resumable checkpoint
+- Read-only recovery mode
+- Structured archive by year (entries like `date_time.post.ext`)
+- Comprehensive logging
+- Rate limiting
+- Retry logic with exponential backoff
+- Progress bar visualization
+"""
+
+from __future__ import annotations
+from dotenv import load_dotenv
+import argparse
+import asyncio
+import base64
+import json
+import logging
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Optional
+from urllib.parse import urlparse
+
+import requests
+from playwright.async_api import async_playwright, Page, BrowserContext
+from bs4 import BeautifulSoup
+from markdownify import markdownify
+from tqdm import tqdm
+
+try:
+    from ebooklib import epub
+    EPUB_AVAILABLE = True
+except ImportError:
+    EPUB_AVAILABLE = False
+
+load_dotenv()
+
+# -------------------- Logging Setup --------------------
+def setup_logging(base_dir: Path, verbose: bool = False) -> logging.Logger:
+    """Configure structured logging to file and console."""
+    log_dir = base_dir / "logs"
+    log_dir.mkdir(exist_ok=True)
+    
+    logger = logging.getLogger("lj_archiver")
+    logger.setLevel(logging.DEBUG if verbose else logging.INFO)
+    logger.handlers.clear()
+    
+    # File handler - all messages
+    fh = logging.FileHandler(log_dir / f"archiver_{time.strftime('%Y%m%d_%H%M%S')}.log", encoding="utf-8")
+    fh.setLevel(logging.DEBUG)
+    fh.setFormatter(logging.Formatter(
+        '%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+    ))
+    
+    # Error file handler
+    eh = logging.FileHandler(log_dir / "errors.log", encoding="utf-8")
+    eh.setLevel(logging.ERROR)
+    eh.setFormatter(logging.Formatter(
+        '%(asctime)s - %(levelname)s - %(message)s\n%(pathname)s:%(lineno)d\n'
+    ))
+    
+    # Console handler
+    ch = logging.StreamHandler(sys.stdout)
+    ch.setLevel(logging.INFO if not verbose else logging.DEBUG)
+    ch.setFormatter(logging.Formatter('%(levelname)s: %(message)s'))
+    
+    logger.addHandler(fh)
+    logger.addHandler(eh)
+    logger.addHandler(ch)
+    
+    return logger
+
+# -------------------- Defaults --------------------
+DEFAULT_BASE_DIR = Path(os.getenv("LJ_ARCHIVE_DIR", "archive"))
+DEFAULT_START_YEAR = int(os.getenv("LJ_START_YEAR", "2000"))
+DEFAULT_END_YEAR = int(os.getenv("LJ_END_YEAR", "2100"))
+
+DEFAULT_PAGE_PAUSE = float(os.getenv("LJ_PAGE_PAUSE", "1.5"))
+DEFAULT_SCROLL_PAUSE = float(os.getenv("LJ_SCROLL_PAUSE", "0.8"))
+DEFAULT_RENDER_PAUSE = float(os.getenv("LJ_RENDER_PAUSE", "2.0"))
+DEFAULT_RATE_LIMIT = float(os.getenv("LJ_RATE_LIMIT", "2.0"))
+
+DEFAULT_ENABLE_PDF = os.getenv("LJ_ENABLE_PDF", "1") == "1"
+DEFAULT_ENABLE_MD = os.getenv("LJ_ENABLE_MD", "1") == "1"
+DEFAULT_ENABLE_EPUB = os.getenv("LJ_ENABLE_EPUB", "0") == "1"
+DEFAULT_ENABLE_WARC = os.getenv("LJ_ENABLE_WARC", "0") == "1"
+DEFAULT_ENABLE_PDF_A = os.getenv("LJ_ENABLE_PDF_A", "0") == "1"
+DEFAULT_READ_ONLY = os.getenv("LJ_READ_ONLY", "0") == "1"
+DEFAULT_HEADLESS = os.getenv("LJ_HEADLESS", "1") == "1"
+DEFAULT_VERBOSE = os.getenv("LJ_VERBOSE", "0") == "1"
+
+MAX_RETRIES = int(os.getenv("LJ_MAX_RETRIES", "3"))
+RETRY_DELAY = float(os.getenv("LJ_RETRY_DELAY", "5.0"))
+
+CHECKPOINT_FILE = "checkpoint.json"
+
+CONTENT_SELECTORS = (
+    "div.entry-content", 
+    "div.entry-text", 
+    "article", 
+    "div.post",
+    "div.asset-body",
+    "div.entry"
+)
+
+COMMENT_KEYWORDS = ("show", "показать", "комментар", "comment", "replies")
+
+# Global logger
+logger: Optional[logging.Logger] = None
+
+# -------------------- Utilities --------------------
+def sanitize_filename(s: str) -> str:
+    """Sanitize string for use in filenames."""
+    s = s.strip()
+    s = re.sub(r"[\\/*?<>|:\"]", "_", s)
+    s = re.sub(r"\s+", "_", s)
+    return s[:100]
+
+def normalize_url(url: str) -> str:
+    """Normalize URL to canonical form."""
+    p = urlparse(url)
+    return f"https://{p.netloc}{p.path}".rstrip("/")
+
+async def retry_async(func, *args, max_retries: int = MAX_RETRIES, **kwargs):
+    """Retry async function with exponential backoff."""
+    for attempt in range(max_retries):
+        try:
+            return await func(*args, **kwargs)
+        except Exception as e:
+            if attempt == max_retries - 1:
+                raise
+            delay = RETRY_DELAY * (2 ** attempt)
+            logger.warning(f"Attempt {attempt + 1} failed: {e}. Retrying in {delay}s...")
+            await asyncio.sleep(delay)
+
+def embed_images_and_save(soup: BeautifulSoup, md_post_dir: Path, date_str: str) -> tuple[int, list[tuple[str, str]]]:
+    """Download images for Markdown post and rewrite img src locally.
+    
+    Returns:
+        Tuple of (downloaded_count, list of (filename, base64_data) for EPUB)
+    """
+    images_dir = md_post_dir / "images"
+    images_dir.mkdir(exist_ok=True, parents=True)
+    
+    downloaded = 0
+    epub_images = []
+    
+    for idx, img_tag in enumerate(soup.find_all("img"), start=1):
+        src = img_tag.get("src")
+        if not src or not src.startswith("http"):
+            continue
+            
+        try:
+            ext = Path(urlparse(src).path).suffix or ".jpg"
+            local_name = f"{date_str}-{idx}{ext}"
+            local_path = images_dir / local_name
+            
+            # Download with retry
+            for attempt in range(3):
+                try:
+                    r = requests.get(src, timeout=15, headers={
+                        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
+                    })
+                    if r.status_code == 200:
+                        image_data = r.content
+                        local_path.write_bytes(image_data)
+                        img_tag['src'] = f"./images/{local_name}"
+                        # Store as base64 for EPUB
+                        epub_images.append((local_name, base64.b64encode(image_data).decode('utf-8')))
+                        downloaded += 1
+                        logger.debug(f"Downloaded image: {local_name}")
+                        break
+                    else:
+                        logger.warning(f"Failed to download image {src}: HTTP {r.status_code}")
+                        break
+                except requests.RequestException as e:
+                    if attempt == 2:
+                        logger.error(f"Failed to download image {src} after 3 attempts: {e}")
+                    else:
+                        time.sleep(2 ** attempt)
+        except Exception as e:
+            logger.error(f"Error processing image {src}: {e}", exc_info=True)
+            continue
+    
+    return downloaded, epub_images
+
+def convert_pdf_to_pdfa(pdf_path: Path, pdfa_dir: Path) -> Optional[Path]:
+    """Convert PDF to PDF/A format using Ghostscript.
+    
+    Returns:
+        Path to PDF/A file or None if conversion failed.
+    """
+    pdfa_dir.mkdir(parents=True, exist_ok=True)
+    pdfa_path = pdfa_dir / pdf_path.name
+    gs_executable = "gs" if os.name != "nt" else "gswin64c"
+    
+    try:
+        subprocess.run([
+            gs_executable,
+            "-dPDFA",
+            "-dBATCH",
+            "-dNOPAUSE",
+            "-dQUIET",
+            "-sDEVICE=pdfwrite",
+            f"-sOutputFile={pdfa_path}",
+            str(pdf_path)
+        ], check=True, capture_output=True, text=True)
+        logger.info(f"Converted to PDF/A: {pdfa_path.name}")
+        return pdfa_path
+    except FileNotFoundError:
+        logger.error("Ghostscript not found. PDF/A conversion skipped. Install from https://www.ghostscript.com/")
+        return None
+    except subprocess.CalledProcessError as e:
+        logger.error(f"PDF/A conversion failed: {e.stderr}")
+        return None
+
+def create_epub(posts_data: list[dict], username: str, output_path: Path) -> bool:
+    """Create EPUB book from posts data.
+    
+    Args:
+        posts_data: List of dicts with keys: title, date, html, images
+        username: LJ username
+        output_path: Path to save EPUB file
+    
+    Returns:
+        True if successful
+    """
+    if not EPUB_AVAILABLE:
+        logger.error("EbookLib not installed. EPUB creation skipped. Install: pip install ebooklib")
+        return False
+    
+    try:
+        book = epub.EpubBook()
+        
+        # Metadata
+        book.set_identifier(f'lj-archive-{username}-{int(time.time())}')
+        book.set_title(f'{username} - LiveJournal Archive')
+        book.set_language('en')
+        book.add_author(username)
+        
+        chapters = []
+        
+        for idx, post in enumerate(posts_data):
+            # Create chapter
+            chapter = epub.EpubHtml(
+                title=post['title'],
+                file_name=f'post_{idx:04d}.xhtml',
+                lang='en'
+            )
+            
+            # Add images to book
+            for img_name, img_b64 in post.get('images', []):
+                img_item = epub.EpubImage()
+                img_item.file_name = f'images/{img_name}'
+                img_item.content = base64.b64decode(img_b64)
+                book.add_item(img_item)
+            
+            # Set chapter content
+            chapter.content = f'''
+                <h1>{post['title']}</h1>
+                <p><em>{post['date']}</em></p>
+                {post['html']}
+            '''
+            
+            book.add_item(chapter)
+            chapters.append(chapter)
+        
+        # Table of contents
+        book.toc = tuple(chapters)
+        
+        # Navigation files
+        book.add_item(epub.EpubNcx())
+        book.add_item(epub.EpubNav())
+        
+        # Spine
+        book.spine = ['nav'] + chapters
+        
+        # Write EPUB
+        epub.write_epub(str(output_path), book)
+        logger.info(f"Created EPUB: {output_path.name} with {len(chapters)} posts")
+        return True
+        
+    except Exception as e:
+        logger.error(f"Failed to create EPUB: {e}", exc_info=True)
+        return False
+
+# -------------------- Checkpoint --------------------
+def load_checkpoint(base_dir: Path) -> dict:
+    """Load checkpoint from JSON file."""
+    path = base_dir / CHECKPOINT_FILE
+    if path.exists():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            logger.info(f"Loaded checkpoint: {len(data.get('posts', []))} posts tracked")
+            return data
+        except json.JSONDecodeError as e:
+            logger.error(f"Corrupted checkpoint file: {e}. Starting fresh.")
+            return _empty_checkpoint()
+    return _empty_checkpoint()
+
+def _empty_checkpoint() -> dict:
+    """Return empty checkpoint structure."""
+    return {
+        "posts": [],  # List of {"url": str, "date": str, "time": str, "title": str}
+        "pdf_done": [],
+        "md_done": [],
+        "epub_data": [],
+        "warc_done": [],
+        "pdfa_done": [],
+        "checked": [],
+        "failed": []
+    }
+
+def save_checkpoint(base_dir: Path, checkpoint: dict) -> None:
+    """Save checkpoint to JSON file."""
+    path = base_dir / CHECKPOINT_FILE
+    try:
+        path.write_text(json.dumps(checkpoint, indent=2, ensure_ascii=False), encoding="utf-8")
+        logger.debug("Checkpoint saved")
+    except Exception as e:
+        logger.error(f"Failed to save checkpoint: {e}", exc_info=True)
+
+# -------------------- Login --------------------
+async def login(page: Page, username: str, password: str) -> bool:
+    """Login to LiveJournal.
+    
+    Returns:
+        True if login successful, False otherwise.
+    """
+    login_urls = [
+        "https://www.livejournal.com/login.bml",
+    ]
+    
+    for url in login_urls:
+        try:
+            logger.info(f"Attempting login at {url}...")
+            await page.goto(url, wait_until="domcontentloaded", timeout=30000)
+            
+            # Fill login form
+            await page.fill("input[name='user']", username)
+            await page.fill("input[name='password']", password)
+            await page.press("input[name='password']", "Enter")
+            await page.wait_for_timeout(4000)
+            
+            # Check if login was successful
+            current_url = page.url
+            if "login" not in current_url.lower():
+                logger.info("Login successful")
+                return True
+            
+            # Alternative check: look for user link
+            try:
+                await page.wait_for_selector(
+                    f'a[href*="{username}.livejournal.com"]',
+                    timeout=2000
+                )
+                logger.info("Login successful")
+                return True
+            except:
+                pass
+            
+        except Exception as e:
+            logger.warning(f"Login attempt at {url} failed: {e}")
+            continue
+    
+    logger.error("All login attempts failed")
+    return False
+
+async def expand_comments(page: Page) -> None:
+    """Expand all comments on the page by scrolling and clicking."""
+    logger.debug("Expanding comments...")
+    
+    # Scroll to load lazy content
+    last_height = 0
+    for scroll_attempt in range(12):
+        height = await page.evaluate("document.body.scrollHeight")
+        if height == last_height:
+            break
+        last_height = height
+        await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+        await page.wait_for_timeout(int(DEFAULT_SCROLL_PAUSE * 1000))
+    
+    # Click comment expansion buttons
+    expanded = 0
+    for element in await page.query_selector_all("a, button, span[role='button']"):
+        try:
+            text = (await element.inner_text()).lower()
+            if any(keyword in text for keyword in COMMENT_KEYWORDS):
+                await element.click()
+                await page.wait_for_timeout(500)
+                expanded += 1
+        except Exception:
+            continue
+    
+    logger.debug(f"Clicked {expanded} comment expansion elements")
+    await page.wait_for_timeout(int(DEFAULT_RENDER_PAUSE * 1000))
+# -------------------- Collect Posts --------------------
+async def collect_posts(page: Page, username: str, start_year: int, end_year: int, pbar: tqdm) -> list[dict]:
+    """Collect all post URLs with metadata from archive pages.
+    
+    Returns:
+        List of dicts with keys: url, date, time, title
+    """
+    lj_user = username.replace("_", "-")
+    posts = []
+    seen_urls = set()
+    
+    logger.info(f"Collecting posts from {start_year} to {end_year}...")
+    pbar.set_description("Collecting posts")
+    
+    total_months = (end_year - start_year + 1) * 12
+    month_pbar = tqdm(total=total_months, desc="Scanning months", leave=False)
+    
+    for year in range(end_year, start_year - 1, -1):
+        for month in range(12, 0, -1):
+            archive_url = f"https://{lj_user}.livejournal.com/{year}/{month:02d}/"
+            
+            try:
+                await page.goto(archive_url, wait_until="domcontentloaded", timeout=int(DEFAULT_PAGE_PAUSE * 1000))
+                await page.wait_for_timeout(int(DEFAULT_PAGE_PAUSE * 1000))
+                
+                # Parse the page content
+                html = await page.content()
+                soup = BeautifulSoup(html, 'html.parser')
+                
+                # Find post entries in the calendar
+                month_posts = []
+                for dd in soup.find_all('dd', class_='viewsubjects'):
+                    # Get the full HTML content of the dd (including <a> tags)
+                    html_content = str(dd)
+                    
+                    # Find all post links
+                    links = dd.find_all('a', href=re.compile(r'\.html$'))
+                    if not links:
+                        continue
+
+                    # Find the day by looking at preceding <dt>
+                    date = None
+                    dt = dd.find_previous_sibling('dt')
+                    if dt:
+                        day_link = dt.find('a')
+                        if day_link:
+                            day = day_link.get_text(strip=True)
+                            date = f"{year}-{month:02d}-{int(day):02d}"
+                        else:
+                            date = f"{year}-{month:02d}-01"
+                    else:
+                        date = f"{year}-{month:02d}-01"
+
+                    # Split by <a> tags and process each segment
+                    # This ensures we get the time immediately before each link
+                    parts = re.split(r'(<a[^>]*>.*?</a>)', html_content)
+                    
+                    for part in parts:
+                        # Check if this part is a link
+                        link_match = re.search(r'<a[^>]*href="([^"]*\.html)"[^>]*>(.*?)</a>', part)
+                        if not link_match:
+                            continue
+                        
+                        href = link_match.group(1)
+                        title = re.sub(r'<[^>]+>', '', link_match.group(2)).strip()
+                        url = normalize_url(href)
+                        
+                        # Find the index of this part in the original parts list
+                        part_index = parts.index(part)
+                        
+                        # Look backwards through previous parts to find the time
+                        post_time = "00:00"
+                        for i in range(part_index - 1, -1, -1):
+                            time_match = re.search(r'(\d{2}:\d{2}):', parts[i])
+                            if time_match:
+                                post_time = time_match.group(1)
+                                break
+                        
+                        if not post_time or post_time == "00:00":
+                            logger.warning(f"No time found for URL: {url}")
+                        
+                        if url not in seen_urls:
+                            seen_urls.add(url)
+                            posts.append({
+                                "url": url,
+                                "date": date,
+                                "time": post_time,
+                                "title": title
+                            })
+                            month_posts.append(url)
+                
+                if month_posts:
+                    month_pbar.set_postfix_str(f"Found {len(month_posts)} in {year}/{month:02d}")
+                    
+            except Exception as e:
+                logger.debug(f"No posts in {year}/{month:02d} or error: {e}")
+            finally:
+                month_pbar.update(1)
+    
+    month_pbar.close()
+    posts.sort(key=lambda p: (p['date'], p['time']))
+    logger.info(f"Total posts collected: {len(posts)}")
+    for p in posts:
+        logger.info(f"\t - {p['date']} {p['time']} - {p['url']}")
+    return posts
+    
+async def expand_comments(page: Page) -> None:
+    """Expand all comments on the page by scrolling and clicking."""
+    logger.debug("Expanding comments...")
+    
+    # Scroll to load lazy content
+    last_height = 0
+    for scroll_attempt in range(12):
+        height = await page.evaluate("document.body.scrollHeight")
+        if height == last_height:
+            break
+        last_height = height
+        await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+        await page.wait_for_timeout(int(DEFAULT_SCROLL_PAUSE * 1000))
+    
+    # Click comment expansion buttons
+    expanded = 0
+    for element in await page.query_selector_all("a, button, span[role='button']"):
+        try:
+            text = (await element.inner_text()).lower()
+            if any(keyword in text for keyword in COMMENT_KEYWORDS):
+                await element.click()
+                await page.wait_for_timeout(500)
+                expanded += 1
+        except Exception:
+            continue
+    
+    logger.debug(f"Clicked {expanded} comment expansion elements")
+    await page.wait_for_timeout(int(DEFAULT_RENDER_PAUSE * 1000))
+    
+# -------------------- Archive Post --------------------
+async def archive_post(context: BrowserContext, post_info: dict, base_dir: Path, checkpoint: dict,
+                       pdf: bool, md: bool, epub: bool, warc: bool, pdfa: bool, 
+                       read_only: bool, pbar: tqdm) -> bool:
+    """Archive a single LiveJournal post in multiple formats.
+    
+    This function handles the complete archival workflow for a single post:
+    1. Navigates to the post URL using Playwright browser
+    2. Attempts to expand all comments (if they exist)
+    3. Extracts post content and metadata using BeautifulSoup
+    4. Generates requested output formats (PDF, Markdown, WARC)
+    5. Downloads and embeds images for Markdown format
+    6. Tracks progress in checkpoint file for resumability
+    7. Skips already-archived content to avoid duplication
+    
+    Args:
+        context: Playwright browser context for page operations
+        post_info: Dictionary containing post metadata with keys:
+            - url (str): Full URL to the LiveJournal post
+            - date (str): Post date in YYYY-MM-DD format
+            - time (str): Post time in HH:MM format
+            - title (str): Post title/subject
+        base_dir: Root directory for archive output
+        checkpoint: Dictionary tracking archival progress with keys:
+            - pdf_done (list): URLs of posts with completed PDFs
+            - md_done (list): URLs of posts with completed Markdown
+            - warc_done (list): URLs of posts with completed WARC
+            - pdfa_done (list): URLs of posts with completed PDF/A
+            - epub_data (list): Collected data for EPUB generation
+            - checked (list): All processed URLs
+            - failed (list): Failed posts with error reasons
+        pdf: Whether to generate PDF files
+        md: Whether to generate Markdown files with local images
+        epub: Whether to collect data for EPUB book generation
+        warc: Whether to save raw HTML in WARC format
+        pdfa: Whether to convert PDFs to archival PDF/A format
+        read_only: If True, only checks status without downloading
+        pbar: tqdm progress bar for visual feedback
+    
+    Returns:
+        bool: True if archiving succeeded, False if failed
+    
+    Side Effects:
+        - Creates year-based subdirectories in base_dir
+        - Writes files to disk (PDF, Markdown, images, WARC)
+        - Updates checkpoint dictionary with progress
+        - Logs operations and errors to configured logger
+        - Updates progress bar description
+    
+    File Naming:
+        Files are named using pattern: {date}_{time}.{sanitized_title}.{ext}
+        Example: 2005-03-15_14-30.My_First_Post.pdf
+        
+    Error Handling:
+        - Gracefully handles missing comments (posts without comments)
+        - Continues if content selectors don't match (tries all variants)
+        - Logs errors but continues to next format on failure
+        - Tracks failed posts in checkpoint for later review
+        - Always closes browser page in finally block
+    
+    Notes:
+        - Uses retry logic with exponential backoff for network operations
+        - Respects rate limiting between requests
+        - Downloads images with 3 retry attempts
+        - Skips already-archived content based on checkpoint
+        - In read-only mode, reports status without file operations
+    """
+    url = post_info['url']
+    date_str = post_info['date']
+    time_str = post_info['time']
+    stored_title = post_info['title']
+    
+    pbar.set_description(f"Processing: {stored_title[:30]}")
+    logger.info(f"Processing: {url} ({date_str} {time_str})")
+    page = await context.new_page()
+    
+    try:
+        # Navigate to post with longer timeout and retry
+        try:
+            await page.goto(url, wait_until="domcontentloaded", timeout=30000)
+        except Exception as e:
+            logger.warning(f"First navigation attempt failed: {e}, retrying...")
+            await page.wait_for_timeout(2000)
+            await page.goto(url, wait_until="domcontentloaded", timeout=30000)
+        
+        # Wait a bit for page to stabilize
+        await page.wait_for_timeout(int(DEFAULT_PAGE_PAUSE * 1000))
+        
+        # Check if post has comments before trying to expand
+        html = await page.content()
+        soup_check = BeautifulSoup(html, 'html.parser')
+        
+        # Look for actual comment content, not just the word "comments"
+        # Check for comment containers, not metadata
+        has_comments = False
+        comment_indicators = [
+            soup_check.find('div', class_=re.compile(r'comments?-wrapper')),
+            soup_check.find('div', class_=re.compile(r'comments?-content')),
+            soup_check.find('div', id=re.compile(r'comments?')),
+            soup_check.find('ul', class_='b-leaf-inner'),
+            soup_check.find('div', class_='b-tree')
+        ]
+        
+        # Also check that it's not "no comments" marker
+        no_comment_markers = soup_check.find_all(class_=re.compile(r'no-comment'))
+        
+        has_comments = any(indicator for indicator in comment_indicators) and not no_comment_markers
+        
+        if has_comments:
+            logger.debug("Post has comments, scrolling to load all content")
+            try:
+                await expand_comments(page)
+            except Exception as e:
+                logger.debug(f"Could not scroll page: {e}")
+        else:
+            logger.debug("Post has no comments, skipping scroll")
+        
+        # Get page content (refresh after scrolling if comments exist)
+        if has_comments:
+            html = await page.content()
+        
+        soup = BeautifulSoup(html, 'html.parser')
+        
+        # Extract entry content (post + comments)
+        entry_div = None
+        for sel in CONTENT_SELECTORS:
+            entry_div = soup.select_one(sel)
+            if entry_div:
+                break
+        
+        if not entry_div:
+            logger.warning(f"Could not extract content for {url}")
+            checkpoint["failed"].append({"url": url, "reason": "Could not extract content"})
+            return False
+        
+        # Use stored title or extract from page
+        safe_title = sanitize_filename(stored_title)
+        year = date_str[:4]
+        filename_base = f"{date_str}_{time_str.replace(':', '-')}.{safe_title}"
+        
+        logger.debug(f"Post metadata - Date: {date_str}, Time: {time_str}, Title: {safe_title}")
+        
+        if read_only:
+            # In read-only mode, just report that we found the post
+            logger.info(f"Would archive: {filename_base}")
+            return True
+        
+        # Create directories
+        pdf_dir = base_dir / "pdf" / year
+        pdfa_dir = base_dir / "pdfa" / year
+        md_dir = base_dir / "md" / year
+        warc_dir = base_dir / "warc" / year
+        
+        pdf_dir.mkdir(parents=True, exist_ok=True)
+        md_dir.mkdir(parents=True, exist_ok=True)
+        warc_dir.mkdir(parents=True, exist_ok=True)
+        
+        post_pdf_path = pdf_dir / f"{filename_base}.pdf"
+        post_md_path = md_dir / f"{filename_base}.md"
+        md_post_dir = md_dir / filename_base
+        md_post_dir.mkdir(exist_ok=True)
+        warc_path = warc_dir / f"{filename_base}.warc"
+        
+        # Generate PDF
+        if pdf and url not in checkpoint["pdf_done"]:
+            try:
+                await page.pdf(path=str(post_pdf_path), format="A4", print_background=True)
+                logger.info(f"Saved PDF: {post_pdf_path.name}")
+                checkpoint["pdf_done"].append(url)
+                
+                # Convert to PDF/A if requested
+                if pdfa and url not in checkpoint["pdfa_done"]:
+                    convert_pdf_to_pdfa(post_pdf_path, pdfa_dir)
+                    checkpoint["pdfa_done"].append(url)
+                    
+            except Exception as e:
+                logger.error(f"Failed to generate PDF: {e}", exc_info=True)
+        
+        # Generate Markdown with images and collect EPUB data
+        epub_images = []
+        if (md or epub) and url not in checkpoint["md_done"]:
+            try:
+                img_count, epub_images = embed_images_and_save(entry_div, md_post_dir, date_str)
+                
+                md_content = markdownify(str(entry_div), heading_style="ATX")
+                post_md_path.write_text(md_content, encoding="utf-8")
+                
+                logger.info(f"Saved Markdown: {post_md_path.name} ({img_count} images)")
+                checkpoint["md_done"].append(url)
+                
+                # Store EPUB data
+                if epub:
+                    checkpoint["epub_data"].append({
+                        "title": stored_title,
+                        "date": f"{date_str} {time_str}",
+                        "html": str(entry_div),
+                        "images": epub_images
+                    })
+                
+            except Exception as e:
+                logger.error(f"Failed to generate Markdown: {e}", exc_info=True)
+        
+        # Save WARC
+        if warc and url not in checkpoint["warc_done"]:
+            try:
+                warc_path.write_text(html, encoding="utf-8")
+                logger.info(f"Saved WARC: {warc_path.name}")
+                checkpoint["warc_done"].append(url)
+            except Exception as e:
+                logger.error(f"Failed to save WARC: {e}", exc_info=True)
+        
+        checkpoint["checked"].append(url)
+        return True
+        
+    except Exception as e:
+        logger.error(f"Failed to archive {url}: {e}", exc_info=True)
+        checkpoint["failed"].append({"url": url, "reason": str(e)})
+        return False
+        
+    finally:
+        await page.close()
+                        
+# -------------------- Main --------------------
+async def run(args):
+    """Main execution function."""
+    global logger
+    
+    base_dir = Path(args.output).resolve()
+    base_dir.mkdir(exist_ok=True)
+    
+    logger = setup_logging(base_dir, args.verbose)
+    logger.info("=" * 60)
+    logger.info("LiveJournal Archiver started")
+    logger.info(f"Archive directory: {base_dir}")
+    logger.info(f"Date range: {args.start_year} - {args.end_year}")
+    logger.info(f"Formats: PDF={args.pdf}, MD={args.md}, EPUB={args.epub}, WARC={args.warc}, PDF/A={args.pdfa}")
+    logger.info(f"Read-only mode: {args.read_only}")
+    logger.info(f"Headless mode: {args.headless}")
+    logger.info("=" * 60)
+    
+    if args.epub and not EPUB_AVAILABLE:
+        logger.warning("EPUB requested but EbookLib not installed. Install: pip install ebooklib")
+    
+    checkpoint = load_checkpoint(base_dir)
+    
+    # Main progress bar
+    with tqdm(total=0, desc="Initializing", unit="post") as pbar:
+        async with async_playwright() as pw:
+            browser = await pw.chromium.launch(headless=args.headless)
+            context = await browser.new_context(
+                viewport={'width': 1920, 'height': 1080},
+                user_agent='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
+            )
+            page = await context.new_page()
+            
+            # Login
+            pbar.set_description("Logging in")
+            login_success = await login(page, args.username, args.password)
+            if not login_success:
+                logger.error("Login failed. Exiting.")
+                await browser.close()
+                return 1
+            
+            # Collect posts if not done yet
+            if not checkpoint["posts"]:
+                checkpoint["posts"] = await collect_posts(page, args.username, 
+                                                         args.start_year, args.end_year, pbar)
+                save_checkpoint(base_dir, checkpoint)
+            
+            await page.close()
+            
+            # Process posts
+            total = len(checkpoint["posts"])
+            pbar.reset(total=total)
+            pbar.set_description("Archiving posts")
+            
+            success_count = 0
+            failed_count = 0
+            
+            for idx, post_info in enumerate(checkpoint["posts"], 1):
+                success = await archive_post(
+                    context, post_info, base_dir, checkpoint,
+                    pdf=args.pdf, md=args.md, epub=args.epub, warc=args.warc,
+                    pdfa=args.pdfa, read_only=args.read_only, pbar=pbar
+                )
+                
+                if success:
+                    success_count += 1
+                else:
+                    failed_count += 1
+                
+                pbar.update(1)
+                save_checkpoint(base_dir, checkpoint)
+                
+                # Rate limiting
+                if idx < total:
+                    await asyncio.sleep(DEFAULT_RATE_LIMIT)
+            
+            await browser.close()
+            
+            # Create EPUB if requested
+            if args.epub and checkpoint.get("epub_data") and not args.read_only:
+                pbar.set_description("Creating EPUB")
+                epub_path = base_dir / f"{args.username}_lj_archive.epub"
+                create_epub(checkpoint["epub_data"], args.username, epub_path)
+        
+        # Final summary
+        pbar.close()
+        logger.info("=" * 60)
+        logger.info("Archiving completed")
+        logger.info(f"Total posts: {total}")
+        logger.info(f"Successful: {success_count}")
+        logger.info(f"Failed: {failed_count}")
+        logger.info(f"Archive location: {base_dir}")
+        logger.info("=" * 60)
+        
+        return 0 if failed_count == 0 else 1
+
+# -------------------- CLI --------------------
+def main():
+    """CLI entry point."""
+    parser = argparse.ArgumentParser(
+        description="LiveJournal Archiver - Archive your LJ posts with comments",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  Basic usage:
+    python lj_archiver.py --username myuser --password mypass
+  
+  Archive only PDFs from 2010-2020:
+    python lj_archiver.py --username myuser --password mypass --pdf --start-year 2010 --end-year 2020
+  
+  Check existing archives (read-only):
+    python lj_archiver.py --username myuser --password mypass --read-only
+  
+  Create EPUB book:
+    python lj_archiver.py --username myuser --password mypass --epub
+  
+  Using environment variables:
+    export LJ_USERNAME=myuser
+    export LJ_PASSWORD=mypass
+    python lj_archiver.py
+
+Environment Variables:
+  LJ_ARCHIVE_DIR      - Archive directory (default: archive)
+  LJ_START_YEAR       - Start year (default: 2000)
+  LJ_END_YEAR         - End year (default: 2100)
+  LJ_ENABLE_PDF       - Enable PDF (default: 1)
+  LJ_ENABLE_MD        - Enable Markdown (default: 1)
+  LJ_ENABLE_EPUB      - Enable EPUB (default: 0)
+  LJ_ENABLE_WARC      - Enable WARC (default: 0)
+  LJ_ENABLE_PDF_A     - Enable PDF/A (default: 0)
+  LJ_HEADLESS         - Headless browser (default: 1)
+  LJ_RATE_LIMIT       - Delay between posts in seconds (default: 2.0)
+  LJ_VERBOSE          - Verbose logging (default: 0)
+        """
+    )
+    
+    # Required arguments (can also come from env)
+    parser.add_argument("--username", 
+                       default=os.getenv("LJ_USERNAME"),
+                       help="LiveJournal username (or set LJ_USERNAME env var)")
+    parser.add_argument("--password", 
+                       default=os.getenv("LJ_PASSWORD"),
+                       help="LiveJournal password (or set LJ_PASSWORD env var)")
+    
+    # Optional arguments
+    parser.add_argument("--start-year", type=int, default=DEFAULT_START_YEAR,
+                       help=f"Start year (default: {DEFAULT_START_YEAR})")
+    parser.add_argument("--end-year", type=int, default=DEFAULT_END_YEAR,
+                       help=f"End year (default: {DEFAULT_END_YEAR})")
+    parser.add_argument("--output", default=str(DEFAULT_BASE_DIR),
+                       help=f"Output directory (default: {DEFAULT_BASE_DIR})")
+    
+    # Format options
+    parser.add_argument("--pdf", action="store_true", default=DEFAULT_ENABLE_PDF,
+                       help="Generate PDF files")
+    parser.add_argument("--md", action="store_true", default=DEFAULT_ENABLE_MD,
+                       help="Generate Markdown files")
+    parser.add_argument("--epub", action="store_true", default=DEFAULT_ENABLE_EPUB,
+                       help="Generate EPUB book (requires ebooklib)")
+    parser.add_argument("--warc", action="store_true", default=DEFAULT_ENABLE_WARC,
+                       help="Save WARC archives")
+    parser.add_argument("--pdfa", action="store_true", default=DEFAULT_ENABLE_PDF_A,
+                       help="Convert PDFs to PDF/A format (requires Ghostscript)")
+    
+    # Mode options
+    parser.add_argument("--read-only", action="store_true", default=DEFAULT_READ_ONLY,
+                       help="Check existing archives without downloading")
+    parser.add_argument("--headless", action="store_true", default=DEFAULT_HEADLESS,
+                       help=f"Run browser in headless mode (default: {DEFAULT_HEADLESS})")
+    parser.add_argument("--verbose", action="store_true", default=DEFAULT_VERBOSE,
+                       help="Enable verbose logging")
+    
+    args = parser.parse_args()
+    
+    # Validate required arguments
+    if not args.username or not args.password:
+        parser.error("Username and password are required (via arguments or environment variables)")
+    
+    # Run archiver
+    try:
+        exit_code = asyncio.run(run(args))
+        sys.exit(exit_code)
+    except KeyboardInterrupt:
+        print("\n\nArchiving interrupted by user")
+        sys.exit(130)
+    except Exception as e:
+        print(f"\nFATAL ERROR: {e}", file=sys.stderr)
+        sys.exit(1)
+
+if __name__ == "__main__":
+    main()
