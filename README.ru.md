@@ -1,7 +1,7 @@
 # LiveJournal Archiver
 
 [![Python 3.9+](https://img.shields.io/badge/python-3.9+-blue.svg)](https://www.python.org/downloads/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+[![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](https://www.gnu.org/licenses/agpl-3.0.html)
 
 Комплексный инструмент для архивирования постов LiveJournal **с комментариями** в нескольких форматах: PDF, Markdown, EPUB и WARC. Разработан для надежности с возможностью возобновления работы, подробным логированием, визуализацией прогресса и ограничением скорости для уважительного отношения к серверным ресурсам.
 
@@ -362,7 +362,7 @@ venv/bin/python -m pytest -q
 
 ## Лицензия
 
-Лицензия MIT - см. файл LICENSE для подробностей.
+GNU Affero General Public License v3.0 (или новее) - см. файл LICENSE для подробностей.
 
 ## Отказ от ответственности
 

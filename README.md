@@ -1,7 +1,7 @@
 # LiveJournal Archiver
 
 [![Python 3.9+](https://img.shields.io/badge/python-3.9+-blue.svg)](https://www.python.org/downloads/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+[![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](https://www.gnu.org/licenses/agpl-3.0.html)
 
 A comprehensive tool for archiving LiveJournal posts **with comments** into multiple formats: PDF, Markdown, EPUB, and WARC. Designed for reliability with resumable operation, comprehensive logging, progress visualization, and rate limiting to respect server resources.
 
@@ -361,7 +361,7 @@ Tests are offline: no network, Chromium, or LiveJournal access required.
 
 ## License
 
-MIT License - see LICENSE file for details.
+GNU Affero General Public License v3.0 (or later) - see LICENSE file for details.
 
 ## Disclaimer
 
