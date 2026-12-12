@@ -306,7 +306,13 @@ def load_checkpoint(base_dir: Path) -> dict:
     if path.exists():
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                logger.error("Corrupted checkpoint file: not an object. Starting fresh.")
+                return _empty_checkpoint()
             logger.info(f"Loaded checkpoint: {len(data.get('posts', []))} posts tracked")
+            empty = _empty_checkpoint()
+            for key in empty:
+                data.setdefault(key, [] if key != "meta" else {})
             return data
         except json.JSONDecodeError as e:
             logger.error(f"Corrupted checkpoint file: {e}. Starting fresh.")
@@ -316,6 +322,7 @@ def load_checkpoint(base_dir: Path) -> dict:
 def _empty_checkpoint() -> dict:
     """Return empty checkpoint structure."""
     return {
+        "meta": {},
         "posts": [],  # List of {"url": str, "date": str, "time": str, "title": str}
         "pdf_done": [],
         "md_done": [],
@@ -326,14 +333,36 @@ def _empty_checkpoint() -> dict:
         "failed": []
     }
 
+def checkpoint_matches(cp: dict, username: str, start_year: int, end_year: int) -> bool:
+    """Return True only if checkpoint meta matches the requested range."""
+    return cp.get("meta") == {
+        "username": username,
+        "start_year": start_year,
+        "end_year": end_year,
+    }
+
+def add_unique(cp: dict, key: str, url: str) -> bool:
+    """Append url to cp[key] only if not already present; return whether appended."""
+    lst = cp.setdefault(key, [])
+    if url in lst:
+        return False
+    lst.append(url)
+    return True
+
 def save_checkpoint(base_dir: Path, checkpoint: dict) -> None:
-    """Save checkpoint to JSON file."""
+    """Save checkpoint atomically: write temp file in same dir, then os.replace."""
     path = base_dir / CHECKPOINT_FILE
+    tmp_path = path.with_name(path.name + ".tmp")
     try:
-        path.write_text(json.dumps(checkpoint, indent=2, ensure_ascii=False), encoding="utf-8")
+        tmp_path.write_text(json.dumps(checkpoint, indent=2, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp_path, path)
         logger.debug("Checkpoint saved")
     except Exception as e:
         logger.error(f"Failed to save checkpoint: {e}", exc_info=True)
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except Exception:
+            pass
 
 # -------------------- Login --------------------
 async def login(page: Page, username: str, password: str) -> bool:
@@ -821,9 +850,20 @@ async def run(args):
                 await browser.close()
                 return 1
             
-            # Collect posts if not done yet
-            if not checkpoint["posts"]:
-                checkpoint["posts"] = await collect_posts(page, args.username, 
+            # Collect posts if not done yet or checkpoint is for another range
+            if not checkpoint.get("posts") or not checkpoint_matches(
+                checkpoint, args.username, args.start_year, args.end_year
+            ):
+                if checkpoint.get("posts"):
+                    # Stale posts from another username/range: discard them
+                    # together with all per-post progress.
+                    checkpoint = _empty_checkpoint()
+                checkpoint["meta"] = {
+                    "username": args.username,
+                    "start_year": args.start_year,
+                    "end_year": args.end_year,
+                }
+                checkpoint["posts"] = await collect_posts(page, args.username,
                                                          args.start_year, args.end_year, pbar)
                 save_checkpoint(base_dir, checkpoint)
             

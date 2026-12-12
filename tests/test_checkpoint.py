@@ -1,0 +1,125 @@
+import json
+from pathlib import Path
+
+import lj_archiver
+from lj_archiver import (
+    _empty_checkpoint,
+    add_unique,
+    checkpoint_matches,
+    load_checkpoint,
+    save_checkpoint,
+)
+
+
+def test_empty_checkpoint_has_meta():
+    cp = _empty_checkpoint()
+    assert cp["meta"] == {}
+    for key in (
+        "posts",
+        "pdf_done",
+        "md_done",
+        "epub_data",
+        "warc_done",
+        "pdfa_done",
+        "checked",
+        "failed",
+    ):
+        assert cp[key] == []
+
+
+def test_round_trip_save_load(tmp_path):
+    cp = _empty_checkpoint()
+    cp["meta"] = {"username": "alice", "start_year": 2020, "end_year": 2021}
+    cp["posts"] = [{"url": "https://x/1.html", "date": "2020-01-01", "time": "00:00", "title": "t"}]
+    cp["checked"] = ["https://x/1.html"]
+
+    save_checkpoint(tmp_path, cp)
+    loaded = load_checkpoint(tmp_path)
+
+    assert loaded == cp
+
+
+def test_corrupt_json_yields_empty_with_meta(tmp_path):
+    path = tmp_path / lj_archiver.CHECKPOINT_FILE
+    path.write_text("{ not json !!!", encoding="utf-8")
+
+    loaded = load_checkpoint(tmp_path)
+
+    assert loaded == _empty_checkpoint()
+    assert loaded["meta"] == {}
+
+
+def test_old_format_checkpoint_loads_and_does_not_match(tmp_path):
+    old = {
+        "posts": [{"url": "https://x/1.html"}],
+        "pdf_done": ["https://x/1.html"],
+        # no "meta", and a missing list key to exercise normalization
+    }
+    path = tmp_path / lj_archiver.CHECKPOINT_FILE
+    path.write_text(json.dumps(old), encoding="utf-8")
+
+    loaded = load_checkpoint(tmp_path)
+
+    assert loaded["posts"] == old["posts"]
+    assert loaded["meta"] == {}
+    assert loaded["md_done"] == []
+    assert loaded["checked"] == []
+    assert checkpoint_matches(loaded, "alice", 2020, 2021) is False
+
+
+def test_checkpoint_matches():
+    cp = _empty_checkpoint()
+    assert checkpoint_matches(cp, "alice", 2020, 2021) is False
+
+    cp["meta"] = {"username": "alice", "start_year": 2020, "end_year": 2021}
+    assert checkpoint_matches(cp, "alice", 2020, 2021) is True
+    assert checkpoint_matches(cp, "alice", 2019, 2021) is False
+    assert checkpoint_matches(cp, "alice", 2020, 2022) is False
+    assert checkpoint_matches(cp, "bob", 2020, 2021) is False
+
+
+def test_checkpoint_matches_missing_meta_key():
+    cp = _empty_checkpoint()
+    del cp["meta"]
+    assert checkpoint_matches(cp, "alice", 2020, 2021) is False
+
+
+def test_add_unique_dedups_and_flags():
+    cp = _empty_checkpoint()
+    assert add_unique(cp, "checked", "https://x/1.html") is True
+    assert add_unique(cp, "checked", "https://x/1.html") is False
+    assert add_unique(cp, "checked", "https://x/2.html") is True
+    assert cp["checked"] == ["https://x/1.html", "https://x/2.html"]
+
+
+def test_no_tmp_files_after_save(tmp_path):
+    cp = _empty_checkpoint()
+    save_checkpoint(tmp_path, cp)
+    assert (tmp_path / lj_archiver.CHECKPOINT_FILE).exists()
+    assert list(tmp_path.glob("*.tmp")) == []
+
+
+def test_failed_save_preserves_original(tmp_path, monkeypatch):
+    cp = _empty_checkpoint()
+    cp["posts"] = [{"url": "https://x/1.html"}]
+    save_checkpoint(tmp_path, cp)
+    path = tmp_path / lj_archiver.CHECKPOINT_FILE
+    original = path.read_text(encoding="utf-8")
+
+    real_write_text = Path.write_text
+
+    def failing_write_text(self, *args, **kwargs):
+        if self.suffix == ".tmp" or self.name.endswith(".tmp"):
+            raise OSError("simulated write failure")
+        return real_write_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", failing_write_text)
+
+    cp2 = _empty_checkpoint()
+    cp2["posts"] = [{"url": "https://x/2.html"}]
+    save_checkpoint(tmp_path, cp2)
+
+    monkeypatch.setattr(Path, "write_text", real_write_text)
+    assert path.read_text(encoding="utf-8") == original
+    assert load_checkpoint(tmp_path)["posts"] == [{"url": "https://x/1.html"}]
+    assert list(tmp_path.glob("*.tmp")) == []
