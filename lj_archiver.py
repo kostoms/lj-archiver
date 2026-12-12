@@ -50,6 +50,7 @@ import re
 import subprocess
 import sys
 import time
+import unicodedata
 import uuid
 from pathlib import Path
 from typing import Optional
@@ -173,6 +174,82 @@ def normalize_url(url: str) -> str:
         url = urljoin("https://livejournal.com/", url)
         p = urlparse(url)
     return f"https://{p.netloc}{p.path}".rstrip("/")
+
+def extract_post_id(url: str) -> Optional[str]:
+    """Extract the numeric LJ post ID from a post URL, if present.
+
+    The ID is the trailing ``/<digits>.html`` path segment of the
+    canonical URL; the URL is the post's identity and the ID is
+    unique within a journal.
+    """
+    path = urlparse(normalize_url(str(url or ""))).path
+    match = re.search(r"/(\d+)\.html$", path)
+    return match.group(1) if match else None
+
+def legacy_filename_base(date_str: str, time_str: str, title: str) -> str:
+    """Pre-ID filename base (kept byte-identical for legacy migration)."""
+    safe_title = sanitize_filename(title or "")
+    return f"{date_str}_{time_str.replace(':', '-')}.{safe_title}"
+
+def build_filename_bases(posts) -> dict:
+    """Map each post URL to a unique filename base for a whole post list.
+
+    Posts with an LJ ID get ``legacy_base.{post_id}``. ID-less posts
+    keep the legacy base unless several of them collide on it (grouped
+    by a filesystem-safe key: NFC + casefold, so case-only and
+    Unicode-normalization differences also count as collisions);
+    colliding ID-less posts get sequential ``.n1``, ``.n2``, ... in
+    sorted-URL order — the letter prefix can never be mistaken for a
+    real post ID.
+    """
+    entries = []  # (url, legacy_base, post_id|None)
+    for post in posts or []:
+        if not isinstance(post, dict) or not post.get("url"):
+            continue
+        url = str(post["url"])
+        legacy = legacy_filename_base(
+            str(post.get("date") or ""),
+            str(post.get("time") or "00:00"),
+            str(post.get("title") or ""),
+        )
+        entries.append((url, legacy, extract_post_id(url)))
+
+    id_less_by_key: dict[str, list[str]] = {}
+    for url, legacy, post_id in entries:
+        if post_id is None:
+            key = unicodedata.normalize("NFC", legacy).casefold()
+            id_less_by_key.setdefault(key, []).append(url)
+
+    synthetic: dict[str, int] = {}
+    for urls in id_less_by_key.values():
+        if len(set(urls)) > 1:
+            for index, url in enumerate(sorted(set(urls)), 1):
+                synthetic[url] = index
+
+    bases = {}
+    for url, legacy, post_id in entries:
+        if post_id is not None:
+            bases[url] = f"{legacy}.{post_id}"
+        elif url in synthetic:
+            bases[url] = f"{legacy}.n{synthetic[url]}"
+        else:
+            bases[url] = legacy
+    return bases
+
+def post_filename_base(url, date_str, time_str, title, posts=()) -> str:
+    """Filename base for one post, peer-aware when `posts` is given.
+
+    Agrees with `build_filename_bases(posts)[url]` for posts in the
+    list; without peers (or if `url` is not among them) the post is
+    judged on its own.
+    """
+    pool = [p for p in (posts or []) if isinstance(p, dict)]
+    if not any(str(p.get("url") or "") == str(url) for p in pool):
+        pool = pool + [{
+            "url": url, "date": date_str, "time": time_str, "title": title,
+        }]
+    return build_filename_bases(pool).get(
+        str(url), legacy_filename_base(date_str, time_str, title))
 
 async def retry_async(
     func, *args, max_retries: int = MAX_RETRIES, label=None, **kwargs
