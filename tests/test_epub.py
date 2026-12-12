@@ -60,6 +60,27 @@ def test_epub_escapes_title_and_detects_ru_and_unique_images(tmp_path):
         assert len(set(image_hrefs)) == 2
 
 
+def test_epub_chapter_img_srcs_resolve_to_manifest(tmp_path):
+    posts = [
+        dict(
+            title="Pics",
+            date="2020-01-01",
+            html='<p><img src="./images/a.jpg"> <img src=\'images/b.jpg\'></p>',
+            images=[("a.jpg", _b64(b"IMG-A")), ("b.jpg", _b64(b"IMG-B"))],
+        )
+    ]
+    out = tmp_path / "book_imgs.epub"
+    assert create_epub(posts, "someuser", out) is True
+    with zipfile.ZipFile(out) as zf:
+        opf = _opf_text(zf)
+        manifest_hrefs = set(re.findall(r'href="([^"]+)"', opf))
+        chapter = _zip_text(zf, "post_0000.xhtml")
+        srcs = re.findall(r'src="([^"]+)"', chapter)
+        assert srcs, "expected img srcs in chapter"
+        for src in srcs:
+            assert src in manifest_hrefs, f"{src!r} not in manifest {manifest_hrefs}"
+
+
 def test_epub_english_only_language_en(tmp_path):
     posts = [
         dict(

@@ -320,17 +320,33 @@ def create_epub(posts_data: list[dict], username: str, output_path: Path) -> boo
             )
 
             # Add images to book (prefixed with post index to avoid collisions)
+            image_map = {}
             for img_name, img_b64 in post.get('images', []):
+                stored_name = f'images/{idx:04d}_{img_name}'
+                image_map[Path(img_name).name] = stored_name
                 img_item = epub.EpubImage()
-                img_item.file_name = f'images/{idx:04d}_{img_name}'
+                img_item.file_name = stored_name
                 img_item.content = base64.b64decode(img_b64)
                 book.add_item(img_item)
+
+            # Rewrite local image srcs to the stored (prefixed) EPUB paths
+            def _rewrite_src(match):
+                quote, name = match.group(1), match.group(2)
+                stored = image_map.get(Path(name).name)
+                if stored is None:
+                    return match.group(0)
+                return f'src={quote}{stored}{quote}'
+
+            post_html = re.sub(
+                r'''src\s*=\s*(["'])(?:\./)?images/([^"\']+)\1''',
+                _rewrite_src, post.get('html') or ''
+            )
 
             # Set chapter content (title/date escaped; post html is trusted markup)
             chapter.content = f'''
                 <h1>{html.escape(post['title'])}</h1>
                 <p><em>{html.escape(post['date'])}</em></p>
-                {post['html']}
+                {post_html}
             '''
             
             book.add_item(chapter)
@@ -365,12 +381,16 @@ def load_checkpoint(base_dir: Path) -> dict:
             if not isinstance(data, dict):
                 logger.error("Corrupted checkpoint file: not an object. Starting fresh.")
                 return _empty_checkpoint()
-            logger.info(f"Loaded checkpoint: {len(data.get('posts', []))} posts tracked")
             empty = _empty_checkpoint()
             for key in empty:
-                data.setdefault(key, [] if key != "meta" else {})
+                if key == "meta":
+                    if not isinstance(data.get(key), dict):
+                        data[key] = {}
+                elif not isinstance(data.get(key), list):
+                    data[key] = []
+            logger.info(f"Loaded checkpoint: {len(data.get('posts', []))} posts tracked")
             return data
-        except json.JSONDecodeError as e:
+        except (OSError, TypeError, ValueError) as e:
             logger.error(f"Corrupted checkpoint file: {e}. Starting fresh.")
             return _empty_checkpoint()
     return _empty_checkpoint()
@@ -396,6 +416,26 @@ def checkpoint_matches(cp: dict, username: str, start_year: int, end_year: int) 
         "start_year": start_year,
         "end_year": end_year,
     }
+
+def refresh_checkpoint_meta(cp: dict, username: str, start_year: int, end_year: int) -> dict:
+    """Refresh checkpoint meta on mismatch, keeping per-post progress.
+
+    If meta already matches, return cp unchanged (posts intact). Otherwise
+    clear only the cached post list and set the new meta; all done-lists
+    and epub_data are retained (keys ensured via setdefault).
+    """
+    if checkpoint_matches(cp, username, start_year, end_year):
+        return cp
+    for key, default in _empty_checkpoint().items():
+        if key != "meta":
+            cp.setdefault(key, default)
+    cp["posts"] = []
+    cp["meta"] = {
+        "username": username,
+        "start_year": start_year,
+        "end_year": end_year,
+    }
+    return cp
 
 def add_unique(cp: dict, key: str, url: str) -> bool:
     """Append url to cp[key] only if not already present; return whether appended."""
@@ -592,11 +632,11 @@ def parse_month_page(html: str, year: int, month: int) -> list[dict]:
 
         # Split by <a> tags and process each segment
         # This ensures we get the time immediately before each link
-        parts = re.split(r'(<a[^>]*>.*?</a>)', html_content)
+        parts = re.split(r'(<a[^>]*>.*?</a>)', html_content, flags=re.DOTALL)
 
         for part_index, part in enumerate(parts):
             # Check if this part is a link
-            link_match = re.search(r'<a[^>]*href="([^"]*\.html)"[^>]*>(.*?)</a>', part)
+            link_match = re.search(r'<a[^>]*href="([^"]*\.html)"[^>]*>(.*?)</a>', part, flags=re.DOTALL)
             if not link_match:
                 continue
 
@@ -604,15 +644,13 @@ def parse_month_page(html: str, year: int, month: int) -> list[dict]:
             title = re.sub(r'<[^>]+>', '', link_match.group(2)).strip()
             url = normalize_url(href)
 
-            # Look backwards through previous parts to find the time.
-            # part_index comes from enumerate, so duplicate identical
-            # link segments each get their own preceding time.
+            # Time only from the immediately preceding text segment
+            # (last HH:MM in it); never walk back across other links.
             post_time = "00:00"
-            for i in range(part_index - 1, -1, -1):
-                time_match = re.search(r'(\d{2}:\d{2}):', parts[i])
-                if time_match:
-                    post_time = time_match.group(1)
-                    break
+            if part_index > 0:
+                times = re.findall(r'(\d{2}:\d{2}):', parts[part_index - 1])
+                if times:
+                    post_time = times[-1]
 
             if (not post_time or post_time == "00:00") and logger is not None:
                 logger.warning(f"No time found for URL: {url}")
@@ -822,48 +860,60 @@ async def archive_post(context: BrowserContext, post_info: dict, base_dir: Path,
         md_post_dir.mkdir(exist_ok=True)
         warc_path = warc_dir / f"{filename_base}.warc"
         
-        # Generate PDF
-        if pdf and url not in checkpoint.get("pdf_done", []):
+        # Generate PDF (pdfa implies needing the PDF source)
+        if (pdf or pdfa) and url not in checkpoint.get("pdf_done", []):
             try:
                 await page.pdf(path=str(post_pdf_path), format="A4", print_background=True)
                 logger.info(f"Saved PDF: {post_pdf_path.name}")
                 add_unique(checkpoint, "pdf_done", url)
+            except Exception as e:
+                logger.error(f"Failed to generate PDF: {e}", exc_info=True)
 
-                # Convert to PDF/A if requested; only mark done on success
-                if pdfa and url not in checkpoint.get("pdfa_done", []):
+        # Convert to PDF/A if requested and not yet done; only mark done
+        # on success. Runs even when the PDF was generated in a previous
+        # run (pdf_done present), as long as the PDF exists on disk.
+        if pdfa and url not in checkpoint.get("pdfa_done", []):
+            if post_pdf_path.exists():
+                try:
                     pdfa_result = convert_pdf_to_pdfa(post_pdf_path, pdfa_dir)
                     if pdfa_result is not None:
                         add_unique(checkpoint, "pdfa_done", url)
+                except Exception as e:
+                    logger.error(f"Failed to convert to PDF/A: {e}", exc_info=True)
+            else:
+                logger.warning(f"PDF/A skipped, PDF missing on disk: {post_pdf_path.name}")
 
-            except Exception as e:
-                logger.error(f"Failed to generate PDF: {e}", exc_info=True)
-        
-        # Generate Markdown with images and collect EPUB data
+        # Generate Markdown with images and collect EPUB data. Only
+        # (re)download images when a needed format is not yet done.
         epub_images = []
-        if md or epub:
+        epub_date = f"{date_str} {time_str}"
+        need_md = md and url not in checkpoint.get("md_done", [])
+        need_epub = epub and not _epub_data_contains(checkpoint, url, stored_title, epub_date)
+        need_images = need_md or need_epub
+        if need_images:
             try:
                 img_count, epub_images = await embed_images_and_save(entry_div, md_post_dir, date_str)
 
-                # Write the .md file only when md is requested and not yet done
-                if md and url not in checkpoint.get("md_done", []):
+                if need_md:
                     md_content = markdownify(str(entry_div), heading_style="ATX")
+                    # Images live in md/<year>/<base>/images/ but the .md
+                    # file sits at md/<year>/<base>.md; fix relative links.
+                    # (Soup srcs stay ./images/... for the EPUB path.)
+                    md_content = md_content.replace("./images/", f"./{filename_base}/images/")
                     post_md_path.write_text(md_content, encoding="utf-8")
 
                     logger.info(f"Saved Markdown: {post_md_path.name} ({img_count} images)")
                     add_unique(checkpoint, "md_done", url)
 
-                # Collect EPUB data when epub is requested, regardless of md;
-                # skip if this post is already in epub_data
-                if epub:
+                if need_epub:
                     epub_entry = {
                         "url": url,
                         "title": stored_title,
-                        "date": f"{date_str} {time_str}",
+                        "date": epub_date,
                         "html": str(entry_div),
                         "images": epub_images
                     }
-                    if not _epub_data_contains(checkpoint, url, stored_title, epub_entry["date"]):
-                        checkpoint.setdefault("epub_data", []).append(epub_entry)
+                    checkpoint.setdefault("epub_data", []).append(epub_entry)
 
             except Exception as e:
                 logger.error(f"Failed to generate Markdown: {e}", exc_info=True)
@@ -877,6 +927,25 @@ async def archive_post(context: BrowserContext, post_info: dict, base_dir: Path,
                 add_unique(checkpoint, "warc_done", url)
             except Exception as e:
                 logger.error(f"Failed to save WARC: {e}", exc_info=True)
+
+        # Success only if every requested format is satisfied (already
+        # done in a previous run, or completed during this run).
+        unsatisfied = []
+        if pdf and url not in checkpoint.get("pdf_done", []):
+            unsatisfied.append("pdf")
+        if pdfa and url not in checkpoint.get("pdfa_done", []):
+            unsatisfied.append("pdfa")
+        if md and url not in checkpoint.get("md_done", []):
+            unsatisfied.append("md")
+        if epub and not _epub_data_contains(checkpoint, url, stored_title, epub_date):
+            unsatisfied.append("epub")
+        if warc and url not in checkpoint.get("warc_done", []):
+            unsatisfied.append("warc")
+        if unsatisfied:
+            reason = f"Unsatisfied formats: {', '.join(unsatisfied)}"
+            logger.error(f"Archive incomplete for {url}: {reason}")
+            _record_failure(checkpoint, url, reason)
+            return False
 
         _clear_failed(checkpoint, url)
         add_unique(checkpoint, "checked", url)
@@ -935,15 +1004,12 @@ async def run(args):
             if not checkpoint.get("posts") or not checkpoint_matches(
                 checkpoint, args.username, args.start_year, args.end_year
             ):
-                if checkpoint.get("posts"):
-                    # Stale posts from another username/range: discard them
-                    # together with all per-post progress.
-                    checkpoint = _empty_checkpoint()
-                checkpoint["meta"] = {
-                    "username": args.username,
-                    "start_year": args.start_year,
-                    "end_year": args.end_year,
-                }
+                # Refresh meta but keep per-post progress (done-lists,
+                # epub_data) across username/range changes and upgrades
+                # from legacy checkpoints without meta.
+                checkpoint = refresh_checkpoint_meta(
+                    checkpoint, args.username, args.start_year, args.end_year
+                )
                 checkpoint["posts"] = await collect_posts(page, args.username,
                                                          args.start_year, args.end_year, pbar)
                 save_checkpoint(base_dir, checkpoint)
@@ -983,7 +1049,9 @@ async def run(args):
             if args.epub and checkpoint.get("epub_data") and not args.read_only:
                 pbar.set_description("Creating EPUB")
                 epub_path = base_dir / f"{args.username}_lj_archive.epub"
-                create_epub(checkpoint["epub_data"], args.username, epub_path)
+                if not create_epub(checkpoint["epub_data"], args.username, epub_path):
+                    logger.error("EPUB creation failed")
+                    failed_count += 1
         
         # Final summary
         pbar.close()

@@ -84,6 +84,37 @@ def test_parse_dedup_same_url_within_page():
     assert posts[0]["time"] == "10:00"
 
 
+def test_parse_multiline_title_collected():
+    html = (
+        "<html><body>"
+        "<dt><a href=\"https://example.livejournal.com/2020/03/15/\">15</a></dt>"
+        "<dd class=\"viewsubjects\">10:00: "
+        "<a href=\"https://example.livejournal.com/2020/03/15/3.html\">Title\ncontinued</a>"
+        "</dd></body></html>"
+    )
+    posts = parse_month_page(html, 2020, 3)
+    assert len(posts) == 1
+    assert posts[0]["time"] == "10:00"
+    assert "Title" in posts[0]["title"] and "continued" in posts[0]["title"]
+
+
+def test_parse_untimed_link_does_not_steal_previous_time():
+    html = """
+    <html><body>
+    <dt><a href="https://example.livejournal.com/2020/03/15/">15</a></dt>
+    <dd class="viewsubjects">
+    10:00: <a href="https://example.livejournal.com/2020/03/15/1.html">First</a>
+    <a href="https://example.livejournal.com/2020/03/15/2.html">Second</a>
+    </dd>
+    </body></html>
+    """
+    posts = parse_month_page(html, 2020, 3)
+    assert len(posts) == 2
+    by_url = {p["url"]: p for p in posts}
+    assert by_url["https://example.livejournal.com/2020/03/15/1.html"]["time"] == "10:00"
+    assert by_url["https://example.livejournal.com/2020/03/15/2.html"]["time"] == "00:00"
+
+
 class FakePage:
     """Minimal async Page fake: records goto kwargs, serves synthetic
     calendar HTML only for /2020/03/, empty HTML otherwise."""

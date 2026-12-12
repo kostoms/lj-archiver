@@ -17,9 +17,10 @@ POST_HTML = '<html><body><div class="entry-text">hello</div></body></html>'
 
 
 class FakePage:
-    def __init__(self, html=POST_HTML, goto_raises=False):
+    def __init__(self, html=POST_HTML, goto_raises=False, pdf_raises=False):
         self._html = html
         self._goto_raises = goto_raises
+        self._pdf_raises = pdf_raises
         self.goto_calls = 0
         self.pdf_calls = []
         self.closed = False
@@ -38,6 +39,8 @@ class FakePage:
 
     async def pdf(self, path=None, **kwargs):
         self.pdf_calls.append(path)
+        if self._pdf_raises:
+            raise RuntimeError("pdf failed")
         Path(path).write_bytes(b"%PDF-fake")
 
     async def close(self):
@@ -87,19 +90,20 @@ async def _embed_stub(soup, md_post_dir, date_str):
 
 
 def test_pdfa_not_marked_done_when_conversion_fails(tmp_path, monkeypatch):
+    # Updated for #4: pdfa requested but not satisfied -> failure, not checked.
     monkeypatch.setattr(lj_archiver, "embed_images_and_save", _embed_stub)
     monkeypatch.setattr(
         lj_archiver, "convert_pdf_to_pdfa", lambda pdf_path, pdfa_dir: None
     )
     cp = lj_archiver._empty_checkpoint()
 
-    assert run_archive(FakeContext(), cp, tmp_path, pdf=True, pdfa=True) is True
+    assert run_archive(FakeContext(), cp, tmp_path, pdf=True, pdfa=True) is False
 
     assert len(list(tmp_path.rglob("*.pdf"))) == 1
     assert cp["pdfa_done"] == []
     assert cp["pdf_done"] == [URL]
-    assert cp["checked"] == [URL]
-    assert cp["failed"] == []
+    assert cp["checked"] == []
+    assert len([e for e in cp["failed"] if e["url"] == URL]) == 1
 
 
 def test_pdfa_marked_done_when_conversion_succeeds(tmp_path, monkeypatch):
@@ -208,3 +212,123 @@ def test_failed_dedup_and_cleanup_on_success(tmp_path, monkeypatch):
     # And checked stays deduplicated on a further success.
     assert run_archive(FakeContext(), cp, tmp_path) is True
     assert cp["checked"] == [URL]
+
+
+# --- #4 per-format failures ------------------------------------------------
+
+def test_pdf_failure_returns_false_and_keeps_failed(tmp_path, monkeypatch):
+    monkeypatch.setattr(lj_archiver, "embed_images_and_save", _embed_stub)
+    cp = lj_archiver._empty_checkpoint()
+    ctx = FakeContext(lambda: FakePage(pdf_raises=True))
+    assert run_archive(ctx, cp, tmp_path, pdf=True) is False
+    assert len([e for e in cp["failed"] if e["url"] == URL]) == 1
+    assert URL not in cp["checked"]
+    assert URL not in cp["pdf_done"]
+
+
+# --- #2 PDF/A retry --------------------------------------------------------
+
+def test_pdfa_retried_when_pdf_already_done(tmp_path, monkeypatch):
+    monkeypatch.setattr(lj_archiver, "embed_images_and_save", _embed_stub)
+    calls = []
+
+    def converter(pdf_path, pdfa_dir):
+        calls.append((pdf_path, pdfa_dir))
+        return pdfa_dir / pdf_path.name
+
+    monkeypatch.setattr(lj_archiver, "convert_pdf_to_pdfa", converter)
+    cp = lj_archiver._empty_checkpoint()
+    cp["pdf_done"] = [URL]
+    pdf_path = tmp_path / "pdf" / "2020" / "2020-01-01_10-00.T.pdf"
+    pdf_path.parent.mkdir(parents=True, exist_ok=True)
+    pdf_path.write_bytes(b"%PDF-fake")
+
+    ctx = FakeContext()
+    assert run_archive(ctx, cp, tmp_path, pdf=True, pdfa=True) is True
+    assert len(calls) == 1
+    assert cp["pdfa_done"] == [URL]
+    assert ctx.pages[0].pdf_calls == []
+
+
+def test_pdfa_without_pdf_generates_pdf_and_converts(tmp_path, monkeypatch):
+    monkeypatch.setattr(lj_archiver, "embed_images_and_save", _embed_stub)
+    calls = []
+
+    def converter(pdf_path, pdfa_dir):
+        calls.append((pdf_path, pdfa_dir))
+        return pdfa_dir / pdf_path.name
+
+    monkeypatch.setattr(lj_archiver, "convert_pdf_to_pdfa", converter)
+    cp = lj_archiver._empty_checkpoint()
+    ctx = FakeContext()
+    assert run_archive(ctx, cp, tmp_path, pdf=False, pdfa=True) is True
+    assert len(ctx.pages[0].pdf_calls) == 1
+    assert len(calls) == 1
+    assert cp["pdfa_done"] == [URL]
+    assert cp["pdf_done"] == [URL]
+
+
+# --- #14 images not re-downloaded ------------------------------------------
+
+def test_md_rerun_does_not_reembed_images(tmp_path, monkeypatch):
+    calls = {"n": 0}
+
+    async def counting_embed(soup, md_post_dir, date_str):
+        calls["n"] += 1
+        return (0, [])
+
+    monkeypatch.setattr(lj_archiver, "embed_images_and_save", counting_embed)
+    cp = lj_archiver._empty_checkpoint()
+    assert run_archive(FakeContext(), cp, tmp_path, md=True, pdf=False, epub=False) is True
+    assert calls["n"] == 1
+    assert run_archive(FakeContext(), cp, tmp_path, md=True, pdf=False, epub=False) is True
+    assert calls["n"] == 1
+
+
+def test_epub_rerun_does_not_reembed_images(tmp_path, monkeypatch):
+    calls = {"n": 0}
+
+    async def counting_embed(soup, md_post_dir, date_str):
+        calls["n"] += 1
+        return (0, [])
+
+    monkeypatch.setattr(lj_archiver, "embed_images_and_save", counting_embed)
+    cp = lj_archiver._empty_checkpoint()
+    assert run_archive(FakeContext(), cp, tmp_path, md=False, epub=True) is True
+    assert calls["n"] == 1
+    assert run_archive(FakeContext(), cp, tmp_path, md=False, epub=True) is True
+    assert calls["n"] == 1
+
+
+# --- #6 MD image links (real embed) ----------------------------------------
+
+class _FakeImgResponse:
+    status_code = 200
+    content = b"IMG-BYTES"
+
+
+def test_md_image_links_resolve_relative_to_md_file(tmp_path, monkeypatch):
+    def fake_get(url, timeout=None, headers=None):
+        return _FakeImgResponse()
+
+    monkeypatch.setattr(lj_archiver.requests, "get", fake_get)
+    html = (
+        '<html><body><div class="entry-text">hi '
+        '<img src="https://example.com/a.jpg"></div></body></html>'
+    )
+    cp = lj_archiver._empty_checkpoint()
+    ctx = FakeContext(lambda: FakePage(html=html))
+    assert run_archive(ctx, cp, tmp_path, md=True, pdf=False, epub=False) is True
+
+    md_files = list(tmp_path.rglob("*.md"))
+    assert len(md_files) == 1
+    md_file = md_files[0]
+    content = md_file.read_text(encoding="utf-8")
+    base = md_file.stem  # filename_base without .md
+    # (a) link is ./<base>/images/<localname>
+    assert f"./{base}/images/" in content
+    # (b) resolving that relative path from the .md parent finds a real file
+    import re as _re
+    m = _re.search(r"\((\./[^)]*images/[^)]+)\)", content)
+    assert m, content
+    assert (md_file.parent / m.group(1)).exists()

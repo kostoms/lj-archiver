@@ -84,6 +84,42 @@ def test_checkpoint_matches_missing_meta_key():
     assert checkpoint_matches(cp, "alice", 2020, 2021) is False
 
 
+def test_load_type_corrupt_posts_int_normalized(tmp_path):
+    path = tmp_path / lj_archiver.CHECKPOINT_FILE
+    path.write_text(json.dumps({"posts": 123}), encoding="utf-8")
+    loaded = load_checkpoint(tmp_path)
+    assert loaded == _empty_checkpoint()
+
+
+def test_load_type_corrupt_meta_null_and_pdf_done_str_normalized(tmp_path):
+    path = tmp_path / lj_archiver.CHECKPOINT_FILE
+    path.write_text(json.dumps({"meta": None, "pdf_done": "x"}), encoding="utf-8")
+    loaded = load_checkpoint(tmp_path)
+    assert loaded == _empty_checkpoint()
+
+
+def test_refresh_checkpoint_meta_legacy_keeps_progress():
+    cp = _empty_checkpoint()
+    cp["posts"] = [{"url": "https://x/1.html"}]
+    cp["pdf_done"] = ["https://x/1.html"]
+    expected_epub = [{"url": "https://x/1.html", "title": "t", "date": "d", "html": "<p>x</p>", "images": []}]
+    cp["epub_data"] = list(expected_epub)
+    cp["meta"] = {}
+    out = lj_archiver.refresh_checkpoint_meta(cp, "alice", 2020, 2021)
+    assert out["posts"] == []
+    assert out["meta"] == {"username": "alice", "start_year": 2020, "end_year": 2021}
+    assert out["pdf_done"] == ["https://x/1.html"]
+    assert out["epub_data"] == expected_epub
+
+
+def test_refresh_checkpoint_meta_matching_leaves_posts_intact():
+    cp = _empty_checkpoint()
+    cp["posts"] = [{"url": "https://x/1.html"}]
+    cp["meta"] = {"username": "alice", "start_year": 2020, "end_year": 2021}
+    out = lj_archiver.refresh_checkpoint_meta(cp, "alice", 2020, 2021)
+    assert out["posts"] == [{"url": "https://x/1.html"}]
+
+
 def test_add_unique_dedups_and_flags():
     cp = _empty_checkpoint()
     assert add_unique(cp, "checked", "https://x/1.html") is True
