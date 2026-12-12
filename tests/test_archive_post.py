@@ -65,7 +65,7 @@ class StubPBar:
         pass
 
 
-def run_archive(context, checkpoint, base_dir, **flags):
+def run_archive(context, checkpoint, base_dir, post_info=None, **flags):
     kwargs = {
         "pdf": False,
         "md": False,
@@ -78,7 +78,7 @@ def run_archive(context, checkpoint, base_dir, **flags):
     return asyncio.run(
         lj_archiver.archive_post(
             context,
-            dict(POST_INFO),
+            dict(post_info or POST_INFO),
             base_dir,
             checkpoint,
             pbar=StubPBar(),
@@ -201,7 +201,8 @@ def test_read_only_missing_files_returns_false_and_creates_no_files(
     assert list(tmp_path.rglob("*.warc")) == []
 
 
-BASE = "2020-01-01_10-00.T"
+BASE = lj_archiver.post_filename_base(URL, "2020-01-01", "10:00", "T")
+LEGACY_BASE = lj_archiver.legacy_filename_base("2020-01-01", "10:00", "T")
 
 
 def _create_all_files(tmp_path):
@@ -331,7 +332,7 @@ def test_pdfa_retried_when_pdf_already_done(tmp_path, monkeypatch):
     monkeypatch.setattr(lj_archiver, "convert_pdf_to_pdfa", converter)
     cp = lj_archiver._empty_checkpoint()
     cp["pdf_done"] = [URL]
-    pdf_path = tmp_path / "pdf" / "2020" / "2020-01-01_10-00.T.pdf"
+    pdf_path = tmp_path / "pdf" / "2020" / f"{BASE}.pdf"
     pdf_path.parent.mkdir(parents=True, exist_ok=True)
     pdf_path.write_bytes(b"%PDF-fake")
 
@@ -521,3 +522,164 @@ def test_archive_post_goto_uses_default_page_timeout(tmp_path, monkeypatch):
     assert run_archive(ctx, cp, tmp_path) is True
     assert ctx.pages[0].goto_kwargs
     assert ctx.pages[0].goto_kwargs[0].get("timeout") == 7500
+
+
+# --- filename collisions: unique per-post names (issue #2) ---------------------
+
+def test_two_posts_same_name_different_ids_do_not_overwrite(tmp_path, monkeypatch):
+    monkeypatch.setattr(lj_archiver, "embed_images_and_save", _embed_stub)
+    info_a = {"url": "https://u.livejournal.com/111111.html",
+              "date": "2020-01-01", "time": "10:00", "title": "T"}
+    info_b = {"url": "https://u.livejournal.com/222222.html",
+              "date": "2020-01-01", "time": "10:00", "title": "T"}
+    cp = lj_archiver._empty_checkpoint()
+    cp["posts"] = [dict(info_a), dict(info_b)]
+
+    assert run_archive(FakeContext(), cp, tmp_path, info_a,
+                       pdf=True, md=True, warc=True) is True
+    assert run_archive(FakeContext(), cp, tmp_path, info_b,
+                       pdf=True, md=True, warc=True) is True
+
+    for ext in ("pdf", "md", "warc"):
+        found = list(tmp_path.rglob(f"*.{ext}"))
+        assert len(found) == 2, (ext, found)
+    base_a = lj_archiver.post_filename_base(
+        info_a["url"], "2020-01-01", "10:00", "T", posts=cp["posts"])
+    assert (tmp_path / "pdf" / "2020" / f"{base_a}.pdf").exists()
+    assert (tmp_path / "md" / "2020" / f"{base_a}.md").exists()
+    assert (tmp_path / "warc" / "2020" / f"{base_a}.warc").exists()
+
+
+def test_id_less_colliding_posts_write_distinct_n_files(tmp_path, monkeypatch):
+    monkeypatch.setattr(lj_archiver, "embed_images_and_save", _embed_stub)
+    info_b = {"url": "https://x.test/b-page",
+              "date": "2020-01-01", "time": "10:00", "title": "T"}
+    info_a = {"url": "https://x.test/a-page",
+              "date": "2020-01-01", "time": "10:00", "title": "T"}
+    cp = lj_archiver._empty_checkpoint()
+    cp["posts"] = [dict(info_b), dict(info_a)]
+
+    assert run_archive(FakeContext(), cp, tmp_path, info_b, pdf=True) is True
+    assert run_archive(FakeContext(), cp, tmp_path, info_a, pdf=True) is True
+
+    assert (tmp_path / "pdf" / "2020" / f"{LEGACY_BASE}.n1.pdf").exists()
+    assert (tmp_path / "pdf" / "2020" / f"{LEGACY_BASE}.n2.pdf").exists()
+    assert len(list(tmp_path.rglob("*.pdf"))) == 2
+
+
+def _create_legacy_files(tmp_path):
+    pdf = tmp_path / "pdf" / "2020" / f"{LEGACY_BASE}.pdf"
+    warc = tmp_path / "warc" / "2020" / f"{LEGACY_BASE}.warc"
+    md = tmp_path / "md" / "2020" / f"{LEGACY_BASE}.md"
+    img = tmp_path / "md" / "2020" / LEGACY_BASE / "images" / "pic.jpg"
+    for p in (pdf, warc, md, img):
+        p.parent.mkdir(parents=True, exist_ok=True)
+    pdf.write_bytes(b"old-pdf")
+    warc.write_bytes(b"old-warc")
+    md.write_text(f"![x](./{LEGACY_BASE}/images/pic.jpg)\n", encoding="utf-8")
+    img.write_bytes(b"img")
+
+
+def test_legacy_files_are_renamed_not_regenerated(tmp_path, monkeypatch):
+    calls = {"n": 0}
+
+    async def counting_embed(soup, md_post_dir, date_str, write_files=True):
+        calls["n"] += 1
+        if write_files:
+            (Path(md_post_dir) / "images").mkdir(parents=True, exist_ok=True)
+        return (0, [])
+
+    monkeypatch.setattr(lj_archiver, "embed_images_and_save", counting_embed)
+    _create_legacy_files(tmp_path)
+    cp = lj_archiver._empty_checkpoint()
+    cp["posts"] = [dict(POST_INFO)]
+    cp["pdf_done"] = [URL]
+    cp["md_done"] = [URL]
+    cp["warc_done"] = [URL]
+    ctx = FakeContext()
+
+    assert run_archive(ctx, cp, tmp_path, pdf=True, md=True, warc=True) is True
+
+    assert ctx.pages[0].pdf_calls == []
+    assert calls["n"] == 0
+    new_pdf = tmp_path / "pdf" / "2020" / f"{BASE}.pdf"
+    new_md = tmp_path / "md" / "2020" / f"{BASE}.md"
+    assert new_pdf.read_bytes() == b"old-pdf"
+    assert (tmp_path / "warc" / "2020" / f"{BASE}.warc").read_bytes() == b"old-warc"
+    assert not (tmp_path / "pdf" / "2020" / f"{LEGACY_BASE}.pdf").exists()
+    assert not (tmp_path / "md" / "2020" / f"{LEGACY_BASE}.md").exists()
+    content = new_md.read_text(encoding="utf-8")
+    assert f"./{BASE}/images/pic.jpg" in content
+    assert (tmp_path / "md" / "2020" / BASE / "images" / "pic.jpg").exists()
+
+
+def test_read_only_accepts_legacy_files_and_renames_nothing(tmp_path, monkeypatch):
+    monkeypatch.setattr(lj_archiver, "embed_images_and_save", _embed_stub)
+    _create_legacy_files(tmp_path)
+    cp = lj_archiver._empty_checkpoint()
+    cp["pdf_done"] = [URL]
+    cp["md_done"] = [URL]
+    cp["warc_done"] = [URL]
+    ctx = FakeContext()
+
+    assert run_archive(ctx, cp, tmp_path, pdf=True, md=True, warc=True,
+                       read_only=True) is True
+
+    assert (tmp_path / "pdf" / "2020" / f"{LEGACY_BASE}.pdf").exists()
+    assert (tmp_path / "md" / "2020" / f"{LEGACY_BASE}.md").exists()
+    assert not (tmp_path / "pdf" / "2020" / f"{BASE}.pdf").exists()
+    assert ctx.pages[0].pdf_calls == []
+
+
+def test_past_collision_second_post_regenerates(tmp_path, monkeypatch):
+    monkeypatch.setattr(lj_archiver, "embed_images_and_save", _embed_stub)
+    info_a = {"url": "https://u.livejournal.com/111111.html",
+              "date": "2020-01-01", "time": "10:00", "title": "T"}
+    info_b = {"url": "https://u.livejournal.com/222222.html",
+              "date": "2020-01-01", "time": "10:00", "title": "T"}
+    legacy_pdf = tmp_path / "pdf" / "2020" / f"{LEGACY_BASE}.pdf"
+    legacy_pdf.parent.mkdir(parents=True, exist_ok=True)
+    legacy_pdf.write_bytes(b"shared-old")
+    cp = lj_archiver._empty_checkpoint()
+    cp["posts"] = [dict(info_a), dict(info_b)]
+    cp["pdf_done"] = [info_a["url"], info_b["url"]]
+
+    ctx_a = FakeContext()
+    assert run_archive(ctx_a, cp, tmp_path, info_a, pdf=True) is True
+    assert ctx_a.pages[0].pdf_calls == []  # renamed, not regenerated
+    base_a = lj_archiver.post_filename_base(
+        info_a["url"], "2020-01-01", "10:00", "T", posts=cp["posts"])
+    assert (tmp_path / "pdf" / "2020" / f"{base_a}.pdf").read_bytes() == b"shared-old"
+
+    ctx_b = FakeContext()
+    assert run_archive(ctx_b, cp, tmp_path, info_b, pdf=True) is True
+    assert len(ctx_b.pages[0].pdf_calls) == 1  # legacy gone -> regenerate
+
+
+def test_new_file_wins_over_legacy_when_both_exist(tmp_path, monkeypatch):
+    monkeypatch.setattr(lj_archiver, "embed_images_and_save", _embed_stub)
+    new_pdf = tmp_path / "pdf" / "2020" / f"{BASE}.pdf"
+    legacy_pdf = tmp_path / "pdf" / "2020" / f"{LEGACY_BASE}.pdf"
+    for p, data in ((new_pdf, b"new"), (legacy_pdf, b"legacy")):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+    cp = lj_archiver._empty_checkpoint()
+    cp["pdf_done"] = [URL]
+    ctx = FakeContext()
+
+    assert run_archive(ctx, cp, tmp_path, pdf=True) is True
+    assert ctx.pages[0].pdf_calls == []
+    assert new_pdf.read_bytes() == b"new"
+    assert legacy_pdf.read_bytes() == b"legacy"  # left untouched
+
+
+def test_id_less_single_post_keeps_legacy_filename_on_disk(tmp_path, monkeypatch):
+    monkeypatch.setattr(lj_archiver, "embed_images_and_save", _embed_stub)
+    info = {"url": "https://x.test/page",
+            "date": "2020-01-01", "time": "10:00", "title": "T"}
+    cp = lj_archiver._empty_checkpoint()
+    cp["posts"] = [dict(info)]
+
+    assert run_archive(FakeContext(), cp, tmp_path, info, pdf=True) is True
+    assert (tmp_path / "pdf" / "2020" / f"{LEGACY_BASE}.pdf").exists()
+    assert not (tmp_path / "pdf" / "2020" / f"{BASE}.pdf").exists()

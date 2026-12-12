@@ -251,6 +251,75 @@ def post_filename_base(url, date_str, time_str, title, posts=()) -> str:
     return build_filename_bases(pool).get(
         str(url), legacy_filename_base(date_str, time_str, title))
 
+def _filename_bases_for(checkpoint: dict, post_info: dict) -> dict:
+    """Cached url → filename-base map for this run (never persisted).
+
+    Built once from the checkpoint's post list so per-post filename
+    resolution is O(1) during the loop; a post missing from the map
+    (direct calls without a post list) is resolved on its own.
+    """
+    cached = checkpoint.get("_filename_bases")
+    if not isinstance(cached, dict):
+        cached = build_filename_bases(
+            checkpoint.get("posts") or [post_info])
+        checkpoint["_filename_bases"] = cached
+    url = str(post_info.get("url") or "")
+    if url and url not in cached:
+        cached[url] = post_filename_base(
+            url,
+            str(post_info.get("date") or ""),
+            str(post_info.get("time") or "00:00"),
+            str(post_info.get("title") or ""),
+        )
+    return cached
+
+def _rename_legacy_file(legacy: Path, new: Path) -> None:
+    """Rename a legacy-named file to its new name, if needed possible.
+
+    No-op when the new file already exists (new wins, legacy left
+    untouched) or the legacy file is absent. Failures are logged and
+    swallowed: the caller's existence checks then regenerate the
+    format at the new path.
+    """
+    try:
+        if legacy.exists() and not new.exists():
+            new.parent.mkdir(parents=True, exist_ok=True)
+            legacy.rename(new)
+            if logger is not None:
+                logger.info(f"Migrated legacy file: {legacy.name} -> {new.name}")
+    except OSError as e:
+        if logger is not None:
+            logger.warning(f"Legacy rename {legacy} -> {new} failed: {e}")
+
+def _migrate_legacy_markdown(legacy_base, new_base, legacy_md, new_md,
+                             legacy_dir, new_dir) -> None:
+    """Move a legacy Markdown file + images dir to the new base name.
+
+    The Markdown text's ``./{legacy}/images/`` links are rewritten to
+    the new base so they keep resolving after the dir rename.
+    Failures are logged and swallowed (regeneration is the fallback).
+    """
+    try:
+        if legacy_dir.exists() and not new_dir.exists():
+            new_dir.parent.mkdir(parents=True, exist_ok=True)
+            legacy_dir.rename(new_dir)
+        if legacy_md.exists() and not new_md.exists():
+            text = legacy_md.read_text(encoding="utf-8")
+            text = text.replace(
+                f"./{legacy_base}/images/", f"./{new_base}/images/")
+            new_md.parent.mkdir(parents=True, exist_ok=True)
+            new_md.write_text(text, encoding="utf-8")
+            legacy_md.unlink()
+            if logger is not None:
+                logger.info(
+                    f"Migrated legacy Markdown: "
+                    f"{legacy_md.name} -> {new_md.name}")
+    except (OSError, UnicodeDecodeError) as e:
+        if logger is not None:
+            logger.warning(
+                f"Legacy Markdown migration {legacy_md} -> {new_md} "
+                f"failed: {e}")
+
 async def retry_async(
     func, *args, max_retries: int = MAX_RETRIES, label=None, **kwargs
 ):
@@ -1135,8 +1204,15 @@ async def archive_post(
         - Updates progress bar description
     
     File Naming:
-        Files are named using pattern: {date}_{time}.{sanitized_title}.{ext}
-        Example: 2005-03-15_14-30.My_First_Post.pdf
+        Files are named using pattern:
+        {date}_{time}.{sanitized_title}.{post_id}.{ext}, where
+        post_id is the numeric LJ ID from the post URL (unique
+        within the journal). Posts whose URL has no ID keep the
+        plain legacy name, with a synthetic .n1/.n2 suffix only
+        when another ID-less post would collide on the same name.
+        Legacy-named files are renamed to the new names on the
+        next normal run.
+        Example: 2005-03-15_14-30.My_First_Post.123456789.pdf
         
     Error Handling:
         - Gracefully handles missing comments (posts without comments)
@@ -1203,11 +1279,16 @@ async def archive_post(
             _record_failure(checkpoint, url, "Could not extract content")
             return False
         
-        # Use stored title or extract from page
+        # Use stored title or extract from page. The filename base
+        # carries the LJ post ID as a suffix (unique per post within
+        # the journal); ID-less posts keep the legacy base unless
+        # they collide with another ID-less post (then .n1/.n2...).
         safe_title = sanitize_filename(stored_title)
         year = date_str[:4]
-        filename_base = f"{date_str}_{time_str.replace(':', '-')}.{safe_title}"
-        
+        filename_base = _filename_bases_for(checkpoint, post_info).get(
+            url, post_filename_base(url, date_str, time_str, stored_title))
+        legacy_base = legacy_filename_base(date_str, time_str, stored_title)
+
         logger.debug(f"Post metadata - Date: {date_str}, Time: {time_str}, Title: {safe_title}")
         
         # Paths only; directories are created lazily right before writing.
@@ -1227,15 +1308,42 @@ async def archive_post(
         warc_path = warc_dir / f"{filename_base}.warc"
         epub_date = f"{date_str} {time_str}"
 
+        # Legacy (pre-ID) names of the same formats, for one-time
+        # rename migration of existing archives (normal mode only).
+        legacy_pdf_path = pdf_dir / f"{legacy_base}.pdf"
+        legacy_pdfa_path = pdfa_dir / f"{legacy_base}.pdf"
+        legacy_md_path = md_dir / f"{legacy_base}.md"
+        legacy_md_dir = md_dir / legacy_base
+        legacy_warc_path = warc_dir / f"{legacy_base}.warc"
+
+        if not read_only and legacy_base != filename_base:
+            _rename_legacy_file(legacy_pdf_path, post_pdf_path)
+            _rename_legacy_file(legacy_pdfa_path, pdfa_path)
+            _rename_legacy_file(legacy_warc_path, warc_path)
+            _migrate_legacy_markdown(
+                legacy_base, filename_base,
+                legacy_md_path, post_md_path,
+                legacy_md_dir, md_post_dir,
+            )
+
         if read_only:
             # Verify requested formats actually exist on disk; a
             # checkpoint entry alone is not proof (files may be deleted).
             missing = []
-            if pdf and not post_pdf_path.exists():
+            # A legacy-named file (not yet renamed by a normal-mode
+            # run) also counts as present; read-only never renames.
+            if pdf and not post_pdf_path.exists() \
+                    and not legacy_pdf_path.exists():
                 missing.append("pdf")
-            if pdfa and not pdfa_path.exists():
+            if pdfa and not pdfa_path.exists() \
+                    and not legacy_pdfa_path.exists():
                 missing.append("pdfa")
-            if md and not (post_md_path.exists() and (md_post_dir / "images").exists()):
+            if md and not (
+                (post_md_path.exists()
+                 and (md_post_dir / "images").exists())
+                or (legacy_md_path.exists()
+                    and (legacy_md_dir / "images").exists())
+            ):
                 missing.append("md")
             if epub and (
                 not _epub_data_contains(
@@ -1244,7 +1352,8 @@ async def archive_post(
                 or (epub_path is not None and not epub_path.exists())
             ):
                 missing.append("epub")
-            if warc and not warc_path.exists():
+            if warc and not warc_path.exists() \
+                    and not legacy_warc_path.exists():
                 missing.append("warc")
             if missing:
                 logger.warning(
