@@ -122,10 +122,13 @@ logger: Optional[logging.Logger] = None
 # -------------------- Utilities --------------------
 def sanitize_filename(s: str) -> str:
     """Sanitize string for use in filenames."""
-    s = s.strip()
+    s = s.strip().strip(".").strip()
     s = re.sub(r"[\\/*?<>|:\"]", "_", s)
     s = re.sub(r"\s+", "_", s)
-    return s[:100]
+    s = s.strip(".")
+    if not s:
+        return "untitled"
+    return s[:100].rstrip(".") or "untitled"
 
 def normalize_url(url: str) -> str:
     """Normalize URL to canonical form."""
