@@ -1,13 +1,13 @@
 # LiveJournal Archiver
 
-[![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
+[![Python 3.9+](https://img.shields.io/badge/python-3.9+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
 Комплексный инструмент для архивирования постов LiveJournal **с комментариями** в нескольких форматах: PDF, Markdown, EPUB и WARC. Разработан для надежности с возможностью возобновления работы, подробным логированием, визуализацией прогресса и ограничением скорости для уважительного отношения к серверным ресурсам.
 
 ## Возможности
 
-- ✅ **Множество форматов**: PDF (с опциональным PDF/A), Markdown со встроенными изображениями, EPUB-книги, WARC-снимки
+- ✅ **Множество форматов**: PDF (с опциональным PDF/A), Markdown с локально сохраняемыми изображениями, EPUB-книги, WARC-снимки
 - ✅ **Полные архивы**: Захватывает посты со всеми развернутыми комментариями
 - ✅ **Возобновляемость**: Система контрольных точек позволяет прервать и возобновить работу
 - ✅ **Организованность**: Автоматическая организация по годам с читаемыми именами файлов
@@ -20,46 +20,33 @@
 
 ## Требования
 
-- **Python ≥ 3.10** (обязательно)
-- **Браузер Chromium** (автоматически устанавливается Playwright)
+- **Python ≥ 3.9** (обязательно; минимум обусловлен `argparse.BooleanOptionalAction`, возможностей, специфичных для 3.10, не используется)
+- **Браузер Chromium** (скачивается через `playwright install`, см. ниже)
 - **Ghostscript** (опционально, для конвертации в PDF/A)
 
 ## Установка
 
-### 1. Установите Python 
+### 1. Установите Python
 
-#### 1. Установка Python в системе
-
-Скачайте и установите Python 3.10 или новее:
+Скачайте и установите Python 3.9 или новее:
 - **Windows**: [python.org/downloads/windows](https://www.python.org/downloads/windows/)
 - **macOS**: [python.org/downloads/macos](https://www.python.org/downloads/macos/)
 - **Linux**: Обычно предустановлен, либо используйте пакетный менеджер
 
 ⚠️ **Важно**: При установке выберите **"Add Python to PATH"**
 
-Установите зависимости, команды терминала (PowerShell в Windows, Terminal в macOS/Linux):
+#### 2. Виртуальное окружение и зависимости
 
-```bash
-pip install playwright beautifulsoup4 markdownify requests tqdm ebooklib
+В терминале (PowerShell в Windows, Terminal в macOS/Linux) создайте виртуальное окружение и установите зависимости из `requirements.txt` (включая `python-dotenv`):
+
+```sh
+python -m venv venv
+source venv/bin/activate   # Windows: venv\Scripts\activate
+pip install -r requirements.txt
 playwright install
 ```
 
-**Примечание**: `playwright install` автоматически загрузит браузер Chromium (~170МБ). Это необходимо для работы архиватора.
-
-#### 2. Создание виртуального окружения Python
-
-```sh
-   python -m venv venv
-   venv\Scripts\activate   # Windows
-   source venv/bin/activate # Linux/macOS
-```
-
-Установите зависимости
-
-```sh
-   pip install -r requirements.txt
-   playwright install
-```
+**Примечание**: `playwright install` скачает браузер Chromium (~170МБ). Это необходимо для работы архиватора.
 
 
 ### 3. Установите Ghostscript (опционально)
@@ -186,8 +173,10 @@ python lj_archiver.py --username мойлогин --password мойпароль 
 ### Создание только EPUB-книги
 
 ```bash
-python lj_archiver.py --username мойлогин --password мойпароль --epub
+python lj_archiver.py --username мойлогин --password мойпароль --epub --no-pdf --no-md
 ```
+
+(Изображения для EPUB собираются в памяти; директория `md/` не создаётся.)
 
 ### PDF с конвертацией в PDF/A
 
@@ -255,7 +244,7 @@ python lj_archiver.py --username мойлогин --password мойпароль 
 | **PDF/A** | Долгосрочное архивирование | ISO-стандарт для сохранности | Требуется Ghostscript |
 | **Markdown** | Редактируемый текст | Легко читать/редактировать, легковесный | Теряется часть форматирования |
 | **EPUB** | Формат для читалок | Читается на e-reader, структурирован; язык определяется автоматически (`ru`/`en`) | Один файл, удобен для чтения |
-| **WARC** | Технический архив | Полный HTTP-снимок в виде записей WARC 1.0 (`warcinfo` + `response`) | Технический формат, большой размер |
+| **WARC** | Технический архив | HTML страницы, упакованный в записи WARC 1.0 (`warcinfo` + `response` с синтетическим блоком HTTP/1.1 200 OK) | Технический формат, большой размер |
 
 ## Устранение неполадок
 
@@ -275,7 +264,7 @@ python lj_archiver.py --username мойлогин --password мойпароль 
 ### Ghostscript не найден
 
 ```
-ERROR: Ghostscript not found. PDF/A conversion skipped.
+Ghostscript not found. PDF/A conversion skipped. Install from https://www.ghostscript.com/
 ```
 
 **Решение**: Установите Ghostscript с [ghostscript.com](https://www.ghostscript.com/download/) и убедитесь, что он в PATH.
@@ -283,7 +272,7 @@ ERROR: Ghostscript not found. PDF/A conversion skipped.
 ### EbookLib не найден
 
 ```
-WARNING: EPUB requested but EbookLib not installed.
+EPUB requested but EbookLib not installed. Install: pip install ebooklib
 ```
 
 **Решение**: Установите ebooklib: `pip install ebooklib`
@@ -314,11 +303,11 @@ python lj_archiver.py --username мойлогин --password мойпароль
 
 Прогресс-бары покажут оставшуюся работу.
 
-Контрольная точка запоминает имя пользователя и диапазон лет, для которых она создана. Если вы запустите программу с другим именем пользователя или диапазоном лет, сохранённый список постов будет автоматически сброшен, и посты будут собраны заново для нового диапазона.
+Контрольная точка запоминает имя пользователя и диапазон лет, для которых она создана. Если вы запустите программу с другим именем пользователя или диапазоном лет, автоматически сбрасывается только сохранённый список постов — посты будут собраны заново для нового диапазона; прогресс по каждому посту (какие форматы уже готовы, собранные данные EPUB) сохраняется, поэтому уже заархивированные посты не скачиваются повторно.
 
 ### Поврежденная контрольная точка
 
-Если вы видите "Corrupted checkpoint file", инструмент автоматически начнет заново. Ваши существующие архивированные файлы в безопасности и не будут загружены повторно (они отслеживаются отдельно).
+Если вы видите "Corrupted checkpoint file", инструмент автоматически начнет с пустой контрольной точки. Существующие архивные файлы не удаляются, но отслеживание готовности форматов теряется, поэтому посты могут быть сформированы/скачаны повторно (с перезаписью тех же имён файлов). Делайте резервную копию `checkpoint.json` перед ручным редактированием.
 
 ## Автоматизация
 
@@ -330,6 +319,8 @@ python lj_archiver.py --username мойлогин --password мойпароль
 # Архивировать ежедневно в 2 часа ночи
 0 2 * * * cd /path/to/lj-archiver && /usr/bin/python3 lj_archiver.py >> logs/cron.log 2>&1
 ```
+
+Учётные данные должны быть доступны окружению cron: поместите `LJ_USERNAME`/`LJ_PASSWORD` в файл `.env` в директории проекта (см. `.env.example`) или в окружение crontab. Код выхода ненулевой, если какой-либо пост или EPUB-файл не удалось заархивировать, поэтому сбои будут видны в логах cron.
 
 ### Windows (планировщик заданий)
 
@@ -368,7 +359,7 @@ venv/bin/python -m pytest -q
 
 ## Поддержка
 
-- **Проблемы**: [GitHub Issues](https://github.com/yourusername/lj-archiver/issues)
+- **Проблемы**: сообщайте через трекер проблем вашей локальной копии (проект сейчас распространяется как локальная копия без публичного remote)
 - **Документация**: Этот README и встроенные комментарии в коде
 - **Логи**: Проверьте `archive/logs/` для подробных логов операций
 

@@ -5,6 +5,38 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- `sanitize_filename`: empty/untitled titles now fall back to `untitled`; leading/trailing dots trimmed, long titles truncated
+- Calendar parsing: each post link now keeps its own time (previously `parts.index()` attributed a duplicate link's time to the wrong post); page navigation timeout is now 30s (`LJ_PAGE_TIMEOUT`) instead of 1500ms
+- Checkpoint: atomic writes (temp file + `os.replace`); records username + year range and resets the cached post list if they change; deduplication via `add_unique`
+- CLI flags are now toggleable (`--pdf`/`--no-pdf`, `--md`/`--no-md`, `--epub`/`--no-epub`, `--warc`/`--no-warc`, `--pdfa`/`--no-pdfa`, `--read-only`/`--no-read-only`, `--headless`/`--no-headless`, `--verbose`/`--no-verbose`); env vars still set the defaults
+- PDF/A is marked done only when conversion succeeds; EPUB data is collected even without Markdown (no duplicate `epub_data` entries); a post is removed from `failed` only when every requested format succeeded
+- Comments: single multi-pass `expand_comments` (duplicate definition removed) and `retry_async` wired into post navigation
+- Images: downloads are async (`asyncio.to_thread`) instead of blocking the event loop; protocol-relative (`//host/...`) URLs are normalized to https
+- EPUB: title/date are HTML-escaped, language auto-detected (`ru` if Cyrillic, else `en`), per-post image filenames no longer collide
+- WARC: writes real WARC 1.0 records (`warcinfo` + `response`) instead of raw HTML; `WARC-Date` is now the capture time, not the post date
+- Deferred minors: `sanitize_filename` also caps UTF-8 byte length (200B); directories are created lazily (epub-only runs no longer create `md/` image dirs); login/post navigation uses `LJ_PAGE_TIMEOUT` everywhere; checkpoint saves use a unique temp file with `fsync` (file + directory)
+- URL/day normalization: relative and protocol-relative hrefs resolve against livejournal.com / https; invalid calendar days (e.g. Feb 31) fall back to day 01; `expand_comments` no longer re-clicks the same element across passes; `--help` lists all `LJ_*` env vars
+
+### Fixed (final review pass)
+- EPUB: chapter image `src`s are rewritten to the stored prefixed paths (`images/{idx:04d}_{name}`) — images were previously broken in every EPUB
+- PDF/A: conversion is retried on later runs when the PDF already exists; `--pdfa` implies generating the source PDF
+- Checkpoint: username/year-range change retains per-post done-lists and `epub_data` (only the cached post list is refreshed); type-corrupt checkpoint JSON is normalized instead of crashing startup
+- Partial format failures: a post with any unsatisfied requested format is reported as failed (non-zero exit) instead of success; EPUB creation failure also yields a non-zero exit code
+- Markdown: image links now point to `./<base>/images/...`, resolving relative to the `.md` file
+- Calendar: multiline titles are kept (DOTALL matching); untimed links get `00:00` instead of stealing the previous post's time
+- Images are not re-downloaded on reruns where Markdown and EPUB data are already complete
+
+### Changed
+- Minimum Python version documented as 3.9 (was 3.10): the code uses no 3.10-only features; the floor is set by `argparse.BooleanOptionalAction`
+
+### Planned
+- Archive compression options
+- Archive statistics and analytics
+- Duplicate detection
+
 ## [1.0.0] - 2025-01-04
 
 ### Added
@@ -45,23 +77,3 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Example environment configuration
 - Troubleshooting guide
 - Changelog
-
-## [Unreleased]
-
-### Fixed
-- `sanitize_filename`: empty/untitled titles now fall back to `untitled`; leading/trailing dots trimmed, long titles truncated
-- Calendar parsing: each post link now keeps its own time (previously `parts.index()` attributed a duplicate link's time to the wrong post); page navigation timeout is now 30s (`LJ_PAGE_TIMEOUT`) instead of 1500ms
-- Checkpoint: atomic writes (temp file + `os.replace`); records username + year range and resets the cached post list if they change; deduplication via `add_unique`
-- CLI flags are now toggleable (`--pdf`/`--no-pdf`, `--md`/`--no-md`, `--epub`/`--no-epub`, `--warc`/`--no-warc`, `--pdfa`/`--no-pdfa`, `--read-only`/`--no-read-only`, `--headless`/`--no-headless`, `--verbose`/`--no-verbose`); env vars still set the defaults
-- PDF/A is marked done only when conversion succeeds; EPUB data is collected even without Markdown (no duplicate `epub_data` entries); successful posts are removed from `failed`
-- Comments: single multi-pass `expand_comments` (duplicate definition removed) and `retry_async` wired into post navigation
-- Images: downloads are async (`asyncio.to_thread`) instead of blocking the event loop; protocol-relative (`//host/...`) URLs are normalized to https
-- EPUB: title/date are HTML-escaped, language auto-detected (`ru` if Cyrillic, else `en`), per-post image filenames no longer collide
-- WARC: writes real WARC 1.0 records (`warcinfo` + `response`) instead of raw HTML; `WARC-Date` is now the capture time, not the post date
-- Deferred minors: `sanitize_filename` also caps UTF-8 byte length (200B); directories are created lazily (epub-only runs no longer create `md/` image dirs); login/post navigation uses `LJ_PAGE_TIMEOUT` everywhere; checkpoint saves use a unique temp file with `fsync` (file + directory)
-- URL/day normalization: relative and protocol-relative hrefs resolve against livejournal.com / https; invalid calendar days (e.g. Feb 31) fall back to day 01; `expand_comments` no longer re-clicks the same element across passes; `--help` lists all `LJ_*` env vars
-
-### Planned
-- Archive compression options
-- Archive statistics and analytics
-- Duplicate detection

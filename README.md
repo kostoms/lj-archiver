@@ -1,13 +1,13 @@
 # LiveJournal Archiver
 
-[![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
+[![Python 3.9+](https://img.shields.io/badge/python-3.9+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
 A comprehensive tool for archiving LiveJournal posts **with comments** into multiple formats: PDF, Markdown, EPUB, and WARC. Designed for reliability with resumable operation, comprehensive logging, progress visualization, and rate limiting to respect server resources.
 
 ## Features
 
-- ✅ **Multiple Formats**: PDF (with optional PDF/A), Markdown with embedded images, EPUB books, WARC snapshots
+- ✅ **Multiple Formats**: PDF (with optional PDF/A), Markdown with locally saved images, EPUB books, WARC snapshots
 - ✅ **Complete Archives**: Captures posts with all comments expanded
 - ✅ **Resumable**: Checkpoint system allows interruption and resumption
 - ✅ **Organized**: Automatic organization by year with human-readable filenames
@@ -20,15 +20,15 @@ A comprehensive tool for archiving LiveJournal posts **with comments** into mult
 
 ## Requirements
 
-- **Python ≥ 3.10** (required)
-- **Chromium browser** (auto-installed by Playwright)
+- **Python ≥ 3.9** (required; floor set by `argparse.BooleanOptionalAction`, no 3.10-only features are used)
+- **Chromium browser** (downloaded via `playwright install`, see below)
 - **Ghostscript** (optional, for PDF/A conversion)
 
 ## Installation
 
 ### 1. Install Python
 
-Download and install Python 3.10 or later:
+Download and install Python 3.9 or later:
 - **Windows**: [python.org/downloads/windows](https://www.python.org/downloads/windows/)
 - **macOS**: [python.org/downloads/macos](https://www.python.org/downloads/macos/)
 - **Linux**: Usually pre-installed, or use your package manager
@@ -37,10 +37,12 @@ Download and install Python 3.10 or later:
 
 ### 2. Install Dependencies
 
-Open your terminal (PowerShell on Windows, Terminal on macOS/Linux):
+Open your terminal (PowerShell on Windows, Terminal on macOS/Linux), create a virtual environment, and install the pinned dependencies from `requirements.txt` (includes `python-dotenv`):
 
 ```bash
-pip install playwright beautifulsoup4 markdownify requests tqdm ebooklib
+python -m venv venv
+source venv/bin/activate        # Windows: venv\Scripts\activate
+pip install -r requirements.txt
 playwright install
 ```
 
@@ -170,8 +172,10 @@ python lj_archiver.py --username myuser --password mypass --start-year 2010 --en
 ### Create EPUB Book Only
 
 ```bash
-python lj_archiver.py --username myuser --password mypass --epub
+python lj_archiver.py --username myuser --password mypass --epub --no-pdf --no-md
 ```
+
+(EPUB images are collected in memory; no `md/` directory is created.)
 
 ### PDF with PDF/A Conversion
 
@@ -239,7 +243,7 @@ All options can be set via environment variables:
 | **PDF/A** | Long-term archival | ISO standard for preservation | Requires Ghostscript |
 | **Markdown** | Editable text | Easy to read/edit, lightweight | Loses some formatting |
 | **EPUB** | E-reader format | Readable on e-readers, structured; language auto-detected (`ru`/`en`) | Single file, good for reading |
-| **WARC** | Technical archive | Complete HTTP snapshot as WARC 1.0 records (`warcinfo` + `response`) | Technical format, large size |
+| **WARC** | Technical archive | Page HTML packaged as WARC 1.0 records (`warcinfo` + `response` with a synthetic HTTP/1.1 200 OK block) | Technical format, large size |
 
 ## Troubleshooting
 
@@ -259,7 +263,7 @@ All options can be set via environment variables:
 ### Ghostscript Not Found
 
 ```
-ERROR: Ghostscript not found. PDF/A conversion skipped.
+Ghostscript not found. PDF/A conversion skipped. Install from https://www.ghostscript.com/
 ```
 
 **Solution**: Install Ghostscript from [ghostscript.com](https://www.ghostscript.com/download/) and ensure it's in your PATH.
@@ -267,7 +271,7 @@ ERROR: Ghostscript not found. PDF/A conversion skipped.
 ### EbookLib Not Found
 
 ```
-WARNING: EPUB requested but EbookLib not installed.
+EPUB requested but EbookLib not installed. Install: pip install ebooklib
 ```
 
 **Solution**: Install ebooklib: `pip install ebooklib`
@@ -298,11 +302,11 @@ python lj_archiver.py --username myuser --password mypass
 
 Progress bars will show remaining work.
 
-The checkpoint records the username and year range it was made for. If you re-run with a different username or year range, the saved post list is discarded automatically and posts are collected again for the new range.
+The checkpoint records the username and year range it was made for. If you re-run with a different username or year range, only the cached post list is discarded and posts are collected again for the new range; per-post progress (which formats are already done, collected EPUB data) is retained, so already-archived posts are not downloaded again.
 
 ### Corrupted Checkpoint
 
-If you see "Corrupted checkpoint file", the tool will automatically start fresh. Your existing archived files are safe and won't be re-downloaded (they're tracked separately).
+If you see "Corrupted checkpoint file", the tool automatically starts with an empty checkpoint. Existing archived files are not deleted, but the per-format "done" tracking is lost, so posts may be rendered/downloaded again (overwriting the same filenames). Back up `checkpoint.json` before editing it by hand.
 
 ## Automation
 
@@ -314,6 +318,8 @@ Add to crontab (`crontab -e`):
 # Archive daily at 2 AM
 0 2 * * * cd /path/to/lj-archiver && /usr/bin/python3 lj_archiver.py >> logs/cron.log 2>&1
 ```
+
+Credentials must be available to the cron environment: put `LJ_USERNAME`/`LJ_PASSWORD` in a `.env` file in the project directory (see `.env.example`) or in the crontab environment. The exit code is non-zero if any post or the EPUB file failed to archive, so cron mail/logs will surface failures.
 
 ### Windows (Task Scheduler)
 
@@ -352,7 +358,7 @@ This tool is for personal use to archive your own LiveJournal content. Respect L
 
 ## Support
 
-- **Issues**: [GitHub Issues](https://github.com/yourusername/lj-archiver/issues)
+- **Issues**: report problems through your local copy's issue tracker (this project is currently distributed as a local checkout without a public remote)
 - **Documentation**: This README and inline code comments
 - **Logs**: Check `archive/logs/` for detailed operation logs
 

@@ -12,7 +12,7 @@ Thank you for your interest in contributing! This document provides guidelines a
 
 ### Reporting Bugs
 
-1. Check if the bug has already been reported in [Issues](https://github.com/yourusername/lj-archiver/issues)
+1. Check if the bug has already been reported in the issue tracker
 2. If not, create a new issue with:
    - Clear title and description
    - Steps to reproduce
@@ -46,7 +46,7 @@ Thank you for your interest in contributing! This document provides guidelines a
 ### 1. Clone and Setup
 
 ```bash
-git clone https://github.com/yourusername/lj-archiver.git
+git clone <repository-url>
 cd lj-archiver
 python -m venv venv
 source venv/bin/activate  # or venv\Scripts\activate on Windows
@@ -76,7 +76,6 @@ venv/bin/python -m pytest -q
 
 - Follow PEP 8 style guide
 - Use type hints where appropriate
-- Maximum line length: 100 characters
 - Use descriptive variable names
 
 ### Documentation
@@ -132,13 +131,9 @@ When adding new features, consider:
 
 - [ ] Two-factor authentication support
 - [ ] Improved CSS selector detection
-- [ ] Progress bar/visualization
-- [ ] Unit tests with pytest
-- [ ] Integration tests with mock LJ responses
 
 ### Medium Priority
 
-- [ ] EPUB export format
 - [ ] HTML anthology format
 - [ ] Comment thread visualization
 - [ ] Duplicate detection and deduplication
@@ -154,16 +149,14 @@ When adding new features, consider:
 
 ## Release Process
 
-1. Update version in `lj_archiver.py`
-2. Update CHANGELOG.md
-3. Create git tag: `git tag -a v1.x.x -m "Release v1.x.x"`
-4. Push tag: `git push origin v1.x.x`
-5. Create GitHub release with changelog
+1. Update CHANGELOG.md (move the `[Unreleased]` section to a new versioned heading with the release date)
+2. Create git tag: `git tag -a v1.x.x -m "Release v1.x.x"`
+3. Push tag: `git push origin v1.x.x`
+4. Create a release with the changelog entry
 
 ## Questions?
 
-- Open a discussion in [GitHub Discussions](https://github.com/yourusername/lj-archiver/discussions)
+- Ask questions through the project's issue tracker
 - Check existing issues and documentation
-- Contact maintainers through GitHub
 
 Thank you for contributing to LiveJournal Archiver!
