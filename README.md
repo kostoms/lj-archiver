@@ -302,7 +302,11 @@ python lj_archiver.py --username myuser --password mypass
 
 Progress bars will show remaining work.
 
-The checkpoint records the username and year range it was made for. If you re-run with a different username or year range, only the cached post list is discarded and posts are collected again for the new range; per-post progress (which formats are already done, collected EPUB data) is retained, so already-archived posts are not downloaded again.
+The checkpoint records the username and year range it was made for. If you re-run with a different username or year range, only the cached post list is discarded and posts are collected again for the new range; per-post progress (which formats are already done) is retained, so already-archived posts are not downloaded again. Collected EPUB data is retained only when the username stays the same (and is then filtered to the requested year range); on a username change it is discarded so another user's posts cannot leak into the EPUB book.
+
+### Images That Fail to Download
+
+If an image cannot be downloaded after retries, the post is still archived without that image and marked done — this partial copy is accepted by design, and reruns will not retry the missing image automatically. To retry manually, delete the post's `.md` file (and its companion `images/` directory): the next run detects the missing file despite the checkpoint entry and downloads again. Alternatively, remove the post URL from `md_done`/`epub_data` in `checkpoint.json` (back it up first).
 
 ### Corrupted Checkpoint
 

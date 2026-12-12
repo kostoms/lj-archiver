@@ -160,3 +160,53 @@ def test_run_all_posts_succeed_returns_0(tmp_path, monkeypatch):
     calls = _setup_with_posts(tmp_path, monkeypatch, [_post(url)], {url: True})
     assert asyncio.run(lj_archiver.run(_make_args(tmp_path))) == 0
     assert calls == [url]
+
+
+def test_run_creates_nested_output_dir(tmp_path, monkeypatch):
+    nested = tmp_path / "deep" / "nested" / "archive"
+    args = _make_args(tmp_path)
+    args.output = str(nested)
+    args.epub = False
+    monkeypatch.setattr(lj_archiver, "async_playwright", _fake_async_playwright)
+    monkeypatch.setattr(lj_archiver, "login", _fake_login)
+    monkeypatch.setattr(lj_archiver, "DEFAULT_RATE_LIMIT", 0)
+    # No checkpoint file: collect runs against the empty FakePage.
+    assert asyncio.run(lj_archiver.run(args)) == 0
+    assert nested.is_dir()
+
+
+def test_run_epub_data_filtered_to_requested_year_range(tmp_path, monkeypatch):
+    url = "https://alice.livejournal.com/2020/01/01/1.html"
+    _setup_with_posts(tmp_path, monkeypatch, [_post(url)], {url: True})
+    entry_2019 = {"url": "https://x/old.html", "title": "old", "date": "2019-05-01 10:00",
+                  "html": "<p>old</p>", "images": []}
+    entry_2020 = {"url": "https://x/new.html", "title": "new", "date": "2020-05-01 10:00",
+                  "html": "<p>new</p>", "images": []}
+    entry_bad_date = {"url": "https://x/bad.html", "title": "bad", "date": "n/a",
+                      "html": "<p>bad</p>", "images": []}
+    cp = lj_archiver._empty_checkpoint()
+    cp["meta"] = {"username": "alice", "start_year": 2020, "end_year": 2020}
+    cp["posts"] = [_post(url)]
+    cp["epub_data"] = [entry_2019, entry_2020, entry_bad_date]
+    (tmp_path / lj_archiver.CHECKPOINT_FILE).write_text(json.dumps(cp), encoding="utf-8")
+    captured = {}
+
+    def fake_create_epub(data, user, path):
+        captured["data"] = data
+        return True
+
+    monkeypatch.setattr(lj_archiver, "create_epub", fake_create_epub)
+    assert asyncio.run(lj_archiver.run(_make_args(tmp_path))) == 0
+    assert captured["data"] == [entry_2020]
+
+
+def test_run_collection_failure_returns_1(tmp_path, monkeypatch):
+    _setup(tmp_path, monkeypatch, True)
+
+    async def failing_collect(page, username, start_year, end_year, pbar):
+        raise RuntimeError("collection incomplete: 2020/12")
+
+    monkeypatch.setattr(lj_archiver, "collect_posts", failing_collect)
+    assert asyncio.run(lj_archiver.run(_make_args(tmp_path))) == 1
+    saved = json.loads((tmp_path / lj_archiver.CHECKPOINT_FILE).read_text(encoding="utf-8"))
+    assert saved["posts"] == []

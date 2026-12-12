@@ -1,6 +1,8 @@
 import json
 from pathlib import Path
 
+import pytest
+
 import lj_archiver
 from lj_archiver import (
     _empty_checkpoint,
@@ -98,18 +100,42 @@ def test_load_type_corrupt_meta_null_and_pdf_done_str_normalized(tmp_path):
     assert loaded == _empty_checkpoint()
 
 
-def test_refresh_checkpoint_meta_legacy_keeps_progress():
+def test_refresh_checkpoint_meta_legacy_clears_epub_data_keeps_done_lists():
+    # Legacy checkpoint has no meta username: its epub_data cannot be
+    # attributed to the current user, so it must not leak into the new
+    # user's EPUB. Per-URL done-lists (keyed by full URL) are safe to keep.
     cp = _empty_checkpoint()
     cp["posts"] = [{"url": "https://x/1.html"}]
     cp["pdf_done"] = ["https://x/1.html"]
-    expected_epub = [{"url": "https://x/1.html", "title": "t", "date": "d", "html": "<p>x</p>", "images": []}]
-    cp["epub_data"] = list(expected_epub)
+    cp["epub_data"] = [{"url": "https://x/1.html", "title": "t", "date": "d", "html": "<p>x</p>", "images": []}]
     cp["meta"] = {}
     out = lj_archiver.refresh_checkpoint_meta(cp, "alice", 2020, 2021)
     assert out["posts"] == []
     assert out["meta"] == {"username": "alice", "start_year": 2020, "end_year": 2021}
     assert out["pdf_done"] == ["https://x/1.html"]
-    assert out["epub_data"] == expected_epub
+    assert out["epub_data"] == []
+
+
+def test_refresh_checkpoint_meta_different_username_clears_epub_data():
+    cp = _empty_checkpoint()
+    cp["posts"] = [{"url": "https://x/1.html"}]
+    cp["pdf_done"] = ["https://x/1.html"]
+    cp["epub_data"] = [{"url": "https://x/1.html", "title": "t", "date": "2020-01-01 10:00", "html": "<p>x</p>", "images": []}]
+    cp["meta"] = {"username": "bob", "start_year": 2020, "end_year": 2021}
+    out = lj_archiver.refresh_checkpoint_meta(cp, "alice", 2020, 2021)
+    assert out["posts"] == []
+    assert out["pdf_done"] == ["https://x/1.html"]
+    assert out["epub_data"] == []
+
+
+def test_refresh_checkpoint_meta_same_username_range_change_keeps_epub_data():
+    cp = _empty_checkpoint()
+    cp["posts"] = [{"url": "https://x/1.html"}]
+    cp["epub_data"] = [{"url": "https://x/1.html", "title": "t", "date": "2020-01-01 10:00", "html": "<p>x</p>", "images": []}]
+    cp["meta"] = {"username": "alice", "start_year": 2019, "end_year": 2021}
+    out = lj_archiver.refresh_checkpoint_meta(cp, "alice", 2020, 2021)
+    assert out["posts"] == []
+    assert out["epub_data"] == cp["epub_data"]
 
 
 def test_refresh_checkpoint_meta_matching_leaves_posts_intact():
@@ -176,7 +202,9 @@ def test_failed_save_preserves_original(tmp_path, monkeypatch):
 
     cp2 = _empty_checkpoint()
     cp2["posts"] = [{"url": "https://x/2.html"}]
-    save_checkpoint(tmp_path, cp2)
+    # Save failures must propagate (non-zero exit), not be swallowed.
+    with pytest.raises(OSError, match="simulated replace failure"):
+        save_checkpoint(tmp_path, cp2)
 
     assert path.read_text(encoding="utf-8") == original
     assert load_checkpoint(tmp_path)["posts"] == [{"url": "https://x/1.html"}]

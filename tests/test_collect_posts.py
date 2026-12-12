@@ -1,6 +1,8 @@
 import asyncio
 import re
 
+import pytest
+
 import lj_archiver
 from lj_archiver import collect_posts, parse_month_page
 
@@ -83,6 +85,18 @@ def test_parse_valid_day_15_unchanged():
     posts = parse_month_page(_html_with_dt_day("15"), 2020, 3)
     assert len(posts) == 1
     assert posts[0]["date"] == "2020-03-15"
+
+
+def test_parse_html_entities_in_title_decoded():
+    html = """
+    <html><body>
+    <dt><a href="https://example.livejournal.com/2020/03/15/">15</a></dt>
+    <dd class="viewsubjects">09:05: <a href="https://example.livejournal.com/2020/03/15/42.html">Tom &amp; Jerry &lt;3</a></dd>
+    </body></html>
+    """
+    posts = parse_month_page(html, 2020, 3)
+    assert len(posts) == 1
+    assert posts[0]["title"] == "Tom & Jerry <3"
 
 
 def test_parse_link_without_time_defaults_to_midnight():
@@ -202,11 +216,12 @@ class RoutingPage:
     """Fake Page serving per-(year, month) HTML parsed from the goto URL;
     months in failing_months raise on navigation."""
 
-    def __init__(self, html_by_month=None, failing_months=()):
+    def __init__(self, html_by_month=None, failing_months=(), fail_times=None):
         self.goto_calls = []
         self._current_url = ""
         self.html_by_month = html_by_month or {}
         self.failing_months = set(failing_months)
+        self.fail_times = dict(fail_times or {})
 
     def _ym(self):
         m = re.search(r"/(\d{4})/(\d{2})/", self._current_url)
@@ -217,6 +232,9 @@ class RoutingPage:
         self._current_url = url
         if self._ym() in self.failing_months:
             raise RuntimeError("navigation failed")
+        if self.fail_times.get(self._ym(), 0) > 0:
+            self.fail_times[self._ym()] -= 1
+            raise RuntimeError("transient navigation failed")
 
     async def content(self):
         return self.html_by_month.get(self._ym(), "<html><body></body></html>")
@@ -266,12 +284,25 @@ def test_collect_posts_empty_months_are_skipped():
     assert posts[0]["date"] == "2021-06-15"
 
 
-def test_collect_posts_navigation_failure_skips_month_and_continues():
+def test_collect_posts_navigation_failure_raises_after_retries(monkeypatch):
+    monkeypatch.setattr(lj_archiver, "RETRY_DELAY", 0)
     html = {(2021, m): _one_post_html(2021, m) for m in range(1, 13)}
-    # December is visited first (descending iteration): failing there
-    # must not abort collection of the remaining months.
+    # December is visited first (descending iteration): it is retried
+    # MAX_RETRIES times, remaining months are still attempted, then
+    # collection fails loudly instead of silently returning a partial list.
     page = RoutingPage(html, failing_months={(2021, 12)})
-    posts = asyncio.run(collect_posts(page, "example", 2021, 2021, FakePbar()))
-    assert len(posts) == 11
-    assert all(not p["date"].startswith("2021-12") for p in posts)
+    with pytest.raises(RuntimeError, match=r"2021/12"):
+        asyncio.run(collect_posts(page, "example", 2021, 2021, FakePbar()))
+    dec_calls = [u for u in page.goto_calls if "/2021/12/" in u]
+    assert len(dec_calls) == lj_archiver.MAX_RETRIES
     assert "/2021/01/" in " ".join(page.goto_calls)
+
+
+def test_collect_posts_transient_navigation_failure_is_retried(monkeypatch):
+    monkeypatch.setattr(lj_archiver, "RETRY_DELAY", 0)
+    html = {(2021, m): _one_post_html(2021, m) for m in range(1, 13)}
+    page = RoutingPage(html, fail_times={(2021, 12): 1})
+    posts = asyncio.run(collect_posts(page, "example", 2021, 2021, FakePbar()))
+    assert len(posts) == 12
+    dec_calls = [u for u in page.goto_calls if "/2021/12/" in u]
+    assert len(dec_calls) == 2

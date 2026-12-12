@@ -29,6 +29,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Calendar: multiline titles are kept (DOTALL matching); untimed links get `00:00` instead of stealing the previous post's time
 - Images are not re-downloaded on reruns where Markdown and EPUB data are already complete
 
+### Fixed (second review pass)
+- Calendar collection: month navigation is retried (`MAX_RETRIES`); if a month still fails, collection aborts with an error and exit code 1 instead of silently saving a partial post list as complete
+- EPUB/checkpoint: changing the username discards collected `epub_data` (done-lists are kept); EPUB building filters entries to the requested year range
+- `--read-only` now verifies the requested files exist on disk (missing → failure, exit 1); in normal mode a format counts as done only when listed in the checkpoint AND its file exists, so manually deleted files are regenerated
+- Checkpoint save errors now propagate and fail the run (exit 1) instead of being swallowed while reporting success
+- Output directory is created with `parents=True` (nested nonexistent paths work)
+- Calendar titles: HTML entities are decoded (`&amp;` → `&`) in `parse_month_page`
+- Documented intended behavior: posts with undownloadable images are archived partially and marked done; deleting the `.md` file forces a re-download on the next run
+
 ### Changed
 - Minimum Python version documented as 3.9 (was 3.10): the code uses no 3.10-only features; the floor is set by `argparse.BooleanOptionalAction`
 

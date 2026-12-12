@@ -88,7 +88,17 @@ def run_archive(context, checkpoint, base_dir, **flags):
 
 
 async def _embed_stub(soup, md_post_dir, date_str, write_files=True):
+    # Mimic the real embed: it creates <md_post_dir>/images when writing.
+    if write_files:
+        (Path(md_post_dir) / "images").mkdir(parents=True, exist_ok=True)
     return (0, [])
+
+
+def _good_converter(pdf_path, pdfa_dir):
+    pdfa_dir.mkdir(parents=True, exist_ok=True)
+    out = pdfa_dir / pdf_path.name
+    out.write_bytes(b"%PDF/A-fake")
+    return out
 
 
 def test_pdfa_not_marked_done_when_conversion_fails(tmp_path, monkeypatch):
@@ -110,16 +120,12 @@ def test_pdfa_not_marked_done_when_conversion_fails(tmp_path, monkeypatch):
 
 def test_pdfa_marked_done_when_conversion_succeeds(tmp_path, monkeypatch):
     monkeypatch.setattr(lj_archiver, "embed_images_and_save", _embed_stub)
-    monkeypatch.setattr(
-        lj_archiver,
-        "convert_pdf_to_pdfa",
-        lambda pdf_path, pdfa_dir: pdfa_dir / pdf_path.name,
-    )
+    monkeypatch.setattr(lj_archiver, "convert_pdf_to_pdfa", _good_converter)
     cp = lj_archiver._empty_checkpoint()
 
     assert run_archive(FakeContext(), cp, tmp_path, pdf=True, pdfa=True) is True
 
-    assert len(list(tmp_path.rglob("*.pdf"))) == 1
+    assert len(list(tmp_path.rglob("*.pdf"))) == 2  # PDF + PDF/A
     assert cp["pdfa_done"] == [URL]
     assert cp["pdf_done"] == [URL]
 
@@ -163,13 +169,11 @@ def test_md_only_writes_md_and_no_epub_data(tmp_path, monkeypatch):
     assert cp["checked"] == [URL]
 
 
-def test_read_only_creates_no_files(tmp_path, monkeypatch):
+def test_read_only_missing_files_returns_false_and_creates_no_files(tmp_path, monkeypatch):
+    # Read-only must verify requested formats exist on disk: with an
+    # empty checkpoint and no files, the post is NOT archived.
     monkeypatch.setattr(lj_archiver, "embed_images_and_save", _embed_stub)
-    monkeypatch.setattr(
-        lj_archiver,
-        "convert_pdf_to_pdfa",
-        lambda pdf_path, pdfa_dir: pdfa_dir / pdf_path.name,
-    )
+    monkeypatch.setattr(lj_archiver, "convert_pdf_to_pdfa", _good_converter)
     cp = lj_archiver._empty_checkpoint()
     ctx = FakeContext()
 
@@ -185,11 +189,89 @@ def test_read_only_creates_no_files(tmp_path, monkeypatch):
         read_only=True,
     )
 
-    assert result is True
+    assert result is False
     assert ctx.pages[0].goto_calls >= 1
+    assert ctx.pages[0].pdf_calls == []
     assert list(tmp_path.rglob("*.pdf")) == []
     assert list(tmp_path.rglob("*.md")) == []
     assert list(tmp_path.rglob("*.warc")) == []
+
+
+BASE = "2020-01-01_10-00.T"
+
+
+def _create_all_files(tmp_path):
+    pdf = tmp_path / "pdf" / "2020" / f"{BASE}.pdf"
+    pdfa = tmp_path / "pdfa" / "2020" / f"{BASE}.pdf"
+    md = tmp_path / "md" / "2020" / f"{BASE}.md"
+    warc = tmp_path / "warc" / "2020" / f"{BASE}.warc"
+    for p in (pdf, pdfa, md, warc):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"fake")
+    (tmp_path / "md" / "2020" / BASE / "images").mkdir(parents=True, exist_ok=True)
+
+
+def test_read_only_all_files_present_returns_true(tmp_path, monkeypatch):
+    monkeypatch.setattr(lj_archiver, "embed_images_and_save", _embed_stub)
+    _create_all_files(tmp_path)
+    cp = lj_archiver._empty_checkpoint()
+    cp["pdf_done"] = [URL]
+    cp["pdfa_done"] = [URL]
+    cp["md_done"] = [URL]
+    cp["warc_done"] = [URL]
+    cp["epub_data"] = [{"url": URL, "title": "T", "date": "2020-01-01 10:00", "html": "<p>x</p>", "images": []}]
+    ctx = FakeContext()
+    assert run_archive(
+        ctx, cp, tmp_path, pdf=True, md=True, epub=True, warc=True, pdfa=True, read_only=True
+    ) is True
+    assert ctx.pages[0].pdf_calls == []
+
+
+def test_read_only_pdf_done_but_file_missing_returns_false(tmp_path, monkeypatch):
+    monkeypatch.setattr(lj_archiver, "embed_images_and_save", _embed_stub)
+    cp = lj_archiver._empty_checkpoint()
+    cp["pdf_done"] = [URL]  # checkpoint claims done, file was deleted
+    assert run_archive(FakeContext(), cp, tmp_path, pdf=True, read_only=True) is False
+    # Same checkpoint state with the file present -> True.
+    pdf = tmp_path / "pdf" / "2020" / f"{BASE}.pdf"
+    pdf.parent.mkdir(parents=True, exist_ok=True)
+    pdf.write_bytes(b"%PDF-fake")
+    assert run_archive(FakeContext(), cp, tmp_path, pdf=True, read_only=True) is True
+
+
+def test_pdf_regenerated_when_file_missing_despite_done(tmp_path, monkeypatch):
+    monkeypatch.setattr(lj_archiver, "embed_images_and_save", _embed_stub)
+    cp = lj_archiver._empty_checkpoint()
+    cp["pdf_done"] = [URL]
+    ctx = FakeContext()
+    assert run_archive(ctx, cp, tmp_path, pdf=True) is True
+    assert len(ctx.pages[0].pdf_calls) == 1
+    assert (tmp_path / "pdf" / "2020" / f"{BASE}.pdf").exists()
+
+
+def test_warc_regenerated_when_file_missing_despite_done(tmp_path, monkeypatch):
+    monkeypatch.setattr(lj_archiver, "embed_images_and_save", _embed_stub)
+    cp = lj_archiver._empty_checkpoint()
+    cp["warc_done"] = [URL]
+    assert run_archive(FakeContext(), cp, tmp_path, warc=True) is True
+    assert (tmp_path / "warc" / "2020" / f"{BASE}.warc").exists()
+
+
+def test_md_reembedded_when_md_file_missing_despite_done(tmp_path, monkeypatch):
+    calls = {"n": 0}
+
+    async def counting_embed(soup, md_post_dir, date_str, write_files=True):
+        calls["n"] += 1
+        if write_files:
+            (Path(md_post_dir) / "images").mkdir(parents=True, exist_ok=True)
+        return (0, [])
+
+    monkeypatch.setattr(lj_archiver, "embed_images_and_save", counting_embed)
+    cp = lj_archiver._empty_checkpoint()
+    cp["md_done"] = [URL]
+    assert run_archive(FakeContext(), cp, tmp_path, md=True) is True
+    assert calls["n"] == 1
+    assert (tmp_path / "md" / "2020" / f"{BASE}.md").exists()
 
 
 def test_failed_dedup_and_cleanup_on_success(tmp_path, monkeypatch):
@@ -236,7 +318,7 @@ def test_pdfa_retried_when_pdf_already_done(tmp_path, monkeypatch):
 
     def converter(pdf_path, pdfa_dir):
         calls.append((pdf_path, pdfa_dir))
-        return pdfa_dir / pdf_path.name
+        return _good_converter(pdf_path, pdfa_dir)
 
     monkeypatch.setattr(lj_archiver, "convert_pdf_to_pdfa", converter)
     cp = lj_archiver._empty_checkpoint()
@@ -258,7 +340,7 @@ def test_pdfa_without_pdf_generates_pdf_and_converts(tmp_path, monkeypatch):
 
     def converter(pdf_path, pdfa_dir):
         calls.append((pdf_path, pdfa_dir))
-        return pdfa_dir / pdf_path.name
+        return _good_converter(pdf_path, pdfa_dir)
 
     monkeypatch.setattr(lj_archiver, "convert_pdf_to_pdfa", converter)
     cp = lj_archiver._empty_checkpoint()
@@ -277,6 +359,8 @@ def test_md_rerun_does_not_reembed_images(tmp_path, monkeypatch):
 
     async def counting_embed(soup, md_post_dir, date_str, write_files=True):
         calls["n"] += 1
+        if write_files:
+            (Path(md_post_dir) / "images").mkdir(parents=True, exist_ok=True)
         return (0, [])
 
     monkeypatch.setattr(lj_archiver, "embed_images_and_save", counting_embed)
@@ -292,6 +376,8 @@ def test_epub_rerun_does_not_reembed_images(tmp_path, monkeypatch):
 
     async def counting_embed(soup, md_post_dir, date_str, write_files=True):
         calls["n"] += 1
+        if write_files:
+            (Path(md_post_dir) / "images").mkdir(parents=True, exist_ok=True)
         return (0, [])
 
     monkeypatch.setattr(lj_archiver, "embed_images_and_save", counting_embed)
