@@ -21,6 +21,7 @@ from dotenv import load_dotenv
 import argparse
 import asyncio
 import base64
+import html
 import json
 import logging
 import os
@@ -251,11 +252,20 @@ def create_epub(posts_data: list[dict], username: str, output_path: Path) -> boo
     
     try:
         book = epub.EpubBook()
-        
+
+        # Language: Russian if any post title/html contains Cyrillic, else English
+        cyrillic_re = re.compile(r"[\u0400-\u04FF]")
+        has_cyrillic = any(
+            cyrillic_re.search(post.get('title') or '')
+            or cyrillic_re.search(post.get('html') or '')
+            for post in posts_data
+        )
+        language = 'ru' if has_cyrillic else 'en'
+
         # Metadata
         book.set_identifier(f'lj-archive-{username}-{int(time.time())}')
         book.set_title(f'{username} - LiveJournal Archive')
-        book.set_language('en')
+        book.set_language(language)
         book.add_author(username)
         
         chapters = []
@@ -265,20 +275,20 @@ def create_epub(posts_data: list[dict], username: str, output_path: Path) -> boo
             chapter = epub.EpubHtml(
                 title=post['title'],
                 file_name=f'post_{idx:04d}.xhtml',
-                lang='en'
+                lang=language
             )
-            
-            # Add images to book
+
+            # Add images to book (prefixed with post index to avoid collisions)
             for img_name, img_b64 in post.get('images', []):
                 img_item = epub.EpubImage()
-                img_item.file_name = f'images/{img_name}'
+                img_item.file_name = f'images/{idx:04d}_{img_name}'
                 img_item.content = base64.b64decode(img_b64)
                 book.add_item(img_item)
-            
-            # Set chapter content
+
+            # Set chapter content (title/date escaped; post html is trusted markup)
             chapter.content = f'''
-                <h1>{post['title']}</h1>
-                <p><em>{post['date']}</em></p>
+                <h1>{html.escape(post['title'])}</h1>
+                <p><em>{html.escape(post['date'])}</em></p>
                 {post['html']}
             '''
             
