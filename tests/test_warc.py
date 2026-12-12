@@ -1,4 +1,5 @@
 import asyncio
+import datetime
 from pathlib import Path
 
 import lj_archiver
@@ -139,7 +140,10 @@ def test_archive_post_writes_real_warc_and_dedupes(tmp_path):
     assert data.startswith(b"WARC/1.0")
     assert b"WARC-Type: warcinfo" in data
     assert b"WARC-Type: response" in data
-    assert b"WARC-Date: 2020-01-01T10:00:00Z" in data
+    # WARC-Date is capture time (today UTC), not the 2020 post date (#17).
+    today = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
+    assert f"WARC-Date: {today}T".encode("utf-8") in data
+    assert b"WARC-Date: 2020-01-01T10:00:00Z" not in data
     assert POST_HTML.encode("utf-8") in data
     assert cp["warc_done"] == [URL]
 

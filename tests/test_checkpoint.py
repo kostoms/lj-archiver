@@ -135,6 +135,29 @@ def test_no_tmp_files_after_save(tmp_path):
     assert list(tmp_path.glob("*.tmp")) == []
 
 
+def test_no_unique_tmp_leftovers_after_save(tmp_path):
+    cp = _empty_checkpoint()
+    save_checkpoint(tmp_path, cp)
+    assert list(tmp_path.glob("checkpoint.json.tmp*")) == []
+
+
+def test_save_checkpoint_fsyncs_file(tmp_path, monkeypatch):
+    import os as _os
+
+    calls = []
+    real_fsync = _os.fsync
+
+    def counting_fsync(fd):
+        calls.append(fd)
+        return real_fsync(fd)
+
+    monkeypatch.setattr(_os, "fsync", counting_fsync)
+    cp = _empty_checkpoint()
+    save_checkpoint(tmp_path, cp)
+    assert len(calls) >= 1
+    assert load_checkpoint(tmp_path) == cp
+
+
 def test_failed_save_preserves_original(tmp_path, monkeypatch):
     cp = _empty_checkpoint()
     cp["posts"] = [{"url": "https://x/1.html"}]
@@ -142,20 +165,19 @@ def test_failed_save_preserves_original(tmp_path, monkeypatch):
     path = tmp_path / lj_archiver.CHECKPOINT_FILE
     original = path.read_text(encoding="utf-8")
 
-    real_write_text = Path.write_text
+    # save_checkpoint now writes via open()+unique tmp name, so simulate
+    # the failure at os.replace instead of Path.write_text.
+    import os as _os
 
-    def failing_write_text(self, *args, **kwargs):
-        if self.suffix == ".tmp" or self.name.endswith(".tmp"):
-            raise OSError("simulated write failure")
-        return real_write_text(self, *args, **kwargs)
+    def failing_replace(src, dst):
+        raise OSError("simulated replace failure")
 
-    monkeypatch.setattr(Path, "write_text", failing_write_text)
+    monkeypatch.setattr(_os, "replace", failing_replace)
 
     cp2 = _empty_checkpoint()
     cp2["posts"] = [{"url": "https://x/2.html"}]
     save_checkpoint(tmp_path, cp2)
 
-    monkeypatch.setattr(Path, "write_text", real_write_text)
     assert path.read_text(encoding="utf-8") == original
     assert load_checkpoint(tmp_path)["posts"] == [{"url": "https://x/1.html"}]
-    assert list(tmp_path.glob("*.tmp")) == []
+    assert list(tmp_path.glob("checkpoint.json.tmp*")) == []

@@ -22,11 +22,13 @@ class FakePage:
         self._goto_raises = goto_raises
         self._pdf_raises = pdf_raises
         self.goto_calls = 0
+        self.goto_kwargs = []
         self.pdf_calls = []
         self.closed = False
 
     async def goto(self, url, **kwargs):
         self.goto_calls += 1
+        self.goto_kwargs.append(kwargs)
         if self._goto_raises:
             raise RuntimeError("navigation failed")
         self.url = url
@@ -85,7 +87,7 @@ def run_archive(context, checkpoint, base_dir, **flags):
     )
 
 
-async def _embed_stub(soup, md_post_dir, date_str):
+async def _embed_stub(soup, md_post_dir, date_str, write_files=True):
     return (0, [])
 
 
@@ -273,7 +275,7 @@ def test_pdfa_without_pdf_generates_pdf_and_converts(tmp_path, monkeypatch):
 def test_md_rerun_does_not_reembed_images(tmp_path, monkeypatch):
     calls = {"n": 0}
 
-    async def counting_embed(soup, md_post_dir, date_str):
+    async def counting_embed(soup, md_post_dir, date_str, write_files=True):
         calls["n"] += 1
         return (0, [])
 
@@ -288,7 +290,7 @@ def test_md_rerun_does_not_reembed_images(tmp_path, monkeypatch):
 def test_epub_rerun_does_not_reembed_images(tmp_path, monkeypatch):
     calls = {"n": 0}
 
-    async def counting_embed(soup, md_post_dir, date_str):
+    async def counting_embed(soup, md_post_dir, date_str, write_files=True):
         calls["n"] += 1
         return (0, [])
 
@@ -332,3 +334,54 @@ def test_md_image_links_resolve_relative_to_md_file(tmp_path, monkeypatch):
     m = _re.search(r"\((\./[^)]*images/[^)]+)\)", content)
     assert m, content
     assert (md_file.parent / m.group(1)).exists()
+
+
+# --- #9 lazy directory creation ---------------------------------------------
+
+def test_epub_only_does_not_create_md_dir(tmp_path, monkeypatch):
+    # Real embed with requests stubbed: epub-only run must not scatter
+    # md/<year>/<base>/images/ but must still collect epub images.
+    def fake_get(url, timeout=None, headers=None):
+        return _FakeImgResponse()
+
+    monkeypatch.setattr(lj_archiver.requests, "get", fake_get)
+    html = (
+        '<html><body><div class="entry-text">hi '
+        '<img src="https://example.com/a.jpg"></div></body></html>'
+    )
+    cp = lj_archiver._empty_checkpoint()
+    ctx = FakeContext(lambda: FakePage(html=html))
+    assert run_archive(ctx, cp, tmp_path, md=False, epub=True, pdf=False, warc=False) is True
+
+    assert not (tmp_path / "md").exists()
+    assert list(tmp_path.rglob("*.md")) == []
+    assert len(cp["epub_data"]) == 1
+    assert cp["epub_data"][0]["images"]  # base64 collected for EPUB
+    # src rewritten to ./images/<name> in the collected html
+    assert "./images/" in cp["epub_data"][0]["html"]
+
+
+def test_no_pdf_dir_when_pdf_and_pdfa_disabled(tmp_path, monkeypatch):
+    monkeypatch.setattr(lj_archiver, "embed_images_and_save", _embed_stub)
+    cp = lj_archiver._empty_checkpoint()
+    assert run_archive(FakeContext(), cp, tmp_path, pdf=False, pdfa=False, md=True) is True
+    assert not (tmp_path / "pdf").exists()
+
+
+def test_no_warc_dir_when_warc_disabled(tmp_path, monkeypatch):
+    monkeypatch.setattr(lj_archiver, "embed_images_and_save", _embed_stub)
+    cp = lj_archiver._empty_checkpoint()
+    assert run_archive(FakeContext(), cp, tmp_path, warc=False, md=True) is True
+    assert not (tmp_path / "warc").exists()
+
+
+# --- #8 archive_post goto timeout -------------------------------------------
+
+def test_archive_post_goto_uses_default_page_timeout(tmp_path, monkeypatch):
+    monkeypatch.setattr(lj_archiver, "DEFAULT_PAGE_TIMEOUT", 7.5)
+    monkeypatch.setattr(lj_archiver, "embed_images_and_save", _embed_stub)
+    cp = lj_archiver._empty_checkpoint()
+    ctx = FakeContext()
+    assert run_archive(ctx, cp, tmp_path) is True
+    assert ctx.pages[0].goto_kwargs
+    assert ctx.pages[0].goto_kwargs[0].get("timeout") == 7500

@@ -56,6 +56,34 @@ def test_parse_missing_dt_falls_back_to_day_01():
     assert posts[0]["date"] == "2020-03-01"
 
 
+def _html_with_dt_day(day_text, year=2020, month=3):
+    return f"""
+    <html><body>
+    <dt><a href="https://example.livejournal.com/{year}/{month:02d}/01/">{day_text}</a></dt>
+    <dd class="viewsubjects">09:05: <a href="https://example.livejournal.com/{year}/{month:02d}/01/42.html">Hello</a></dd>
+    </body></html>
+    """
+
+
+def test_parse_invalid_day_99_falls_back_to_01():
+    posts = parse_month_page(_html_with_dt_day("99"), 2020, 3)
+    assert len(posts) == 1
+    assert posts[0]["date"].endswith("-01")
+    assert posts[0]["date"] == "2020-03-01"
+
+
+def test_parse_feb_31_falls_back_to_01():
+    posts = parse_month_page(_html_with_dt_day("31", 2021, 2), 2021, 2)
+    assert len(posts) == 1
+    assert posts[0]["date"] == "2021-02-01"
+
+
+def test_parse_valid_day_15_unchanged():
+    posts = parse_month_page(_html_with_dt_day("15"), 2020, 3)
+    assert len(posts) == 1
+    assert posts[0]["date"] == "2020-03-15"
+
+
 def test_parse_link_without_time_defaults_to_midnight():
     html = """
     <html><body>

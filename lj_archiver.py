@@ -21,6 +21,8 @@ from dotenv import load_dotenv
 import argparse
 import asyncio
 import base64
+import calendar
+import datetime
 import html
 import json
 import logging
@@ -32,7 +34,7 @@ import time
 import uuid
 from pathlib import Path
 from typing import Optional
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import requests
 from playwright.async_api import async_playwright, Page, BrowserContext
@@ -123,6 +125,11 @@ COMMENT_KEYWORDS = ("show", "показать", "комментар", "comment",
 logger: Optional[logging.Logger] = None
 
 # -------------------- Utilities --------------------
+# Full filename adds ~17B ``{date}_{time}.`` prefix + <=5B extension;
+# 200 + 22 < 255B filesystem limit.
+SANITIZE_MAX_BYTES = 200
+
+
 def sanitize_filename(s: str) -> str:
     """Sanitize string for use in filenames."""
     s = s.strip().strip(".").strip()
@@ -131,11 +138,19 @@ def sanitize_filename(s: str) -> str:
     s = s.strip(".")
     if not s:
         return "untitled"
-    return s[:100].rstrip(".") or "untitled"
+    s = s[:100]
+    while s and len(s.encode("utf-8")) > SANITIZE_MAX_BYTES:
+        s = s[:-1]
+    return s.rstrip(".") or "untitled"
 
 def normalize_url(url: str) -> str:
     """Normalize URL to canonical form."""
+    if url.startswith("//"):
+        url = "https:" + url
     p = urlparse(url)
+    if not p.netloc:
+        url = urljoin("https://livejournal.com/", url)
+        p = urlparse(url)
     return f"https://{p.netloc}{p.path}".rstrip("/")
 
 async def retry_async(func, *args, max_retries: int = MAX_RETRIES, **kwargs):
@@ -150,14 +165,15 @@ async def retry_async(func, *args, max_retries: int = MAX_RETRIES, **kwargs):
             logger.warning(f"Attempt {attempt + 1} failed: {e}. Retrying in {delay}s...")
             await asyncio.sleep(delay)
 
-async def embed_images_and_save(soup: BeautifulSoup, md_post_dir: Path, date_str: str) -> tuple[int, list[tuple[str, str]]]:
+async def embed_images_and_save(soup: BeautifulSoup, md_post_dir: Path, date_str: str, write_files: bool = True) -> tuple[int, list[tuple[str, str]]]:
     """Download images for Markdown post and rewrite img src locally.
 
     Returns:
         Tuple of (downloaded_count, list of (filename, base64_data) for EPUB)
     """
     images_dir = md_post_dir / "images"
-    images_dir.mkdir(exist_ok=True, parents=True)
+    if write_files:
+        images_dir.mkdir(exist_ok=True, parents=True)
 
     downloaded = 0
     epub_images = []
@@ -185,7 +201,8 @@ async def embed_images_and_save(soup: BeautifulSoup, md_post_dir: Path, date_str
                     })
                     if r.status_code == 200:
                         image_data = r.content
-                        local_path.write_bytes(image_data)
+                        if write_files:
+                            local_path.write_bytes(image_data)
                         img_tag['src'] = f"./images/{local_name}"
                         # Store as base64 for EPUB
                         epub_images.append((local_name, base64.b64encode(image_data).decode('utf-8')))
@@ -480,10 +497,21 @@ def _epub_data_contains(cp: dict, url: str, title: str, date: str) -> bool:
 def save_checkpoint(base_dir: Path, checkpoint: dict) -> None:
     """Save checkpoint atomically: write temp file in same dir, then os.replace."""
     path = base_dir / CHECKPOINT_FILE
-    tmp_path = path.with_name(path.name + ".tmp")
+    tmp_path = path.with_name(f"{path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex}")
     try:
-        tmp_path.write_text(json.dumps(checkpoint, indent=2, ensure_ascii=False), encoding="utf-8")
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            f.write(json.dumps(checkpoint, indent=2, ensure_ascii=False))
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp_path, path)
+        try:
+            dir_fd = os.open(base_dir, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
         logger.debug("Checkpoint saved")
     except Exception as e:
         logger.error(f"Failed to save checkpoint: {e}", exc_info=True)
@@ -506,7 +534,7 @@ async def login(page: Page, username: str, password: str) -> bool:
     for url in login_urls:
         try:
             logger.info(f"Attempting login at {url}...")
-            await page.goto(url, wait_until="domcontentloaded", timeout=30000)
+            await page.goto(url, wait_until="domcontentloaded", timeout=int(DEFAULT_PAGE_TIMEOUT * 1000))
             
             # Fill login form
             await page.fill("input[name='user']", username)
@@ -583,6 +611,12 @@ async def expand_comments(page: Page) -> None:
             try:
                 text = (await element.inner_text()).lower()
                 if any(keyword in text for keyword in COMMENT_KEYWORDS):
+                    try:
+                        already_clicked = await element.evaluate("el => { if (el.dataset && el.dataset.ljArchiverClicked) return true; if (el.dataset) el.dataset.ljArchiverClicked = '1'; return false; }")
+                    except Exception:
+                        already_clicked = False
+                    if already_clicked:
+                        continue
                     await element.click()
                     await page.wait_for_timeout(500)
                     expanded += 1
@@ -626,7 +660,8 @@ def parse_month_page(html: str, year: int, month: int) -> list[dict]:
             if day_link:
                 try:
                     day = int(day_link.get_text(strip=True))
-                    date = f"{year}-{month:02d}-{day:02d}"
+                    if 1 <= day <= calendar.monthrange(year, month)[1]:
+                        date = f"{year}-{month:02d}-{day:02d}"
                 except ValueError:
                     pass
 
@@ -792,7 +827,7 @@ async def archive_post(context: BrowserContext, post_info: dict, base_dir: Path,
     
     try:
         # Navigate to post with longer timeout and retry
-        await retry_async(page.goto, url, wait_until="domcontentloaded", timeout=30000)
+        await retry_async(page.goto, url, wait_until="domcontentloaded", timeout=int(DEFAULT_PAGE_TIMEOUT * 1000))
         
         # Wait a bit for page to stabilize
         await page.wait_for_timeout(int(DEFAULT_PAGE_PAUSE * 1000))
@@ -844,25 +879,21 @@ async def archive_post(context: BrowserContext, post_info: dict, base_dir: Path,
             logger.info(f"Would archive: {filename_base}")
             return True
         
-        # Create directories
+        # Paths only; directories are created lazily right before writing.
         pdf_dir = base_dir / "pdf" / year
         pdfa_dir = base_dir / "pdfa" / year
         md_dir = base_dir / "md" / year
         warc_dir = base_dir / "warc" / year
-        
-        pdf_dir.mkdir(parents=True, exist_ok=True)
-        md_dir.mkdir(parents=True, exist_ok=True)
-        warc_dir.mkdir(parents=True, exist_ok=True)
-        
+
         post_pdf_path = pdf_dir / f"{filename_base}.pdf"
         post_md_path = md_dir / f"{filename_base}.md"
         md_post_dir = md_dir / filename_base
-        md_post_dir.mkdir(exist_ok=True)
         warc_path = warc_dir / f"{filename_base}.warc"
-        
+
         # Generate PDF (pdfa implies needing the PDF source)
         if (pdf or pdfa) and url not in checkpoint.get("pdf_done", []):
             try:
+                pdf_dir.mkdir(parents=True, exist_ok=True)
                 await page.pdf(path=str(post_pdf_path), format="A4", print_background=True)
                 logger.info(f"Saved PDF: {post_pdf_path.name}")
                 add_unique(checkpoint, "pdf_done", url)
@@ -892,7 +923,7 @@ async def archive_post(context: BrowserContext, post_info: dict, base_dir: Path,
         need_images = need_md or need_epub
         if need_images:
             try:
-                img_count, epub_images = await embed_images_and_save(entry_div, md_post_dir, date_str)
+                img_count, epub_images = await embed_images_and_save(entry_div, md_post_dir, date_str, write_files=need_md)
 
                 if need_md:
                     md_content = markdownify(str(entry_div), heading_style="ATX")
@@ -900,6 +931,7 @@ async def archive_post(context: BrowserContext, post_info: dict, base_dir: Path,
                     # file sits at md/<year>/<base>.md; fix relative links.
                     # (Soup srcs stay ./images/... for the EPUB path.)
                     md_content = md_content.replace("./images/", f"./{filename_base}/images/")
+                    post_md_path.parent.mkdir(parents=True, exist_ok=True)
                     post_md_path.write_text(md_content, encoding="utf-8")
 
                     logger.info(f"Saved Markdown: {post_md_path.name} ({img_count} images)")
@@ -921,7 +953,7 @@ async def archive_post(context: BrowserContext, post_info: dict, base_dir: Path,
         # Save WARC
         if warc and url not in checkpoint.get("warc_done", []):
             try:
-                date_iso = f"{date_str}T{time_str}:00Z"
+                date_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
                 write_warc(warc_path, url, html, date_iso)
                 logger.info(f"Saved WARC: {warc_path.name}")
                 add_unique(checkpoint, "warc_done", url)
@@ -1119,6 +1151,13 @@ Environment Variables:
   LJ_HEADLESS         - Headless browser (default: 1)
   LJ_RATE_LIMIT       - Delay between posts in seconds (default: 2.0)
   LJ_VERBOSE          - Verbose logging (default: 0)
+  LJ_PAGE_TIMEOUT     - Page navigation timeout in seconds (default: 30)
+  LJ_PAGE_PAUSE       - Pause after page load in seconds (default: 1.5)
+  LJ_SCROLL_PAUSE     - Pause between scrolls in seconds (default: 0.8)
+  LJ_RENDER_PAUSE     - Pause for rendering in seconds (default: 2.0)
+  LJ_MAX_RETRIES      - Max navigation retries (default: 3)
+  LJ_RETRY_DELAY      - Retry delay in seconds (default: 5.0)
+  LJ_READ_ONLY        - Read-only mode (default: 0)
         """
     )
     

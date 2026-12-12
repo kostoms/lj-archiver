@@ -36,20 +36,32 @@ def test_has_comments_plain_entry():
 # ----------------------------- fakes -----------------------------
 
 class FakeElement:
-    def __init__(self, page, text, on_click=None):
+    def __init__(self, page, text, on_click=None, persist=False):
         self._page = page
         self._text = text
         self._on_click = on_click
+        self._persist = persist
         self.clicks = 0
+        self.click_count = 0
+        self.dataset = {}
 
     async def inner_text(self):
         return self._text
 
+    async def evaluate(self, script):
+        # Implements the ljArchiverClicked marking semantics.
+        if self.dataset.get("ljArchiverClicked"):
+            return True
+        self.dataset["ljArchiverClicked"] = "1"
+        return False
+
     async def click(self):
         self.clicks += 1
+        self.click_count += 1
         self._page.click_count += 1
-        # Button disappears once expanded.
-        self._text = ""
+        # Button disappears once expanded (unless persist is set).
+        if not self._persist:
+            self._text = ""
         if self._on_click is not None:
             self._on_click()
 
@@ -115,6 +127,20 @@ def test_expand_comments_multi_pass_spawns_new_element():
     assert all(sel == "a, button, span[role='button']" for sel in page.query_selectors)
 
 
+def test_expand_comments_does_not_reclick_same_element():
+    page = FakePage()
+    # Element persists (text unchanged) across passes; dataset marking
+    # must prevent re-clicking on passes 2 and 3.
+    el = FakeElement(page, "Show comments", persist=True)
+    page.elements.append(el)
+
+    asyncio.run(lj_archiver.expand_comments(page))
+
+    assert el.click_count == 1
+    assert el.clicks == 1
+    assert page.click_count == 1
+
+
 def test_expand_comments_no_elements_single_pass():
     page = FakePage()
 
@@ -133,6 +159,15 @@ def test_login_success_url_without_login():
     assert ("input[name='user']", "user") in page.fill_calls
     assert ("input[name='password']", "pass") in page.fill_calls
     assert ("input[name='password']", "Enter") in page.press_calls
+
+
+def test_login_uses_default_page_timeout(monkeypatch):
+    monkeypatch.setattr(lj_archiver, "DEFAULT_PAGE_TIMEOUT", 7.5)
+    page = FakePage(goto_url="https://www.livejournal.com/")
+
+    assert asyncio.run(lj_archiver.login(page, "user", "pass")) is True
+    assert page.goto_calls
+    assert page.goto_calls[0][1].get("timeout") == 7500
 
 
 def test_login_success_profile_link_when_url_stays_login():

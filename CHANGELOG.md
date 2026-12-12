@@ -57,7 +57,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Comments: single multi-pass `expand_comments` (duplicate definition removed) and `retry_async` wired into post navigation
 - Images: downloads are async (`asyncio.to_thread`) instead of blocking the event loop; protocol-relative (`//host/...`) URLs are normalized to https
 - EPUB: title/date are HTML-escaped, language auto-detected (`ru` if Cyrillic, else `en`), per-post image filenames no longer collide
-- WARC: writes real WARC 1.0 records (`warcinfo` + `response`) instead of raw HTML
+- WARC: writes real WARC 1.0 records (`warcinfo` + `response`) instead of raw HTML; `WARC-Date` is now the capture time, not the post date
+- Deferred minors: `sanitize_filename` also caps UTF-8 byte length (200B); directories are created lazily (epub-only runs no longer create `md/` image dirs); login/post navigation uses `LJ_PAGE_TIMEOUT` everywhere; checkpoint saves use a unique temp file with `fsync` (file + directory)
+- URL/day normalization: relative and protocol-relative hrefs resolve against livejournal.com / https; invalid calendar days (e.g. Feb 31) fall back to day 01; `expand_comments` no longer re-clicks the same element across passes; `--help` lists all `LJ_*` env vars
 
 ### Planned
 - Archive compression options

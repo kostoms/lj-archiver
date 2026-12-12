@@ -1,4 +1,5 @@
 import logging
+import os
 import socket
 import sys
 from pathlib import Path
@@ -6,6 +7,32 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+# Pin every LJ_* import-time var to its documented default BEFORE
+# importing lj_archiver. load_dotenv() at import uses override=False,
+# so these pre-set values win over the real .env and tests stay
+# independent of the developer's environment.
+for _key, _value in {
+    "LJ_ARCHIVE_DIR": "archive",
+    "LJ_START_YEAR": "2000",
+    "LJ_END_YEAR": "2100",
+    "LJ_PAGE_TIMEOUT": "30",
+    "LJ_PAGE_PAUSE": "1.5",
+    "LJ_SCROLL_PAUSE": "0.8",
+    "LJ_RENDER_PAUSE": "2.0",
+    "LJ_RATE_LIMIT": "2.0",
+    "LJ_ENABLE_PDF": "1",
+    "LJ_ENABLE_MD": "1",
+    "LJ_ENABLE_EPUB": "0",
+    "LJ_ENABLE_WARC": "0",
+    "LJ_ENABLE_PDF_A": "0",
+    "LJ_READ_ONLY": "0",
+    "LJ_HEADLESS": "1",
+    "LJ_VERBOSE": "0",
+    "LJ_MAX_RETRIES": "3",
+    "LJ_RETRY_DELAY": "5.0",
+}.items():
+    os.environ[_key] = _value
 
 import lj_archiver
 
@@ -27,3 +54,4 @@ def no_network(monkeypatch):
         raise AssertionError("network in tests")
 
     monkeypatch.setattr(socket, "create_connection", _blocked)
+    monkeypatch.setattr(socket.socket, "connect", _blocked)

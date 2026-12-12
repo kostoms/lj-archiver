@@ -164,3 +164,21 @@ def test_year_flags_override_env(monkeypatch):
     args = parse([*CREDS, "--start-year", "2010", "--end-year", "2012"])
     assert args.start_year == 2010
     assert args.end_year == 2012
+
+
+# -- --help epilog env list (#7) ----------------------------------------------
+
+def test_help_lists_all_env_vars_with_defaults():
+    help_text = lj_archiver.build_parser().format_help()
+    for name in (
+        # pre-existing entries must not be dropped
+        "LJ_ARCHIVE_DIR", "LJ_START_YEAR", "LJ_END_YEAR",
+        "LJ_ENABLE_PDF", "LJ_ENABLE_MD", "LJ_ENABLE_EPUB",
+        "LJ_ENABLE_WARC", "LJ_ENABLE_PDF_A", "LJ_HEADLESS",
+        "LJ_RATE_LIMIT", "LJ_VERBOSE",
+        # newly added entries
+        "LJ_PAGE_TIMEOUT", "LJ_PAGE_PAUSE", "LJ_SCROLL_PAUSE",
+        "LJ_RENDER_PAUSE", "LJ_MAX_RETRIES", "LJ_RETRY_DELAY",
+        "LJ_READ_ONLY",
+    ):
+        assert name in help_text, name
