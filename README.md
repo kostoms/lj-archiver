@@ -308,6 +308,13 @@ The checkpoint records the username and year range it was made for. If you re-ru
 
 If an image cannot be downloaded after retries, the post is still archived without that image and marked done — this partial copy is accepted by design, and reruns will not retry the missing image automatically. To retry manually, delete the post's `.md` file (and its companion `images/` directory): the next run detects the missing file despite the checkpoint entry and downloads again. Alternatively, remove the post URL from `md_done`/`epub_data` in `checkpoint.json` (back it up first).
 
+### Known Trade-offs
+
+1. If one month fails to load after all retry attempts (3 attempts; 5s and 10s waits by default), collection stops with an error and a non-zero exit code. Posts from months that loaded successfully are not saved to `checkpoint.json`, and the next run collects the post list again from the beginning. This takes longer, but an incomplete post list is never treated as complete.
+2. If `checkpoint.json` has no username (legacy file) or the username changes, the collected EPUB data is removed from `checkpoint.json`. Marks for finished PDF, Markdown, WARC and PDF/A formats remain, and existing files are not deleted. If EPUB is requested, the affected posts are processed again and their images are downloaded again.
+3. Markdown counts as finished only if both the `.md` file and its `images/` folder exist. If the `images/` folder is missing, the Markdown file is created again and the images are downloaded again. This is extra work, but it prevents Markdown files that link to missing images.
+4. If `checkpoint.json` cannot be written, the program stops and exits with a non-zero code. Posts after the last successful save are not processed in that run. After the disk problem is fixed, the next run performs that work.
+
 ### Corrupted Checkpoint
 
 If you see "Corrupted checkpoint file", the tool automatically starts with an empty checkpoint. Existing archived files are not deleted, but the per-format "done" tracking is lost, so posts may be rendered/downloaded again (overwriting the same filenames). Back up `checkpoint.json` before editing it by hand.
