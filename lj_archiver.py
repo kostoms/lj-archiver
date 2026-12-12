@@ -349,6 +349,38 @@ def add_unique(cp: dict, key: str, url: str) -> bool:
     lst.append(url)
     return True
 
+def _record_failure(cp: dict, url: str, reason: str) -> None:
+    """Record a failure for url, replacing any existing entry for that url."""
+    failed = cp.setdefault("failed", [])
+    for idx, entry in enumerate(failed):
+        if isinstance(entry, dict) and entry.get("url") == url:
+            failed[idx] = {"url": url, "reason": reason}
+            return
+    failed.append({"url": url, "reason": reason})
+
+def _clear_failed(cp: dict, url: str) -> None:
+    """Remove all failed entries for url (e.g. after a successful run)."""
+    if "failed" in cp:
+        cp["failed"] = [
+            entry for entry in cp["failed"]
+            if not (isinstance(entry, dict) and entry.get("url") == url)
+        ]
+
+def _epub_data_contains(cp: dict, url: str, title: str, date: str) -> bool:
+    """Return True if epub_data already holds this post.
+
+    Posts are identified by "url" when present; legacy entries without a
+    url fall back to title+date.
+    """
+    for entry in cp.get("epub_data", []):
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("url") == url:
+            return True
+        if "url" not in entry and entry.get("title") == title and entry.get("date") == date:
+            return True
+    return False
+
 def save_checkpoint(base_dir: Path, checkpoint: dict) -> None:
     """Save checkpoint atomically: write temp file in same dir, then os.replace."""
     path = base_dir / CHECKPOINT_FILE
@@ -719,7 +751,7 @@ async def archive_post(context: BrowserContext, post_info: dict, base_dir: Path,
         
         if not entry_div:
             logger.warning(f"Could not extract content for {url}")
-            checkpoint["failed"].append({"url": url, "reason": "Could not extract content"})
+            _record_failure(checkpoint, url, "Could not extract content")
             return False
         
         # Use stored title or extract from page
@@ -751,59 +783,67 @@ async def archive_post(context: BrowserContext, post_info: dict, base_dir: Path,
         warc_path = warc_dir / f"{filename_base}.warc"
         
         # Generate PDF
-        if pdf and url not in checkpoint["pdf_done"]:
+        if pdf and url not in checkpoint.get("pdf_done", []):
             try:
                 await page.pdf(path=str(post_pdf_path), format="A4", print_background=True)
                 logger.info(f"Saved PDF: {post_pdf_path.name}")
-                checkpoint["pdf_done"].append(url)
-                
-                # Convert to PDF/A if requested
-                if pdfa and url not in checkpoint["pdfa_done"]:
-                    convert_pdf_to_pdfa(post_pdf_path, pdfa_dir)
-                    checkpoint["pdfa_done"].append(url)
-                    
+                add_unique(checkpoint, "pdf_done", url)
+
+                # Convert to PDF/A if requested; only mark done on success
+                if pdfa and url not in checkpoint.get("pdfa_done", []):
+                    pdfa_result = convert_pdf_to_pdfa(post_pdf_path, pdfa_dir)
+                    if pdfa_result is not None:
+                        add_unique(checkpoint, "pdfa_done", url)
+
             except Exception as e:
                 logger.error(f"Failed to generate PDF: {e}", exc_info=True)
         
         # Generate Markdown with images and collect EPUB data
         epub_images = []
-        if (md or epub) and url not in checkpoint["md_done"]:
+        if md or epub:
             try:
                 img_count, epub_images = embed_images_and_save(entry_div, md_post_dir, date_str)
-                
-                md_content = markdownify(str(entry_div), heading_style="ATX")
-                post_md_path.write_text(md_content, encoding="utf-8")
-                
-                logger.info(f"Saved Markdown: {post_md_path.name} ({img_count} images)")
-                checkpoint["md_done"].append(url)
-                
-                # Store EPUB data
+
+                # Write the .md file only when md is requested and not yet done
+                if md and url not in checkpoint.get("md_done", []):
+                    md_content = markdownify(str(entry_div), heading_style="ATX")
+                    post_md_path.write_text(md_content, encoding="utf-8")
+
+                    logger.info(f"Saved Markdown: {post_md_path.name} ({img_count} images)")
+                    add_unique(checkpoint, "md_done", url)
+
+                # Collect EPUB data when epub is requested, regardless of md;
+                # skip if this post is already in epub_data
                 if epub:
-                    checkpoint["epub_data"].append({
+                    epub_entry = {
+                        "url": url,
                         "title": stored_title,
                         "date": f"{date_str} {time_str}",
                         "html": str(entry_div),
                         "images": epub_images
-                    })
-                
+                    }
+                    if not _epub_data_contains(checkpoint, url, stored_title, epub_entry["date"]):
+                        checkpoint.setdefault("epub_data", []).append(epub_entry)
+
             except Exception as e:
                 logger.error(f"Failed to generate Markdown: {e}", exc_info=True)
         
         # Save WARC
-        if warc and url not in checkpoint["warc_done"]:
+        if warc and url not in checkpoint.get("warc_done", []):
             try:
                 warc_path.write_text(html, encoding="utf-8")
                 logger.info(f"Saved WARC: {warc_path.name}")
-                checkpoint["warc_done"].append(url)
+                add_unique(checkpoint, "warc_done", url)
             except Exception as e:
                 logger.error(f"Failed to save WARC: {e}", exc_info=True)
-        
-        checkpoint["checked"].append(url)
+
+        _clear_failed(checkpoint, url)
+        add_unique(checkpoint, "checked", url)
         return True
-        
+
     except Exception as e:
         logger.error(f"Failed to archive {url}: {e}", exc_info=True)
-        checkpoint["failed"].append({"url": url, "reason": str(e)})
+        _record_failure(checkpoint, url, str(e))
         return False
         
     finally:
