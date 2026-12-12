@@ -169,7 +169,9 @@ def test_md_only_writes_md_and_no_epub_data(tmp_path, monkeypatch):
     assert cp["checked"] == [URL]
 
 
-def test_read_only_missing_files_returns_false_and_creates_no_files(tmp_path, monkeypatch):
+def test_read_only_missing_files_returns_false_and_creates_no_files(
+    tmp_path, monkeypatch
+):
     # Read-only must verify requested formats exist on disk: with an
     # empty checkpoint and no files, the post is NOT archived.
     monkeypatch.setattr(lj_archiver, "embed_images_and_save", _embed_stub)
@@ -219,10 +221,14 @@ def test_read_only_all_files_present_returns_true(tmp_path, monkeypatch):
     cp["pdfa_done"] = [URL]
     cp["md_done"] = [URL]
     cp["warc_done"] = [URL]
-    cp["epub_data"] = [{"url": URL, "title": "T", "date": "2020-01-01 10:00", "html": "<p>x</p>", "images": []}]
+    cp["epub_data"] = [{
+        "url": URL, "title": "T", "date": "2020-01-01 10:00",
+        "html": "<p>x</p>", "images": [],
+    }]
     ctx = FakeContext()
     assert run_archive(
-        ctx, cp, tmp_path, pdf=True, md=True, epub=True, warc=True, pdfa=True, read_only=True
+        ctx, cp, tmp_path, pdf=True, md=True, epub=True, warc=True,
+        pdfa=True, read_only=True
     ) is True
     assert ctx.pages[0].pdf_calls == []
 
@@ -365,9 +371,13 @@ def test_md_rerun_does_not_reembed_images(tmp_path, monkeypatch):
 
     monkeypatch.setattr(lj_archiver, "embed_images_and_save", counting_embed)
     cp = lj_archiver._empty_checkpoint()
-    assert run_archive(FakeContext(), cp, tmp_path, md=True, pdf=False, epub=False) is True
+    assert run_archive(
+        FakeContext(), cp, tmp_path, md=True, pdf=False, epub=False
+    ) is True
     assert calls["n"] == 1
-    assert run_archive(FakeContext(), cp, tmp_path, md=True, pdf=False, epub=False) is True
+    assert run_archive(
+        FakeContext(), cp, tmp_path, md=True, pdf=False, epub=False
+    ) is True
     assert calls["n"] == 1
 
 
@@ -437,7 +447,9 @@ def test_epub_only_does_not_create_md_dir(tmp_path, monkeypatch):
     )
     cp = lj_archiver._empty_checkpoint()
     ctx = FakeContext(lambda: FakePage(html=html))
-    assert run_archive(ctx, cp, tmp_path, md=False, epub=True, pdf=False, warc=False) is True
+    assert run_archive(
+        ctx, cp, tmp_path, md=False, epub=True, pdf=False, warc=False
+    ) is True
 
     assert not (tmp_path / "md").exists()
     assert list(tmp_path.rglob("*.md")) == []
@@ -450,7 +462,9 @@ def test_epub_only_does_not_create_md_dir(tmp_path, monkeypatch):
 def test_no_pdf_dir_when_pdf_and_pdfa_disabled(tmp_path, monkeypatch):
     monkeypatch.setattr(lj_archiver, "embed_images_and_save", _embed_stub)
     cp = lj_archiver._empty_checkpoint()
-    assert run_archive(FakeContext(), cp, tmp_path, pdf=False, pdfa=False, md=True) is True
+    assert run_archive(
+        FakeContext(), cp, tmp_path, pdf=False, pdfa=False, md=True
+    ) is True
     assert not (tmp_path / "pdf").exists()
 
 
@@ -465,7 +479,10 @@ def test_no_warc_dir_when_warc_disabled(tmp_path, monkeypatch):
 
 def _cp_with_epub_entry():
     cp = lj_archiver._empty_checkpoint()
-    cp["epub_data"] = [{"url": URL, "title": "T", "date": "2020-01-01 10:00", "html": "<p>x</p>", "images": []}]
+    cp["epub_data"] = [{
+        "url": URL, "title": "T", "date": "2020-01-01 10:00",
+        "html": "<p>x</p>", "images": [],
+    }]
     return cp
 
 

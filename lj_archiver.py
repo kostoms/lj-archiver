@@ -154,8 +154,17 @@ def normalize_url(url: str) -> str:
         p = urlparse(url)
     return f"https://{p.netloc}{p.path}".rstrip("/")
 
-async def retry_async(func, *args, max_retries: int = MAX_RETRIES, **kwargs):
-    """Retry async function with exponential backoff."""
+async def retry_async(
+    func, *args, max_retries: int = MAX_RETRIES, label=None, **kwargs
+):
+    """Retry async function with exponential backoff.
+
+    Args:
+        func: Async callable to run.
+        max_retries: Maximum number of attempts.
+        label: Optional description (e.g. URL or year/month) included
+            in the retry warning log.
+    """
     for attempt in range(max_retries):
         try:
             return await func(*args, **kwargs)
@@ -163,7 +172,11 @@ async def retry_async(func, *args, max_retries: int = MAX_RETRIES, **kwargs):
             if attempt == max_retries - 1:
                 raise
             delay = RETRY_DELAY * (2 ** attempt)
-            logger.warning(f"Attempt {attempt + 1} failed: {e}. Retrying in {delay}s...")
+            what = f" loading {label}" if label else ""
+            logger.warning(
+                f"Attempt {attempt + 1} failed{what}: {e}. "
+                f"Retrying in {delay}s..."
+            )
             await asyncio.sleep(delay)
 
 async def embed_images_and_save(soup: BeautifulSoup, md_post_dir: Path, date_str: str, write_files: bool = True) -> tuple[int, list[tuple[str, str]]]:
@@ -738,11 +751,23 @@ def parse_month_page(html: str, year: int, month: int) -> list[dict]:
 
     return posts
 
-async def collect_posts(page: Page, username: str, start_year: int, end_year: int, pbar: tqdm) -> list[dict]:
+async def collect_posts(
+    page: Page, username: str, start_year: int, end_year: int, pbar: tqdm
+) -> list[dict]:
     """Collect all post URLs with metadata from archive pages.
+
+    Each month is fetched via retry_async: up to MAX_RETRIES attempts
+    with exponential backoff. An HTTP status >= 400 counts as a failed
+    attempt (Playwright does not raise on HTTP errors). An empty
+    calendar page is success (no posts that month), not a failure.
 
     Returns:
         List of dicts with keys: url, date, time, title
+
+    Raises:
+        RuntimeError: If any month still fails after all retries. The
+            partial post list is not returned, so the caller cannot
+            persist it to the checkpoint as if it were complete.
     """
     lj_user = username.replace("_", "-")
     posts = []
@@ -760,29 +785,29 @@ async def collect_posts(page: Page, username: str, start_year: int, end_year: in
             archive_url = f"https://{lj_user}.livejournal.com/{year}/{month:02d}/"
 
             try:
-                # Retry the whole month fetch: a navigation failure must
-                # not silently drop a month from the archive. An empty
-                # calendar page is success (no posts), not a failure.
-                for attempt in range(MAX_RETRIES):
-                    try:
-                        response = await page.goto(archive_url, wait_until="domcontentloaded", timeout=int(DEFAULT_PAGE_TIMEOUT * 1000))
-                        # Playwright does not raise on HTTP errors: a
-                        # 404/500 response must not pass as an empty month.
-                        if response is not None and response.status >= 400:
-                            raise RuntimeError(f"HTTP {response.status} for {archive_url}")
-                        await page.wait_for_timeout(int(DEFAULT_PAGE_PAUSE * 1000))
-                        html = await page.content()
-                        break
-                    except Exception as e:
-                        if attempt == MAX_RETRIES - 1:
-                            raise
-                        delay = RETRY_DELAY * (2 ** attempt)
-                        logger.warning(
-                            f"Failed to load {year}/{month:02d} "
-                            f"(attempt {attempt + 1}/{MAX_RETRIES}): {e}. "
-                            f"Retrying in {delay}s..."
+                # Retry the whole month fetch (see retry_async): a
+                # navigation failure must not silently drop a month
+                # from the archive.
+                async def _load_month_html():
+                    response = await page.goto(
+                        archive_url,
+                        wait_until="domcontentloaded",
+                        timeout=int(DEFAULT_PAGE_TIMEOUT * 1000),
+                    )
+                    # Playwright does not raise on HTTP errors: a
+                    # 404/500 response must not pass as an empty month.
+                    if response is not None and response.status >= 400:
+                        raise RuntimeError(
+                            f"HTTP {response.status} for {archive_url}"
                         )
-                        await asyncio.sleep(delay)
+                    await page.wait_for_timeout(
+                        int(DEFAULT_PAGE_PAUSE * 1000)
+                    )
+                    return await page.content()
+
+                html = await retry_async(
+                    _load_month_html, label=f"{year}/{month:02d}"
+                )
 
                 # Parse the page content
                 month_posts = []
@@ -797,7 +822,10 @@ async def collect_posts(page: Page, username: str, start_year: int, end_year: in
 
             except Exception as e:
                 failed_months.append(f"{year}/{month:02d}")
-                logger.error(f"Failed to collect posts for {year}/{month:02d} after {MAX_RETRIES} attempts: {e}")
+                logger.error(
+                    f"Failed to collect posts for {year}/{month:02d} "
+                    f"after {MAX_RETRIES} attempts: {e}"
+                )
             finally:
                 month_pbar.update(1)
 
@@ -815,9 +843,12 @@ async def collect_posts(page: Page, username: str, start_year: int, end_year: in
     return posts
 
 # -------------------- Archive Post --------------------
-async def archive_post(context: BrowserContext, post_info: dict, base_dir: Path, checkpoint: dict,
-                       pdf: bool, md: bool, epub: bool, warc: bool, pdfa: bool, 
-                       read_only: bool, pbar: tqdm, epub_path: Path | None = None) -> bool:
+async def archive_post(
+    context: BrowserContext, post_info: dict, base_dir: Path,
+    checkpoint: dict, pdf: bool, md: bool, epub: bool, warc: bool,
+    pdfa: bool, read_only: bool, pbar: tqdm,
+    epub_path: Path | None = None,
+) -> bool:
     """Archive a single LiveJournal post in multiple formats.
     
     This function handles the complete archival workflow for a single post:
@@ -968,8 +999,12 @@ async def archive_post(context: BrowserContext, post_info: dict, base_dir: Path,
                 missing.append("pdfa")
             if md and not (post_md_path.exists() and (md_post_dir / "images").exists()):
                 missing.append("md")
-            if epub and (not _epub_data_contains(checkpoint, url, stored_title, epub_date)
-                         or (epub_path is not None and not epub_path.exists())):
+            if epub and (
+                not _epub_data_contains(
+                    checkpoint, url, stored_title, epub_date
+                )
+                or (epub_path is not None and not epub_path.exists())
+            ):
                 missing.append("epub")
             if warc and not warc_path.exists():
                 missing.append("warc")
@@ -984,7 +1019,10 @@ async def archive_post(context: BrowserContext, post_info: dict, base_dir: Path,
 
         # Generate PDF (pdfa implies needing the PDF source); regenerate
         # when the checkpoint claims done but the file is gone.
-        if (pdf or pdfa) and (url not in checkpoint.get("pdf_done", []) or not post_pdf_path.exists()):
+        if (pdf or pdfa) and (
+            url not in checkpoint.get("pdf_done", [])
+            or not post_pdf_path.exists()
+        ):
             try:
                 pdf_dir.mkdir(parents=True, exist_ok=True)
                 await page.pdf(path=str(post_pdf_path), format="A4", print_background=True)
@@ -996,7 +1034,10 @@ async def archive_post(context: BrowserContext, post_info: dict, base_dir: Path,
         # Convert to PDF/A if requested and not yet done; only mark done
         # on success. Runs even when the PDF was generated in a previous
         # run (pdf_done present), as long as the PDF exists on disk.
-        if pdfa and (url not in checkpoint.get("pdfa_done", []) or not pdfa_path.exists()):
+        if pdfa and (
+            url not in checkpoint.get("pdfa_done", [])
+            or not pdfa_path.exists()
+        ):
             if post_pdf_path.exists():
                 try:
                     pdfa_result = convert_pdf_to_pdfa(post_pdf_path, pdfa_dir)
@@ -1045,7 +1086,10 @@ async def archive_post(context: BrowserContext, post_info: dict, base_dir: Path,
                 logger.error(f"Failed to generate Markdown: {e}", exc_info=True)
         
         # Save WARC
-        if warc and (url not in checkpoint.get("warc_done", []) or not warc_path.exists()):
+        if warc and (
+            url not in checkpoint.get("warc_done", [])
+            or not warc_path.exists()
+        ):
             try:
                 write_warc(warc_path, url, html, _utc_now_iso())
                 logger.info(f"Saved WARC: {warc_path.name}")
@@ -1057,16 +1101,23 @@ async def archive_post(context: BrowserContext, post_info: dict, base_dir: Path,
         # done in a previous run, or completed during this run). A
         # checkpoint entry counts only together with the file on disk.
         unsatisfied = []
-        if pdf and not (url in checkpoint.get("pdf_done", []) and post_pdf_path.exists()):
+        if pdf and not (
+            url in checkpoint.get("pdf_done", [])
+            and post_pdf_path.exists()
+        ):
             unsatisfied.append("pdf")
-        if pdfa and not (url in checkpoint.get("pdfa_done", []) and pdfa_path.exists()):
+        if pdfa and not (
+            url in checkpoint.get("pdfa_done", []) and pdfa_path.exists()
+        ):
             unsatisfied.append("pdfa")
         if md and not (url in checkpoint.get("md_done", []) and post_md_path.exists()
                        and (md_post_dir / "images").exists()):
             unsatisfied.append("md")
         if epub and not _epub_data_contains(checkpoint, url, stored_title, epub_date):
             unsatisfied.append("epub")
-        if warc and not (url in checkpoint.get("warc_done", []) and warc_path.exists()):
+        if warc and not (
+            url in checkpoint.get("warc_done", []) and warc_path.exists()
+        ):
             unsatisfied.append("warc")
         if unsatisfied:
             reason = f"Unsatisfied formats: {', '.join(unsatisfied)}"
@@ -1139,8 +1190,10 @@ async def run(args):
                     checkpoint, args.username, args.start_year, args.end_year
                 )
                 try:
-                    checkpoint["posts"] = await collect_posts(page, args.username,
-                                                              args.start_year, args.end_year, pbar)
+                    checkpoint["posts"] = await collect_posts(
+                        page, args.username,
+                        args.start_year, args.end_year, pbar,
+                    )
                 except RuntimeError as e:
                     # Incomplete collection: do not persist a partial
                     # post list as if it were complete.
@@ -1191,31 +1244,48 @@ async def run(args):
             # Create EPUB if requested, restricted to the requested
             # year range (same-user range changes retain epub_data in
             # the checkpoint, which may hold out-of-range entries).
-            if args.epub and checkpoint.get("epub_data") and not args.read_only:
-                epub_entries = [
-                    e for e in checkpoint["epub_data"]
-                    if _entry_in_range(e, args.start_year, args.end_year)
-                ]
-                excluded = len(checkpoint["epub_data"]) - len(epub_entries)
-                if excluded:
-                    logger.warning(
-                        f"Excluded {excluded} EPUB entries outside "
-                        f"{args.start_year}-{args.end_year}"
-                    )
-                if not epub_entries:
-                    # A book from a previous run must not remain and
-                    # look like the book for this (empty) range.
-                    logger.error(
-                        "No EPUB entries in the requested year range; "
-                        f"removing stale EPUB file: {epub_path}"
-                    )
-                    epub_path.unlink(missing_ok=True)
-                    failed_count += 1
-                else:
-                    pbar.set_description("Creating EPUB")
-                    if not create_epub(epub_entries, args.username, epub_path):
-                        logger.error("EPUB creation failed")
+            if args.epub and not args.read_only:
+                if not checkpoint.get("epub_data"):
+                    # No entries at all: a book left over from a
+                    # previous run must not remain and look current.
+                    if epub_path.exists():
+                        logger.error(
+                            "EPUB data is empty; removing stale "
+                            f"EPUB file: {epub_path}"
+                        )
+                        epub_path.unlink(missing_ok=True)
                         failed_count += 1
+                else:
+                    epub_entries = [
+                        e for e in checkpoint["epub_data"]
+                        if _entry_in_range(
+                            e, args.start_year, args.end_year
+                        )
+                    ]
+                    excluded = (
+                        len(checkpoint["epub_data"]) - len(epub_entries)
+                    )
+                    if excluded:
+                        logger.warning(
+                            f"Excluded {excluded} EPUB entries outside "
+                            f"{args.start_year}-{args.end_year}"
+                        )
+                    if not epub_entries:
+                        # A book from a previous run must not remain
+                        # and look like the book for this empty range.
+                        logger.error(
+                            "No EPUB entries in the requested year "
+                            f"range; removing stale EPUB: {epub_path}"
+                        )
+                        epub_path.unlink(missing_ok=True)
+                        failed_count += 1
+                    else:
+                        pbar.set_description("Creating EPUB")
+                        if not create_epub(
+                            epub_entries, args.username, epub_path
+                        ):
+                            logger.error("EPUB creation failed")
+                            failed_count += 1
         
         # Final summary
         pbar.close()

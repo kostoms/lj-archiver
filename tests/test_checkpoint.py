@@ -32,7 +32,10 @@ def test_empty_checkpoint_has_meta():
 def test_round_trip_save_load(tmp_path):
     cp = _empty_checkpoint()
     cp["meta"] = {"username": "alice", "start_year": 2020, "end_year": 2021}
-    cp["posts"] = [{"url": "https://x/1.html", "date": "2020-01-01", "time": "00:00", "title": "t"}]
+    cp["posts"] = [{
+        "url": "https://x/1.html", "date": "2020-01-01",
+        "time": "00:00", "title": "t",
+    }]
     cp["checked"] = ["https://x/1.html"]
 
     save_checkpoint(tmp_path, cp)
@@ -107,7 +110,10 @@ def test_refresh_checkpoint_meta_legacy_clears_epub_data_keeps_done_lists():
     cp = _empty_checkpoint()
     cp["posts"] = [{"url": "https://x/1.html"}]
     cp["pdf_done"] = ["https://x/1.html"]
-    cp["epub_data"] = [{"url": "https://x/1.html", "title": "t", "date": "d", "html": "<p>x</p>", "images": []}]
+    cp["epub_data"] = [{
+        "url": "https://x/1.html", "title": "t", "date": "d",
+        "html": "<p>x</p>", "images": [],
+    }]
     cp["meta"] = {}
     out = lj_archiver.refresh_checkpoint_meta(cp, "alice", 2020, 2021)
     assert out["posts"] == []
@@ -120,7 +126,10 @@ def test_refresh_checkpoint_meta_different_username_clears_epub_data():
     cp = _empty_checkpoint()
     cp["posts"] = [{"url": "https://x/1.html"}]
     cp["pdf_done"] = ["https://x/1.html"]
-    cp["epub_data"] = [{"url": "https://x/1.html", "title": "t", "date": "2020-01-01 10:00", "html": "<p>x</p>", "images": []}]
+    cp["epub_data"] = [{
+        "url": "https://x/1.html", "title": "t",
+        "date": "2020-01-01 10:00", "html": "<p>x</p>", "images": [],
+    }]
     cp["meta"] = {"username": "bob", "start_year": 2020, "end_year": 2021}
     out = lj_archiver.refresh_checkpoint_meta(cp, "alice", 2020, 2021)
     assert out["posts"] == []
@@ -131,7 +140,10 @@ def test_refresh_checkpoint_meta_different_username_clears_epub_data():
 def test_refresh_checkpoint_meta_same_username_range_change_keeps_epub_data():
     cp = _empty_checkpoint()
     cp["posts"] = [{"url": "https://x/1.html"}]
-    cp["epub_data"] = [{"url": "https://x/1.html", "title": "t", "date": "2020-01-01 10:00", "html": "<p>x</p>", "images": []}]
+    cp["epub_data"] = [{
+        "url": "https://x/1.html", "title": "t",
+        "date": "2020-01-01 10:00", "html": "<p>x</p>", "images": [],
+    }]
     cp["meta"] = {"username": "alice", "start_year": 2019, "end_year": 2021}
     out = lj_archiver.refresh_checkpoint_meta(cp, "alice", 2020, 2021)
     assert out["posts"] == []

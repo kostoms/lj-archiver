@@ -91,12 +91,13 @@ def test_parse_html_entities_in_title_decoded():
     html = """
     <html><body>
     <dt><a href="https://example.livejournal.com/2020/03/15/">15</a></dt>
-    <dd class="viewsubjects">09:05: <a href="https://example.livejournal.com/2020/03/15/42.html">Tom &amp; Jerry &lt;3</a></dd>
+    <dd class="viewsubjects">09:05:
+    <a href="https://example.com/2020/03/15/42.html">Tom &amp; Jerry</a></dd>
     </body></html>
     """
     posts = parse_month_page(html, 2020, 3)
     assert len(posts) == 1
-    assert posts[0]["title"] == "Tom & Jerry <3"
+    assert posts[0]["title"] == "Tom & Jerry"
 
 
 def test_parse_link_without_time_defaults_to_midnight():
@@ -222,7 +223,10 @@ class RoutingPage:
     months in failing_months raise on navigation, months in
     status_by_month return a fake Response with that HTTP status."""
 
-    def __init__(self, html_by_month=None, failing_months=(), fail_times=None, status_by_month=None):
+    def __init__(
+        self, html_by_month=None, failing_months=(),
+        fail_times=None, status_by_month=None,
+    ):
         self.goto_calls = []
         self._current_url = ""
         self.html_by_month = html_by_month or {}

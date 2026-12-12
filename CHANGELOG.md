@@ -44,6 +44,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - EPUB: if the year-range filter leaves no entries, the stale book file from a previous run is removed and the run fails instead of leaving it in place looking like the new range's book
 - Docs: known trade-offs (collection restart after a failed month, `epub_data` reset on username change/legacy checkpoints, Markdown `images/` existence requirement, checkpoint save failures aborting the run) documented in README.md and README.ru.md
 
+### Fixed (fourth review pass)
+- EPUB: an empty `epub_data` with a stale book file from a previous run now removes that book and fails the run (previously the stale book was left in place and the run could exit 0)
+- Calendar collection reuses `retry_async` (with a year/month label in retry logs) instead of a duplicated backoff loop; `collect_posts` docstring documents the `RuntimeError` on incomplete collection
+- Style: long lines added by the review passes wrapped to the PEP 8 limit
+
 ### Changed
 - Minimum Python version documented as 3.9 (was 3.10): the code uses no 3.10-only features; the floor is set by `argparse.BooleanOptionalAction`
 

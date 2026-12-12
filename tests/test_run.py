@@ -178,17 +178,25 @@ def test_run_creates_nested_output_dir(tmp_path, monkeypatch):
 def test_run_epub_data_filtered_to_requested_year_range(tmp_path, monkeypatch):
     url = "https://alice.livejournal.com/2020/01/01/1.html"
     _setup_with_posts(tmp_path, monkeypatch, [_post(url)], {url: True})
-    entry_2019 = {"url": "https://x/old.html", "title": "old", "date": "2019-05-01 10:00",
-                  "html": "<p>old</p>", "images": []}
-    entry_2020 = {"url": "https://x/new.html", "title": "new", "date": "2020-05-01 10:00",
-                  "html": "<p>new</p>", "images": []}
+    entry_2019 = {
+        "url": "https://x/old.html", "title": "old",
+        "date": "2019-05-01 10:00",
+        "html": "<p>old</p>", "images": [],
+    }
+    entry_2020 = {
+        "url": "https://x/new.html", "title": "new",
+        "date": "2020-05-01 10:00",
+        "html": "<p>new</p>", "images": [],
+    }
     entry_bad_date = {"url": "https://x/bad.html", "title": "bad", "date": "n/a",
                       "html": "<p>bad</p>", "images": []}
     cp = lj_archiver._empty_checkpoint()
     cp["meta"] = {"username": "alice", "start_year": 2020, "end_year": 2020}
     cp["posts"] = [_post(url)]
     cp["epub_data"] = [entry_2019, entry_2020, entry_bad_date]
-    (tmp_path / lj_archiver.CHECKPOINT_FILE).write_text(json.dumps(cp), encoding="utf-8")
+    (tmp_path / lj_archiver.CHECKPOINT_FILE).write_text(
+        json.dumps(cp), encoding="utf-8"
+    )
     captured = {}
 
     def fake_create_epub(data, user, path):
@@ -203,13 +211,37 @@ def test_run_epub_data_filtered_to_requested_year_range(tmp_path, monkeypatch):
 def test_run_epub_filter_empty_removes_stale_book_and_returns_1(tmp_path, monkeypatch):
     url = "https://alice.livejournal.com/2020/01/01/1.html"
     _setup_with_posts(tmp_path, monkeypatch, [_post(url)], {url: True})
-    entry_2019 = {"url": "https://x/old.html", "title": "old", "date": "2019-05-01 10:00",
-                  "html": "<p>old</p>", "images": []}
+    entry_2019 = {
+        "url": "https://x/old.html", "title": "old",
+        "date": "2019-05-01 10:00",
+        "html": "<p>old</p>", "images": [],
+    }
     cp = lj_archiver._empty_checkpoint()
     cp["meta"] = {"username": "alice", "start_year": 2020, "end_year": 2020}
     cp["posts"] = [_post(url)]
     cp["epub_data"] = [entry_2019]
-    (tmp_path / lj_archiver.CHECKPOINT_FILE).write_text(json.dumps(cp), encoding="utf-8")
+    (tmp_path / lj_archiver.CHECKPOINT_FILE).write_text(
+        json.dumps(cp), encoding="utf-8"
+    )
+    epub_path = tmp_path / "alice_lj_archive.epub"
+    epub_path.write_bytes(b"STALE-EPUB")
+    called = {}
+
+    def fake_create_epub(data, user, path):
+        called["data"] = data
+        return True
+
+    monkeypatch.setattr(lj_archiver, "create_epub", fake_create_epub)
+    assert asyncio.run(lj_archiver.run(_make_args(tmp_path))) == 1
+    assert "data" not in called
+    assert not epub_path.exists()
+
+
+def test_run_empty_epub_data_removes_stale_book_and_returns_1(
+    tmp_path, monkeypatch
+):
+    url = "https://alice.livejournal.com/2020/01/01/1.html"
+    _setup_with_posts(tmp_path, monkeypatch, [_post(url)], {url: True})
     epub_path = tmp_path / "alice_lj_archive.epub"
     epub_path.write_bytes(b"STALE-EPUB")
     called = {}
@@ -232,5 +264,9 @@ def test_run_collection_failure_returns_1(tmp_path, monkeypatch):
 
     monkeypatch.setattr(lj_archiver, "collect_posts", failing_collect)
     assert asyncio.run(lj_archiver.run(_make_args(tmp_path))) == 1
-    saved = json.loads((tmp_path / lj_archiver.CHECKPOINT_FILE).read_text(encoding="utf-8"))
+    saved = json.loads(
+        (tmp_path / lj_archiver.CHECKPOINT_FILE).read_text(
+            encoding="utf-8"
+        )
+    )
     assert saved["posts"] == []
