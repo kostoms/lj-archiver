@@ -63,12 +63,11 @@ cp .env.example .env
 
 ### 3. Running Tests
 
-```bash
-# Run with verbose logging to see detailed output
-python lj_archiver.py --username test --password test --verbose --read-only
+Tests are local/offline — no network, Chromium, or LiveJournal access required:
 
-# Test specific years
-python lj_archiver.py --username test --password test --start-year 2020 --end-year 2020
+```bash
+pip install -r requirements-dev.txt
+venv/bin/python -m pytest -q
 ```
 
 ## Coding Standards

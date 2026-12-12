@@ -48,6 +48,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- `sanitize_filename`: empty/untitled titles now fall back to `untitled`; leading/trailing dots trimmed, long titles truncated
+- Calendar parsing: each post link now keeps its own time (previously `parts.index()` attributed a duplicate link's time to the wrong post); page navigation timeout is now 30s (`LJ_PAGE_TIMEOUT`) instead of 1500ms
+- Checkpoint: atomic writes (temp file + `os.replace`); records username + year range and resets the cached post list if they change; deduplication via `add_unique`
+- CLI flags are now toggleable (`--pdf`/`--no-pdf`, `--md`/`--no-md`, `--epub`/`--no-epub`, `--warc`/`--no-warc`, `--pdfa`/`--no-pdfa`, `--read-only`/`--no-read-only`, `--headless`/`--no-headless`, `--verbose`/`--no-verbose`); env vars still set the defaults
+- PDF/A is marked done only when conversion succeeds; EPUB data is collected even without Markdown (no duplicate `epub_data` entries); successful posts are removed from `failed`
+- Comments: single multi-pass `expand_comments` (duplicate definition removed) and `retry_async` wired into post navigation
+- Images: downloads are async (`asyncio.to_thread`) instead of blocking the event loop; protocol-relative (`//host/...`) URLs are normalized to https
+- EPUB: title/date are HTML-escaped, language auto-detected (`ru` if Cyrillic, else `en`), per-post image filenames no longer collide
+- WARC: writes real WARC 1.0 records (`warcinfo` + `response`) instead of raw HTML
+
 ### Planned
 - Archive compression options
 - Archive statistics and analytics

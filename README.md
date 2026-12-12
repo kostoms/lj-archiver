@@ -90,22 +90,30 @@ python lj_archiver.py
 
 ## Archive Structure
 
+Files are named `{date}_{time}.{sanitized_title}.{ext}`, e.g. `2005-03-15_14-30.My_First_Post.pdf`.
+
 ```
 archive/
 ├── pdf/
 │   ├── 2005/
-│   │   ├── 2005-03-15.My_First_Post.pdf
-│   │   └── 2005-03-20.Another_Post.pdf
+│   │   ├── 2005-03-15_14-30.My_First_Post.pdf
+│   │   └── 2005-03-20_09-15.Another_Post.pdf
 │   └── 2006/
-│       └── 2006-01-01.New_Year_Post.pdf
+│       └── 2006-01-01_00-05.New_Year_Post.pdf
+├── pdfa/        # only when --pdfa is enabled
+│   └── 2005/
+│       └── 2005-03-15_14-30.My_First_Post.pdf
 ├── md/
 │   ├── 2005/
-│   │   ├── 2005-03-15.My_First_Post.md
-│   │   └── 2005-03-15.My_First_Post/
+│   │   ├── 2005-03-15_14-30.My_First_Post.md
+│   │   └── 2005-03-15_14-30.My_First_Post/
 │   │       └── images/
 │   │           ├── 2005-03-15-1.jpg
 │   │           └── 2005-03-15-2.png
 │   └── 2006/
+├── warc/        # WARC files when --warc is enabled
+│   └── 2005/
+│       └── 2005-03-15_14-30.My_First_Post.warc
 ├── your_username_lj_archive.epub
 ├── logs/
 │   ├── archiver_20250104_143022.log
@@ -114,8 +122,10 @@ archive/
 ```
 
 - **pdf/**: PDF files organized by year
+- **pdfa/**: PDF/A conversions organized by year (only with `--pdfa`)
 - **md/**: Markdown files with companion directories for images
-- **\*.epub**: EPUB book containing all posts (if --epub enabled)
+- **warc/**: WARC 1.0 files organized by year (only with `--warc`)
+- **\*.epub**: EPUB book containing all posts (if --epub enabled; language auto-detected: `ru` if Cyrillic, else `en`)
 - **logs/**: Detailed operation logs and error tracking
 - **checkpoint.json**: Resume state (automatically managed)
 
@@ -132,19 +142,22 @@ archive/
 - `--end-year YEAR` - Archive up to this year (default: 2100, env: `LJ_END_YEAR`)
 - `--output DIR` - Archive directory (default: `archive`, env: `LJ_ARCHIVE_DIR`)
 
+Each option below can be toggled on the command line (`--pdf` / `--no-pdf`, etc.);
+the environment variable only sets the default when no flag is given.
+
 ### Format Options
 
-- `--pdf` - Generate PDF files (default: enabled, env: `LJ_ENABLE_PDF=1`)
-- `--md` - Generate Markdown files (default: enabled, env: `LJ_ENABLE_MD=1`)
-- `--epub` - Generate EPUB book (default: disabled, env: `LJ_ENABLE_EPUB=1`)
-- `--warc` - Save WARC archives (default: disabled, env: `LJ_ENABLE_WARC=1`)
-- `--pdfa` - Convert PDFs to PDF/A format (requires Ghostscript, env: `LJ_ENABLE_PDF_A=1`)
+- `--pdf` / `--no-pdf` - Generate PDF files (default: enabled, env: `LJ_ENABLE_PDF=1`)
+- `--md` / `--no-md` - Generate Markdown files (default: enabled, env: `LJ_ENABLE_MD=1`)
+- `--epub` / `--no-epub` - Generate EPUB book (default: disabled, env: `LJ_ENABLE_EPUB=1`)
+- `--warc` / `--no-warc` - Save WARC archives (default: disabled, env: `LJ_ENABLE_WARC=1`)
+- `--pdfa` / `--no-pdfa` - Convert PDFs to PDF/A format (requires Ghostscript, env: `LJ_ENABLE_PDF_A=1`)
 
 ### Mode Options
 
-- `--read-only` - Check existing archives without downloading (env: `LJ_READ_ONLY=1`)
-- `--headless` - Run browser in headless mode (default: enabled, env: `LJ_HEADLESS=1`)
-- `--verbose` - Enable detailed debug logging (env: `LJ_VERBOSE=1`)
+- `--read-only` / `--no-read-only` - Check existing archives without downloading (env: `LJ_READ_ONLY=1`)
+- `--headless` / `--no-headless` - Run browser in headless mode (default: enabled, env: `LJ_HEADLESS=1`)
+- `--verbose` / `--no-verbose` - Enable detailed debug logging (env: `LJ_VERBOSE=1`)
 
 ## Examples
 
@@ -187,9 +200,8 @@ python lj_archiver.py --username myuser --password mypass --output /backup/livej
 ### Run with Visible Browser (non-headless)
 
 ```bash
-# Override default headless mode
-export LJ_HEADLESS=0
-python lj_archiver.py --username myuser --password mypass
+python lj_archiver.py --username myuser --password mypass --no-headless
+# or equivalently: export LJ_HEADLESS=0
 ```
 
 ## Environment Variables
@@ -212,6 +224,7 @@ All options can be set via environment variables:
 | `LJ_HEADLESS` | Headless browser (1/0) | `1` |
 | `LJ_VERBOSE` | Verbose logging (1/0) | `0` |
 | `LJ_RATE_LIMIT` | Delay between posts (seconds) | `2.0` |
+| `LJ_PAGE_TIMEOUT` | Page navigation timeout (seconds) | `30` |
 | `LJ_PAGE_PAUSE` | Page load pause (seconds) | `1.5` |
 | `LJ_SCROLL_PAUSE` | Scroll pause (seconds) | `0.8` |
 | `LJ_RENDER_PAUSE` | Render pause (seconds) | `2.0` |
@@ -225,8 +238,8 @@ All options can be set via environment variables:
 | **PDF** | Visual archive | Exact rendering, portable | Larger file size |
 | **PDF/A** | Long-term archival | ISO standard for preservation | Requires Ghostscript |
 | **Markdown** | Editable text | Easy to read/edit, lightweight | Loses some formatting |
-| **EPUB** | E-reader format | Readable on e-readers, structured | Single file, good for reading |
-| **WARC** | Technical archive | Complete HTTP snapshot | Technical format, large size |
+| **EPUB** | E-reader format | Readable on e-readers, structured; language auto-detected (`ru`/`en`) | Single file, good for reading |
+| **WARC** | Technical archive | Complete HTTP snapshot as WARC 1.0 records (`warcinfo` + `response`) | Technical format, large size |
 
 ## Troubleshooting
 
@@ -285,6 +298,8 @@ python lj_archiver.py --username myuser --password mypass
 
 Progress bars will show remaining work.
 
+The checkpoint records the username and year range it was made for. If you re-run with a different username or year range, the saved post list is discarded automatically and posts are collected again for the new range.
+
 ### Corrupted Checkpoint
 
 If you see "Corrupted checkpoint file", the tool will automatically start fresh. Your existing archived files are safe and won't be re-downloaded (they're tracked separately).
@@ -317,6 +332,15 @@ Add to crontab (`crontab -e`):
 - **Network**: The tool only connects to LiveJournal servers.
 - **Data**: All archived data is stored locally on your machine.
 - **Browser**: Playwright downloads Chromium to `~/.cache/ms-playwright/` (Linux/macOS) or `%USERPROFILE%\AppData\Local\ms-playwright\` (Windows)
+
+## Running Tests (local/offline)
+
+```bash
+pip install -r requirements-dev.txt
+venv/bin/python -m pytest -q
+```
+
+Tests are offline: no network, Chromium, or LiveJournal access required.
 
 ## License
 
