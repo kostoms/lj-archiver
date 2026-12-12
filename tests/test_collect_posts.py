@@ -1,0 +1,129 @@
+import asyncio
+
+import lj_archiver
+from lj_archiver import collect_posts, parse_month_page
+
+
+# Synthetic calendar HTML resembling LJ month pages only in the selectors
+# used by the parser: <dt> day link followed by <dd class="viewsubjects">
+# containing "HH:MM:" times and <a href="...html">title</a> links.
+
+IDENTICAL_TITLE_HTML = """
+<html><body>
+<dt><a href="https://example.livejournal.com/2020/03/15/">15</a></dt>
+<dd class="viewsubjects">
+14:30: <a href="http://example.livejournal.com/2020/03/15/1.html">Same Title</a>
+18:45: <a href="https://example.livejournal.com/2020/03/15/2.html">Same Title</a>
+</dd>
+</body></html>
+"""
+
+
+def test_parse_identical_link_text_gets_own_time():
+    # Regression for parts.index(part): second link has identical link
+    # text to the first but is preceded by a different time.
+    posts = parse_month_page(IDENTICAL_TITLE_HTML, 2020, 3)
+    assert len(posts) == 2
+    by_url = {p["url"]: p for p in posts}
+    assert by_url["https://example.livejournal.com/2020/03/15/1.html"]["time"] == "14:30"
+    assert by_url["https://example.livejournal.com/2020/03/15/2.html"]["time"] == "18:45"
+    assert all(p["title"] == "Same Title" for p in posts)
+
+
+def test_parse_date_from_dt_day():
+    html = """
+    <html><body>
+    <dt><a href="https://example.livejournal.com/2020/03/15/">15</a></dt>
+    <dd class="viewsubjects">09:05: <a href="https://example.livejournal.com/2020/03/15/42.html">Hello</a></dd>
+    </body></html>
+    """
+    posts = parse_month_page(html, 2020, 3)
+    assert len(posts) == 1
+    assert posts[0]["date"] == "2020-03-15"
+    assert posts[0]["time"] == "09:05"
+    assert posts[0]["title"] == "Hello"
+    assert posts[0]["url"] == "https://example.livejournal.com/2020/03/15/42.html"
+
+
+def test_parse_missing_dt_falls_back_to_day_01():
+    html = """
+    <html><body>
+    <dd class="viewsubjects">09:05: <a href="https://example.livejournal.com/2020/03/01/42.html">Hello</a></dd>
+    </body></html>
+    """
+    posts = parse_month_page(html, 2020, 3)
+    assert len(posts) == 1
+    assert posts[0]["date"] == "2020-03-01"
+
+
+def test_parse_link_without_time_defaults_to_midnight():
+    html = """
+    <html><body>
+    <dt><a href="https://example.livejournal.com/2020/03/15/">15</a></dt>
+    <dd class="viewsubjects"><a href="https://example.livejournal.com/2020/03/15/7.html">No Time Post</a></dd>
+    </body></html>
+    """
+    posts = parse_month_page(html, 2020, 3)
+    assert len(posts) == 1
+    assert posts[0]["time"] == "00:00"
+
+
+def test_parse_dedup_same_url_within_page():
+    html = """
+    <html><body>
+    <dt><a href="https://example.livejournal.com/2020/03/15/">15</a></dt>
+    <dd class="viewsubjects">
+    10:00: <a href="https://example.livejournal.com/2020/03/15/9.html">Dup</a>
+    11:00: <a href="https://example.livejournal.com/2020/03/15/9.html">Dup</a>
+    </dd>
+    </body></html>
+    """
+    posts = parse_month_page(html, 2020, 3)
+    assert len(posts) == 1
+    assert posts[0]["url"] == "https://example.livejournal.com/2020/03/15/9.html"
+    assert posts[0]["time"] == "10:00"
+
+
+class FakePage:
+    """Minimal async Page fake: records goto kwargs, serves synthetic
+    calendar HTML only for /2020/03/, empty HTML otherwise."""
+
+    def __init__(self):
+        self.goto_calls = []  # list of (url, kwargs)
+        self._current_url = ""
+
+    async def goto(self, url, **kwargs):
+        self.goto_calls.append((url, kwargs))
+        self._current_url = url
+
+    async def content(self):
+        if "/2020/03/" in self._current_url:
+            return IDENTICAL_TITLE_HTML
+        return "<html><body></body></html>"
+
+    async def wait_for_timeout(self, ms):
+        pass
+
+
+class FakePbar:
+    def set_description(self, *args, **kwargs):
+        pass
+
+
+def test_collect_posts_uses_page_timeout_and_collects_posts():
+    page = FakePage()
+    posts = asyncio.run(
+        collect_posts(page, "example", 2020, 2020, FakePbar())
+    )
+    # Regression: goto timeout was DEFAULT_PAGE_PAUSE*1000 == 1500ms.
+    assert page.goto_calls, "collect_posts must navigate to month pages"
+    timeouts = [kwargs.get("timeout") for _url, kwargs in page.goto_calls]
+    assert 30000 in timeouts
+    assert all(t == 30000 for t in timeouts)
+    urls = {p["url"] for p in posts}
+    assert urls == {
+        "https://example.livejournal.com/2020/03/15/1.html",
+        "https://example.livejournal.com/2020/03/15/2.html",
+    }
+    # Sanity: DEFAULT_PAGE_TIMEOUT default is 30 seconds.
+    assert lj_archiver.DEFAULT_PAGE_TIMEOUT == 30.0

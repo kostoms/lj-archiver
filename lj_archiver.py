@@ -86,6 +86,7 @@ DEFAULT_BASE_DIR = Path(os.getenv("LJ_ARCHIVE_DIR", "archive"))
 DEFAULT_START_YEAR = int(os.getenv("LJ_START_YEAR", "2000"))
 DEFAULT_END_YEAR = int(os.getenv("LJ_END_YEAR", "2100"))
 
+DEFAULT_PAGE_TIMEOUT = float(os.getenv("LJ_PAGE_TIMEOUT", "30"))
 DEFAULT_PAGE_PAUSE = float(os.getenv("LJ_PAGE_PAUSE", "1.5"))
 DEFAULT_SCROLL_PAUSE = float(os.getenv("LJ_SCROLL_PAUSE", "0.8"))
 DEFAULT_RENDER_PAUSE = float(os.getenv("LJ_RENDER_PAUSE", "2.0"))
@@ -409,104 +410,118 @@ async def expand_comments(page: Page) -> None:
     logger.debug(f"Clicked {expanded} comment expansion elements")
     await page.wait_for_timeout(int(DEFAULT_RENDER_PAUSE * 1000))
 # -------------------- Collect Posts --------------------
+def parse_month_page(html: str, year: int, month: int) -> list[dict]:
+    """Parse one LJ month/calendar page into post metadata.
+
+    Returns:
+        List of dicts with keys: url, date, time, title, deduplicated
+        by URL within the page, in order of appearance.
+    """
+    soup = BeautifulSoup(html, 'html.parser')
+    posts = []
+    seen_urls = set()
+
+    # Find post entries in the calendar
+    for dd in soup.find_all('dd', class_='viewsubjects'):
+        # Get the full HTML content of the dd (including <a> tags)
+        html_content = str(dd)
+
+        # Find all post links
+        links = dd.find_all('a', href=re.compile(r'\.html$'))
+        if not links:
+            continue
+
+        # Find the day by looking at preceding <dt>
+        date = f"{year}-{month:02d}-01"
+        dt = dd.find_previous_sibling('dt')
+        if dt:
+            day_link = dt.find('a')
+            if day_link:
+                try:
+                    day = int(day_link.get_text(strip=True))
+                    date = f"{year}-{month:02d}-{day:02d}"
+                except ValueError:
+                    pass
+
+        # Split by <a> tags and process each segment
+        # This ensures we get the time immediately before each link
+        parts = re.split(r'(<a[^>]*>.*?</a>)', html_content)
+
+        for part_index, part in enumerate(parts):
+            # Check if this part is a link
+            link_match = re.search(r'<a[^>]*href="([^"]*\.html)"[^>]*>(.*?)</a>', part)
+            if not link_match:
+                continue
+
+            href = link_match.group(1)
+            title = re.sub(r'<[^>]+>', '', link_match.group(2)).strip()
+            url = normalize_url(href)
+
+            # Look backwards through previous parts to find the time.
+            # part_index comes from enumerate, so duplicate identical
+            # link segments each get their own preceding time.
+            post_time = "00:00"
+            for i in range(part_index - 1, -1, -1):
+                time_match = re.search(r'(\d{2}:\d{2}):', parts[i])
+                if time_match:
+                    post_time = time_match.group(1)
+                    break
+
+            if (not post_time or post_time == "00:00") and logger is not None:
+                logger.warning(f"No time found for URL: {url}")
+
+            if url not in seen_urls:
+                seen_urls.add(url)
+                posts.append({
+                    "url": url,
+                    "date": date,
+                    "time": post_time,
+                    "title": title
+                })
+
+    return posts
+
 async def collect_posts(page: Page, username: str, start_year: int, end_year: int, pbar: tqdm) -> list[dict]:
     """Collect all post URLs with metadata from archive pages.
-    
+
     Returns:
         List of dicts with keys: url, date, time, title
     """
     lj_user = username.replace("_", "-")
     posts = []
     seen_urls = set()
-    
+
     logger.info(f"Collecting posts from {start_year} to {end_year}...")
     pbar.set_description("Collecting posts")
-    
+
     total_months = (end_year - start_year + 1) * 12
     month_pbar = tqdm(total=total_months, desc="Scanning months", leave=False)
-    
+
     for year in range(end_year, start_year - 1, -1):
         for month in range(12, 0, -1):
             archive_url = f"https://{lj_user}.livejournal.com/{year}/{month:02d}/"
-            
+
             try:
-                await page.goto(archive_url, wait_until="domcontentloaded", timeout=int(DEFAULT_PAGE_PAUSE * 1000))
+                await page.goto(archive_url, wait_until="domcontentloaded", timeout=int(DEFAULT_PAGE_TIMEOUT * 1000))
                 await page.wait_for_timeout(int(DEFAULT_PAGE_PAUSE * 1000))
-                
+
                 # Parse the page content
                 html = await page.content()
-                soup = BeautifulSoup(html, 'html.parser')
-                
-                # Find post entries in the calendar
                 month_posts = []
-                for dd in soup.find_all('dd', class_='viewsubjects'):
-                    # Get the full HTML content of the dd (including <a> tags)
-                    html_content = str(dd)
-                    
-                    # Find all post links
-                    links = dd.find_all('a', href=re.compile(r'\.html$'))
-                    if not links:
-                        continue
+                for post in parse_month_page(html, year, month):
+                    if post["url"] not in seen_urls:
+                        seen_urls.add(post["url"])
+                        posts.append(post)
+                        month_posts.append(post["url"])
 
-                    # Find the day by looking at preceding <dt>
-                    date = None
-                    dt = dd.find_previous_sibling('dt')
-                    if dt:
-                        day_link = dt.find('a')
-                        if day_link:
-                            day = day_link.get_text(strip=True)
-                            date = f"{year}-{month:02d}-{int(day):02d}"
-                        else:
-                            date = f"{year}-{month:02d}-01"
-                    else:
-                        date = f"{year}-{month:02d}-01"
-
-                    # Split by <a> tags and process each segment
-                    # This ensures we get the time immediately before each link
-                    parts = re.split(r'(<a[^>]*>.*?</a>)', html_content)
-                    
-                    for part in parts:
-                        # Check if this part is a link
-                        link_match = re.search(r'<a[^>]*href="([^"]*\.html)"[^>]*>(.*?)</a>', part)
-                        if not link_match:
-                            continue
-                        
-                        href = link_match.group(1)
-                        title = re.sub(r'<[^>]+>', '', link_match.group(2)).strip()
-                        url = normalize_url(href)
-                        
-                        # Find the index of this part in the original parts list
-                        part_index = parts.index(part)
-                        
-                        # Look backwards through previous parts to find the time
-                        post_time = "00:00"
-                        for i in range(part_index - 1, -1, -1):
-                            time_match = re.search(r'(\d{2}:\d{2}):', parts[i])
-                            if time_match:
-                                post_time = time_match.group(1)
-                                break
-                        
-                        if not post_time or post_time == "00:00":
-                            logger.warning(f"No time found for URL: {url}")
-                        
-                        if url not in seen_urls:
-                            seen_urls.add(url)
-                            posts.append({
-                                "url": url,
-                                "date": date,
-                                "time": post_time,
-                                "title": title
-                            })
-                            month_posts.append(url)
-                
                 if month_posts:
                     month_pbar.set_postfix_str(f"Found {len(month_posts)} in {year}/{month:02d}")
-                    
+
             except Exception as e:
                 logger.debug(f"No posts in {year}/{month:02d} or error: {e}")
             finally:
                 month_pbar.update(1)
-    
+
     month_pbar.close()
     posts.sort(key=lambda p: (p['date'], p['time']))
     logger.info(f"Total posts collected: {len(posts)}")
