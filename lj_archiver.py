@@ -148,32 +148,37 @@ async def retry_async(func, *args, max_retries: int = MAX_RETRIES, **kwargs):
             logger.warning(f"Attempt {attempt + 1} failed: {e}. Retrying in {delay}s...")
             await asyncio.sleep(delay)
 
-def embed_images_and_save(soup: BeautifulSoup, md_post_dir: Path, date_str: str) -> tuple[int, list[tuple[str, str]]]:
+async def embed_images_and_save(soup: BeautifulSoup, md_post_dir: Path, date_str: str) -> tuple[int, list[tuple[str, str]]]:
     """Download images for Markdown post and rewrite img src locally.
-    
+
     Returns:
         Tuple of (downloaded_count, list of (filename, base64_data) for EPUB)
     """
     images_dir = md_post_dir / "images"
     images_dir.mkdir(exist_ok=True, parents=True)
-    
+
     downloaded = 0
     epub_images = []
-    
+
     for idx, img_tag in enumerate(soup.find_all("img"), start=1):
         src = img_tag.get("src")
-        if not src or not src.startswith("http"):
+        if not src:
             continue
-            
+        if src.startswith("//"):
+            src = "https:" + src
+        if not src.startswith("http"):
+            continue
+
         try:
             ext = Path(urlparse(src).path).suffix or ".jpg"
             local_name = f"{date_str}-{idx}{ext}"
             local_path = images_dir / local_name
-            
-            # Download with retry
+
+            # Download with retry (offloaded to a thread so the event
+            # loop is not blocked by the synchronous requests call)
             for attempt in range(3):
                 try:
-                    r = requests.get(src, timeout=15, headers={
+                    r = await asyncio.to_thread(requests.get, src, timeout=15, headers={
                         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
                     })
                     if r.status_code == 200:
@@ -192,11 +197,11 @@ def embed_images_and_save(soup: BeautifulSoup, md_post_dir: Path, date_str: str)
                     if attempt == 2:
                         logger.error(f"Failed to download image {src} after 3 attempts: {e}")
                     else:
-                        time.sleep(2 ** attempt)
+                        await asyncio.sleep(2 ** attempt)
         except Exception as e:
             logger.error(f"Error processing image {src}: {e}", exc_info=True)
             continue
-    
+
     return downloaded, epub_images
 
 def convert_pdf_to_pdfa(pdf_path: Path, pdfa_dir: Path) -> Optional[Path]:
@@ -786,7 +791,7 @@ async def archive_post(context: BrowserContext, post_info: dict, base_dir: Path,
         epub_images = []
         if md or epub:
             try:
-                img_count, epub_images = embed_images_and_save(entry_div, md_post_dir, date_str)
+                img_count, epub_images = await embed_images_and_save(entry_div, md_post_dir, date_str)
 
                 # Write the .md file only when md is requested and not yet done
                 if md and url not in checkpoint.get("md_done", []):

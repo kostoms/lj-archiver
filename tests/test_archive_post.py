@@ -82,7 +82,7 @@ def run_archive(context, checkpoint, base_dir, **flags):
     )
 
 
-def _embed_stub(soup, md_post_dir, date_str):
+async def _embed_stub(soup, md_post_dir, date_str):
     return (0, [])
 
 
@@ -187,6 +187,7 @@ def test_read_only_creates_no_files(tmp_path, monkeypatch):
 
 
 def test_failed_dedup_and_cleanup_on_success(tmp_path, monkeypatch):
+    monkeypatch.setattr(lj_archiver, "RETRY_DELAY", 0)
     monkeypatch.setattr(lj_archiver, "embed_images_and_save", _embed_stub)
     cp = lj_archiver._empty_checkpoint()
 
