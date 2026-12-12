@@ -139,12 +139,14 @@ def test_epub_only_no_md_file_and_no_duplicate_on_rerun(tmp_path, monkeypatch):
     assert list(tmp_path.rglob("*.md")) == []
     assert cp["md_done"] == []
     assert len(cp["epub_data"]) == 1
-    entry = cp["epub_data"][0]
-    assert entry["url"] == URL
-    assert entry["title"] == "T"
-    assert entry["date"] == "2020-01-01 10:00"
-    assert "hello" in entry["html"]
-    assert entry["images"] == []
+    ref = cp["epub_data"][0]
+    assert set(ref) == {"id", "url", "title", "date"}
+    assert ref["url"] == URL
+    assert ref["title"] == "T"
+    assert ref["date"] == "2020-01-01 10:00"
+    loaded = lj_archiver.load_epub_entry(tmp_path, ref)
+    assert "hello" in loaded["html"]
+    assert loaded["images"] == []
 
     # Second run with the same args must not duplicate epub_data.
     assert run_archive(FakeContext(), cp, tmp_path, md=False, epub=True) is True
@@ -454,9 +456,12 @@ def test_epub_only_does_not_create_md_dir(tmp_path, monkeypatch):
     assert not (tmp_path / "md").exists()
     assert list(tmp_path.rglob("*.md")) == []
     assert len(cp["epub_data"]) == 1
-    assert cp["epub_data"][0]["images"]  # base64 collected for EPUB
+    loaded = lj_archiver.load_epub_entry(
+        tmp_path, cp["epub_data"][0]
+    )
+    assert loaded["images"]  # base64 collected for EPUB
     # src rewritten to ./images/<name> in the collected html
-    assert "./images/" in cp["epub_data"][0]["html"]
+    assert "./images/" in loaded["html"]
 
 
 def test_no_pdf_dir_when_pdf_and_pdfa_disabled(tmp_path, monkeypatch):
@@ -477,18 +482,19 @@ def test_no_warc_dir_when_warc_disabled(tmp_path, monkeypatch):
 
 # --- read_only EPUB book file ----------------------------------------------
 
-def _cp_with_epub_entry():
+def _cp_with_epub_entry(tmp_path):
     cp = lj_archiver._empty_checkpoint()
-    cp["epub_data"] = [{
+    ref = lj_archiver.write_epub_entry(tmp_path, {
         "url": URL, "title": "T", "date": "2020-01-01 10:00",
         "html": "<p>x</p>", "images": [],
-    }]
+    })
+    lj_archiver._epub_note_ref(cp, ref)
     return cp
 
 
 def test_read_only_epub_book_file_missing_returns_false(tmp_path, monkeypatch):
     monkeypatch.setattr(lj_archiver, "embed_images_and_save", _embed_stub)
-    cp = _cp_with_epub_entry()
+    cp = _cp_with_epub_entry(tmp_path)
     epub_path = tmp_path / "alice_lj_archive.epub"
     assert run_archive(
         FakeContext(), cp, tmp_path, epub=True, read_only=True, epub_path=epub_path
@@ -497,7 +503,7 @@ def test_read_only_epub_book_file_missing_returns_false(tmp_path, monkeypatch):
 
 def test_read_only_epub_book_file_present_returns_true(tmp_path, monkeypatch):
     monkeypatch.setattr(lj_archiver, "embed_images_and_save", _embed_stub)
-    cp = _cp_with_epub_entry()
+    cp = _cp_with_epub_entry(tmp_path)
     epub_path = tmp_path / "alice_lj_archive.epub"
     epub_path.write_bytes(b"EPUB-fake")
     assert run_archive(

@@ -256,6 +256,39 @@ def test_run_empty_epub_data_removes_stale_book_and_returns_1(
     assert not epub_path.exists()
 
 
+def test_run_missing_epub_entry_file_returns_1_and_builds_rest(
+    tmp_path, monkeypatch
+):
+    url = "https://alice.livejournal.com/2020/01/01/1.html"
+    _setup_with_posts(tmp_path, monkeypatch, [_post(url)], {url: True})
+    good_entry = {
+        "url": "https://x/good.html", "title": "good",
+        "date": "2020-06-01 10:00", "html": "<p>good</p>", "images": [],
+    }
+    good_ref = lj_archiver.write_epub_entry(tmp_path, good_entry)
+    missing_ref = {
+        "id": lj_archiver.epub_entry_id("https://x/gone.html"),
+        "url": "https://x/gone.html", "title": "gone",
+        "date": "2020-07-01 10:00",
+    }
+    cp = lj_archiver._empty_checkpoint()
+    cp["meta"] = {"username": "alice", "start_year": 2020, "end_year": 2020}
+    cp["posts"] = [_post(url)]
+    cp["epub_data"] = [missing_ref, good_ref]
+    (tmp_path / lj_archiver.CHECKPOINT_FILE).write_text(
+        json.dumps(cp), encoding="utf-8"
+    )
+    captured = {}
+
+    def fake_create_epub(data, user, path):
+        captured["data"] = data
+        return True
+
+    monkeypatch.setattr(lj_archiver, "create_epub", fake_create_epub)
+    assert asyncio.run(lj_archiver.run(_make_args(tmp_path))) == 1
+    assert captured["data"] == [good_entry]
+
+
 def test_run_collection_failure_returns_1(tmp_path, monkeypatch):
     _setup(tmp_path, monkeypatch, True)
 

@@ -40,6 +40,7 @@ import asyncio
 import base64
 import calendar
 import datetime
+import hashlib
 import html
 from html import unescape as html_unescape
 import json
@@ -127,6 +128,8 @@ MAX_RETRIES = int(os.getenv("LJ_MAX_RETRIES", "3"))
 RETRY_DELAY = float(os.getenv("LJ_RETRY_DELAY", "5.0"))
 
 CHECKPOINT_FILE = "checkpoint.json"
+EPUB_DATA_DIRNAME = "epub-data"
+CHECKPOINT_SAVE_EVERY = 10
 
 CONTENT_SELECTORS = (
     "div.entry-content", 
@@ -432,6 +435,108 @@ def create_epub(posts_data: list[dict], username: str, output_path: Path) -> boo
         return False
 
 # -------------------- Checkpoint --------------------
+def epub_entry_id(url: str, title: str = "", date: str = "") -> str:
+    """Deterministic short id for an EPUB entry (reprocessing overwrites)."""
+    key = url if url else f"{title}|{date}"
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()[:32]
+
+
+def _epub_entry_path(base_dir: Path, entry_id: str) -> Path:
+    return Path(base_dir) / EPUB_DATA_DIRNAME / f"{entry_id}.json"
+
+
+def write_epub_entry(base_dir: Path, entry: dict) -> dict:
+    """Store one EPUB entry in epub-data/<id>.json; return its small ref.
+
+    The ref (id/url/title/date) is what lives in checkpoint.json;
+    html and base64 images stay in the entry file so checkpoint
+    serialization stays proportional to the number of posts, not to
+    the size of the whole book. Written atomically (tmp + replace).
+    """
+    payload = {
+        "url": entry.get("url", "") or "",
+        "title": entry.get("title", "") or "",
+        "date": entry.get("date", "") or "",
+        "html": entry.get("html", "") or "",
+        "images": entry.get("images", []) or [],
+    }
+    entry_id = epub_entry_id(payload["url"], payload["title"],
+                             payload["date"])
+    path = _epub_entry_path(base_dir, entry_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(
+        f"{path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex}"
+    )
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            f.write(json.dumps(payload, ensure_ascii=False))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise
+    return {
+        "id": entry_id,
+        "url": payload["url"],
+        "title": payload["title"],
+        "date": payload["date"],
+    }
+
+
+def load_epub_entry(base_dir: Path, ref: dict) -> dict | None:
+    """Load an EPUB entry by ref; None when the file is missing/corrupt."""
+    entry_id = ref.get("id") if isinstance(ref, dict) else None
+    if not entry_id:
+        return None
+    path = _epub_entry_path(base_dir, entry_id)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, TypeError, ValueError) as e:
+        logger.error(f"EPUB entry file unreadable ({entry_id}): {e}")
+        return None
+    if not isinstance(data, dict):
+        logger.error(f"EPUB entry file corrupt (not an object): {entry_id}")
+        return None
+    return data
+
+
+def migrate_epub_data(base_dir: Path, cp: dict) -> dict:
+    """Replace inline legacy epub_data entries with refs, in place.
+
+    Idempotent: entries that are already refs (id, no html) are kept.
+    On a per-entry write error the inline entry is kept as-is so no
+    data is lost; the next save/load retries the migration.
+    """
+    refs = []
+    for entry in cp.get("epub_data", []):
+        if not isinstance(entry, dict):
+            refs.append(entry)
+            continue
+        if "html" not in entry and "id" in entry:
+            refs.append({
+                "id": entry.get("id", ""),
+                "url": entry.get("url", "") or "",
+                "title": entry.get("title", "") or "",
+                "date": entry.get("date", "") or "",
+            })
+            continue
+        try:
+            refs.append(write_epub_entry(base_dir, entry))
+        except Exception as e:
+            logger.error(
+                f"EPUB entry migration failed for "
+                f"{entry.get('url') or entry.get('title')}: {e}; "
+                "keeping inline entry"
+            )
+            refs.append(entry)
+    cp["epub_data"] = refs
+    return cp
+
+
 def load_checkpoint(base_dir: Path) -> dict:
     """Load checkpoint from JSON file."""
     path = base_dir / CHECKPOINT_FILE
@@ -448,6 +553,12 @@ def load_checkpoint(base_dir: Path) -> dict:
                         data[key] = {}
                 elif not isinstance(data.get(key), list):
                     data[key] = []
+            # Split legacy inline EPUB entries into epub-data/ files;
+            # refs are persisted by the next save_checkpoint.
+            try:
+                migrate_epub_data(base_dir, data)
+            except Exception as e:
+                logger.error(f"EPUB entry migration failed: {e}")
             logger.info(f"Loaded checkpoint: {len(data.get('posts', []))} posts tracked")
             return data
         except (OSError, TypeError, ValueError) as e:
@@ -499,6 +610,7 @@ def refresh_checkpoint_meta(cp: dict, username: str, start_year: int, end_year: 
     cp["posts"] = []
     if old_username != username:
         cp["epub_data"] = []
+        cp.pop("_epub_url_set", None)
     cp["meta"] = {
         "username": username,
         "start_year": start_year,
@@ -512,6 +624,8 @@ def _entry_in_range(entry: dict, start_year: int, end_year: int) -> bool:
     Entries with an unparseable date are excluded: their range
     membership cannot be proven.
     """
+    if not isinstance(entry, dict):
+        return False
     try:
         year = int(str(entry.get("date", ""))[:4])
     except (TypeError, ValueError):
@@ -543,18 +657,44 @@ def _clear_failed(cp: dict, url: str) -> None:
             if not (isinstance(entry, dict) and entry.get("url") == url)
         ]
 
+def _epub_url_set(cp: dict) -> set:
+    """Lazily built, cached set of urls in epub_data refs (O(1) lookups).
+
+    The cache lives under the private "_epub_url_set" key, which
+    save_checkpoint strips before serialization.
+    """
+    cached = cp.get("_epub_url_set")
+    if isinstance(cached, set):
+        return cached
+    urls = set()
+    for entry in cp.get("epub_data", []):
+        if isinstance(entry, dict) and entry.get("url"):
+            urls.add(entry["url"])
+    cp["_epub_url_set"] = urls
+    return urls
+
+
+def _epub_note_ref(cp: dict, ref: dict) -> None:
+    """Append an epub ref and keep the cached url set in sync."""
+    cp.setdefault("epub_data", []).append(ref)
+    if ref.get("url"):
+        _epub_url_set(cp).add(ref["url"])
+
+
 def _epub_data_contains(cp: dict, url: str, title: str, date: str) -> bool:
     """Return True if epub_data already holds this post.
 
-    Posts are identified by "url" when present; legacy entries without a
-    url fall back to title+date.
+    Steady state is O(1) via the cached url set. Legacy entries
+    without a url (kept inline only if migration failed) fall back
+    to a title+date scan over those entries.
     """
+    if url in _epub_url_set(cp):
+        return True
     for entry in cp.get("epub_data", []):
         if not isinstance(entry, dict):
             continue
-        if entry.get("url") == url:
-            return True
-        if "url" not in entry and entry.get("title") == title and entry.get("date") == date:
+        if not entry.get("url") and entry.get("title") == title \
+                and entry.get("date") == date:
             return True
     return False
 
@@ -562,9 +702,13 @@ def save_checkpoint(base_dir: Path, checkpoint: dict) -> None:
     """Save checkpoint atomically: write temp file in same dir, then os.replace."""
     path = base_dir / CHECKPOINT_FILE
     tmp_path = path.with_name(f"{path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex}")
+    # Private in-memory keys (e.g. "_epub_url_set") are never persisted.
+    to_save = {
+        k: v for k, v in checkpoint.items() if not k.startswith("_")
+    }
     try:
         with open(tmp_path, "w", encoding="utf-8") as f:
-            f.write(json.dumps(checkpoint, indent=2, ensure_ascii=False))
+            f.write(json.dumps(to_save, indent=2, ensure_ascii=False))
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp_path, path)
@@ -1097,7 +1241,10 @@ async def archive_post(
                         "html": str(entry_div),
                         "images": epub_images
                     }
-                    checkpoint.setdefault("epub_data", []).append(epub_entry)
+                    # Content goes to epub-data/<id>.json immediately;
+                    # only the small ref joins the checkpoint.
+                    ref = write_epub_entry(base_dir, epub_entry)
+                    _epub_note_ref(checkpoint, ref)
 
             except Exception as e:
                 logger.error(f"Failed to generate Markdown: {e}", exc_info=True)
@@ -1273,20 +1420,39 @@ async def run(args):
                         epub_path.unlink(missing_ok=True)
                         failed_count += 1
                 else:
-                    epub_entries = [
+                    # Refs carry url/title/date, so range filtering
+                    # needs no file I/O; only in-range entries load.
+                    epub_refs = [
                         e for e in checkpoint["epub_data"]
                         if _entry_in_range(
                             e, args.start_year, args.end_year
                         )
                     ]
                     excluded = (
-                        len(checkpoint["epub_data"]) - len(epub_entries)
+                        len(checkpoint["epub_data"]) - len(epub_refs)
                     )
                     if excluded:
                         logger.warning(
                             f"Excluded {excluded} EPUB entries outside "
                             f"{args.start_year}-{args.end_year}"
                         )
+                    epub_entries = []
+                    for ref in epub_refs:
+                        if isinstance(ref, dict) and "html" in ref:
+                            # Inline legacy entry kept by a failed
+                            # migration; usable as-is.
+                            epub_entries.append(ref)
+                            continue
+                        entry = load_epub_entry(base_dir, ref)
+                        if entry is None:
+                            logger.error(
+                                "EPUB entry file missing/corrupt for "
+                                f"{ref.get('url') or ref.get('id')}; "
+                                "skipping it in the book"
+                            )
+                            failed_count += 1
+                            continue
+                        epub_entries.append(entry)
                     if not epub_entries:
                         # A book from a previous run must not remain
                         # and look like the book for this empty range.
@@ -1295,7 +1461,8 @@ async def run(args):
                             f"range; removing stale EPUB: {epub_path}"
                         )
                         epub_path.unlink(missing_ok=True)
-                        failed_count += 1
+                        if not epub_refs:
+                            failed_count += 1
                     else:
                         pbar.set_description("Creating EPUB")
                         if not create_epub(
