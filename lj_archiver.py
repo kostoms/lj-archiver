@@ -29,6 +29,7 @@ import re
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 from typing import Optional
 from urllib.parse import urlparse
@@ -234,6 +235,46 @@ def convert_pdf_to_pdfa(pdf_path: Path, pdfa_dir: Path) -> Optional[Path]:
     except subprocess.CalledProcessError as e:
         logger.error(f"PDF/A conversion failed: {e.stderr}")
         return None
+
+def write_warc(path: Path, url: str, html: str, date_iso: str) -> None:
+    """Write a minimal valid WARC 1.0 file: a warcinfo record plus a response
+    record wrapping the HTML in a minimal HTTP/1.1 response. All
+    Content-Length values are byte lengths of the UTF-8 encoded bodies."""
+    warcinfo_body = b"software: lj-archiver\r\n"
+    warcinfo_header = (
+        "WARC/1.0\r\n"
+        "WARC-Type: warcinfo\r\n"
+        f"WARC-Date: {date_iso}\r\n"
+        f"WARC-Record-ID: <urn:uuid:{uuid.uuid4()}>\r\n"
+        "Content-Type: application/warc-fields\r\n"
+        f"Content-Length: {len(warcinfo_body)}\r\n"
+        "\r\n"
+    ).encode("utf-8")
+    warcinfo_record = warcinfo_header + warcinfo_body + b"\r\n\r\n"
+
+    html_bytes = html.encode("utf-8")
+    http_header = (
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: text/html; charset=utf-8\r\n"
+        f"Content-Length: {len(html_bytes)}\r\n"
+        "\r\n"
+    ).encode("utf-8")
+    http_block = http_header + html_bytes
+    response_header = (
+        "WARC/1.0\r\n"
+        "WARC-Type: response\r\n"
+        f"WARC-Target-URI: {url}\r\n"
+        f"WARC-Date: {date_iso}\r\n"
+        f"WARC-Record-ID: <urn:uuid:{uuid.uuid4()}>\r\n"
+        "Content-Type: application/http;msgtype=response\r\n"
+        f"Content-Length: {len(http_block)}\r\n"
+        "\r\n"
+    ).encode("utf-8")
+    response_record = response_header + http_block + b"\r\n\r\n"
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(warcinfo_record + response_record)
+
 
 def create_epub(posts_data: list[dict], username: str, output_path: Path) -> bool:
     """Create EPUB book from posts data.
@@ -830,7 +871,8 @@ async def archive_post(context: BrowserContext, post_info: dict, base_dir: Path,
         # Save WARC
         if warc and url not in checkpoint.get("warc_done", []):
             try:
-                warc_path.write_text(html, encoding="utf-8")
+                date_iso = f"{date_str}T{time_str}:00Z"
+                write_warc(warc_path, url, html, date_iso)
                 logger.info(f"Saved WARC: {warc_path.name}")
                 add_unique(checkpoint, "warc_done", url)
             except Exception as e:
