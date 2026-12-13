@@ -233,7 +233,7 @@ class FakePage:
         self.pdf_calls.append(path)
         if self._pdf_raises:
             raise RuntimeError("pdf failed")
-        Path(path).write_bytes(b"%PDF-fake")
+        Path(path).write_bytes(b"%PDF-1.4\n<</Type /Page>>\n%%EOF")
 
     async def close(self):
         pass
@@ -255,7 +255,7 @@ class StubPBar:
         pass
 
 
-async def _embed_stub(soup, md_post_dir, date_str, write_files=True):
+async def _embed_stub(soup, md_post_dir, date_str, write_files=True, post_url=""):
     if write_files:
         (Path(md_post_dir) / "images").mkdir(parents=True, exist_ok=True)
     return (0, [])

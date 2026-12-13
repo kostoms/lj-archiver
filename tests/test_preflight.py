@@ -21,8 +21,8 @@ def _complete_cp(tmp_path, monkeypatch):
     cp["pdfa_done"] = [URL]
     cp["md_done"] = [URL]
     cp["warc_done"] = [URL]
-    _write(tmp_path / "pdf" / "2020" / f"{BASE}.pdf", b"%PDF-1.4 fake")
-    _write(tmp_path / "pdfa" / "2020" / f"{BASE}.pdf", b"%PDF-1.4 fake")
+    _write(tmp_path / "pdf" / "2020" / f"{BASE}.pdf", b"%PDF-1.4\n<</Type /Page>>\n%%EOF")
+    _write(tmp_path / "pdfa" / "2020" / f"{BASE}.pdf", b"%PDF-1.4\n<</Type /Page>>\n%%EOF")
     _write(tmp_path / "md" / "2020" / f"{BASE}.md", b"# hi")
     (tmp_path / "md" / "2020" / BASE / "images").mkdir(
         parents=True, exist_ok=True)

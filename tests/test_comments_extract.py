@@ -318,7 +318,7 @@ class FakePagePost:
 
     async def pdf(self, path=None, **kwargs):
         self.pdf_calls.append(path)
-        Path(path).write_bytes(b"%PDF-fake")
+        Path(path).write_bytes(b"%PDF-1.4\n<</Type /Page>>\n%%EOF")
 
     async def close(self):
         self.closed = True
@@ -340,7 +340,7 @@ class StubPBar:
         pass
 
 
-async def _embed_stub(soup, md_post_dir, date_str, write_files=True):
+async def _embed_stub(soup, md_post_dir, date_str, write_files=True, post_url=""):
     if write_files:
         (Path(md_post_dir) / "images").mkdir(
             parents=True, exist_ok=True)

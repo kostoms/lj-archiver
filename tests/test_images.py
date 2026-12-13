@@ -20,7 +20,7 @@ DATE = "2020-01-01"
 
 
 class FakeResponse:
-    def __init__(self, status_code=200, content=b"IMG", headers=None):
+    def __init__(self, status_code=200, content=b"\xff\xd8\xff\xe0IMG", headers=None):
         self.status_code = status_code
         self.content = content
         self.headers = headers or {}
@@ -48,7 +48,7 @@ def test_downloads_http_and_protocol_relative_and_skips_others(tmp_path, monkeyp
 
     def fake_get(url, timeout=None, headers=None, **kwargs):
         calls.append(url)
-        return FakeResponse(200, b"IMG")
+        return FakeResponse(200, b"\xff\xd8\xff\xe0IMG")
 
     monkeypatch.setattr(lj_archiver.requests, "get", fake_get)
 
@@ -76,9 +76,9 @@ def test_downloads_http_and_protocol_relative_and_skips_others(tmp_path, monkeyp
     ]
 
     images_dir = md_post_dir / "images"
-    assert (images_dir / f"{DATE}-1.jpg").read_bytes() == b"IMG"
-    assert (images_dir / f"{DATE}-2.png").read_bytes() == b"IMG"
-    assert (images_dir / f"{DATE}-5.jpg").read_bytes() == b"IMG"
+    assert (images_dir / f"{DATE}-1.jpg").read_bytes() == b"\xff\xd8\xff\xe0IMG"
+    assert (images_dir / f"{DATE}-2.png").read_bytes() == b"\xff\xd8\xff\xe0IMG"
+    assert (images_dir / f"{DATE}-5.jpg").read_bytes() == b"\xff\xd8\xff\xe0IMG"
 
     imgs = soup.find_all("img")
     assert imgs[0]["src"] == f"./images/{DATE}-1.jpg"
@@ -89,7 +89,7 @@ def test_downloads_http_and_protocol_relative_and_skips_others(tmp_path, monkeyp
 
     assert [r["ordinal"] for r in records] == [1, 2, 5]
     assert [r["status"] for r in records] == ["downloaded"] * 3
-    assert [r["data"] for r in records] == [b"IMG"] * 3
+    assert [r["data"] for r in records] == [b"\xff\xd8\xff\xe0IMG"] * 3
     assert [r["local_name"] for r in records] == [
         f"{DATE}-1.jpg", f"{DATE}-2.png", f"{DATE}-5.jpg"]
     assert records[1]["source_url"] == "https://cdn.example.com/b.png"
@@ -103,7 +103,7 @@ def test_http_500_retried_then_retryable_failed(tmp_path, monkeypatch):
         if "bad" in url:
             bad_calls.append(url)
             return FakeResponse(500, b"nope")
-        return FakeResponse(200, b"IMG")
+        return FakeResponse(200, b"\xff\xd8\xff\xe0IMG")
 
     monkeypatch.setattr(lj_archiver.requests, "get", fake_get)
 
@@ -123,7 +123,7 @@ def test_http_500_retried_then_retryable_failed(tmp_path, monkeypatch):
     assert len(bad_calls) == lj_archiver.MAX_RETRIES
     images_dir = md_post_dir / "images"
     assert not (images_dir / f"{DATE}-1.jpg").exists()
-    assert (images_dir / f"{DATE}-2.jpg").read_bytes() == b"IMG"
+    assert (images_dir / f"{DATE}-2.jpg").read_bytes() == b"\xff\xd8\xff\xe0IMG"
     imgs = soup.find_all("img")
     # Failed image keeps its original src (gap stays visible).
     assert imgs[0]["src"] == "https://example.com/bad.jpg"
@@ -162,7 +162,7 @@ def test_http_503_then_200_retried(tmp_path, monkeypatch):
         attempts["n"] += 1
         if attempts["n"] == 1:
             return FakeResponse(503, b"busy")
-        return FakeResponse(200, b"IMG")
+        return FakeResponse(200, b"\xff\xd8\xff\xe0IMG")
 
     monkeypatch.setattr(lj_archiver.requests, "get", fake_get)
     soup = _soup('<div><img src="https://example.com/a.jpg"></div>')
@@ -188,7 +188,7 @@ def test_retry_after_header_honored(tmp_path, monkeypatch):
         attempts["n"] += 1
         if attempts["n"] == 1:
             return FakeResponse(429, b"", headers={"Retry-After": "7"})
-        return FakeResponse(200, b"IMG")
+        return FakeResponse(200, b"\xff\xd8\xff\xe0IMG")
 
     monkeypatch.setattr(lj_archiver.requests, "get", fake_get)
     soup = _soup('<div><img src="https://example.com/a.jpg"></div>')
@@ -221,7 +221,7 @@ def test_persistent_request_exception_skips_without_propagating(tmp_path, monkey
     def fake_get(url, timeout=None, headers=None, **kwargs):
         if "bad" in url:
             raise requests.RequestException("boom")
-        return FakeResponse(200, b"IMG")
+        return FakeResponse(200, b"\xff\xd8\xff\xe0IMG")
 
     monkeypatch.setattr(lj_archiver.requests, "get", fake_get)
 
@@ -260,7 +260,7 @@ def test_retry_succeeds_after_two_failures(tmp_path, monkeypatch):
         attempts["n"] += 1
         if attempts["n"] <= 2:
             raise requests.RequestException("flaky")
-        return FakeResponse(200, b"IMG")
+        return FakeResponse(200, b"\xff\xd8\xff\xe0IMG")
 
     monkeypatch.setattr(lj_archiver.requests, "get", fake_get)
 
@@ -272,15 +272,15 @@ def test_retry_succeeds_after_two_failures(tmp_path, monkeypatch):
     assert downloaded == 1
     assert attempts["n"] == 3
     assert delays == [1.0, 2.0]
-    assert (md_post_dir / "images" / f"{DATE}-1.jpg").read_bytes() == b"IMG"
+    assert (md_post_dir / "images" / f"{DATE}-1.jpg").read_bytes() == b"\xff\xd8\xff\xe0IMG"
     assert soup.find("img")["src"] == f"./images/{DATE}-1.jpg"
     assert records[0]["status"] == "downloaded"
-    assert records[0]["data"] == b"IMG"
+    assert records[0]["data"] == b"\xff\xd8\xff\xe0IMG"
 
 
 def test_write_files_false_collects_records_without_writing(tmp_path, monkeypatch):
     def fake_get(url, timeout=None, headers=None, **kwargs):
-        return FakeResponse(200, b"IMG")
+        return FakeResponse(200, b"\xff\xd8\xff\xe0IMG")
 
     monkeypatch.setattr(lj_archiver.requests, "get", fake_get)
     soup = _soup('<div><img src="https://example.com/a.jpg"></div>')
@@ -292,7 +292,7 @@ def test_write_files_false_collects_records_without_writing(tmp_path, monkeypatc
     )
 
     assert downloaded == 1
-    assert records[0]["data"] == b"IMG"
+    assert records[0]["data"] == b"\xff\xd8\xff\xe0IMG"
     assert not (md_post_dir / "images" / f"{DATE}-1.jpg").exists()
 
 

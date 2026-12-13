@@ -94,7 +94,7 @@ class FakePage:
 
     async def pdf(self, path=None, **kwargs):
         self.pdf_calls.append(path)
-        Path(path).write_bytes(b"%PDF-fake")
+        Path(path).write_bytes(b"%PDF-1.4\n<</Type /Page>>\n%%EOF")
 
     async def close(self):
         self.closed = True
@@ -176,7 +176,7 @@ def _seed_complete(tmp_path, post, posts, fingerprint):
         }, [])
     paths = _paths_for(tmp_path, post, posts)
     paths["post_pdf_path"].parent.mkdir(parents=True, exist_ok=True)
-    paths["post_pdf_path"].write_bytes(b"%PDF-oldcontent")
+    paths["post_pdf_path"].write_bytes(b"%PDF-1.4\n<</Type /Page>>\n%%EOF")
     paths["post_md_path"].parent.mkdir(parents=True, exist_ok=True)
     paths["post_md_path"].write_text("old-md-content\n", encoding="utf-8")
     (paths["md_post_dir"] / "images").mkdir(parents=True, exist_ok=True)
@@ -319,7 +319,7 @@ def test_refresh_days_changed_regenerated_unchanged_not(
     # no PDF regenerated and files untouched.
     assert _pages_for(state, same["url"])
     assert _pdf_calls_for(state, same["url"]) == 0
-    assert same_paths["post_pdf_path"].read_bytes() == b"%PDF-oldcontent"
+    assert same_paths["post_pdf_path"].read_bytes() == b"%PDF-1.4\n<</Type /Page>>\n%%EOF"
     assert (same_paths["post_pdf_path"].stat().st_mtime_ns
             == same_pdf_mtime)
     assert same_paths["post_md_path"].read_text(
@@ -349,7 +349,7 @@ def test_refresh_unchanged_touches_only(tmp_path, monkeypatch):
 
     assert _run(tmp_path, [post], refresh_posts_days=90) == 0
 
-    assert paths["post_pdf_path"].read_bytes() == b"%PDF-oldcontent"
+    assert paths["post_pdf_path"].read_bytes() == b"%PDF-1.4\n<</Type /Page>>\n%%EOF"
     assert paths["post_pdf_path"].stat().st_mtime_ns == pdf_mtime
     assert paths["post_md_path"].read_text(
         encoding="utf-8") == "old-md-content\n"
@@ -402,7 +402,7 @@ def test_refresh_fetch_failure_keeps_artifacts(tmp_path, monkeypatch):
     # counts by pre-existing completeness: exit stays 0.
     assert _run(tmp_path, [post], refresh_posts_days=90) == 0
 
-    assert paths["post_pdf_path"].read_bytes() == b"%PDF-oldcontent"
+    assert paths["post_pdf_path"].read_bytes() == b"%PDF-1.4\n<</Type /Page>>\n%%EOF"
     assert paths["post_md_path"].read_text(
         encoding="utf-8") == "old-md-content\n"
     db = _db_post(tmp_path, post)
@@ -429,7 +429,7 @@ def test_refresh_404_marks_source_unavailable(tmp_path, monkeypatch):
 
     assert _run(tmp_path, [post], refresh_posts_days=90) == 0
 
-    assert paths["post_pdf_path"].read_bytes() == b"%PDF-oldcontent"
+    assert paths["post_pdf_path"].read_bytes() == b"%PDF-1.4\n<</Type /Page>>\n%%EOF"
     db = _db_post(tmp_path, post)
     assert db["fingerprint"] == fp
     assert db["source_status"] == "unavailable"

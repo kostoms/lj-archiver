@@ -47,7 +47,7 @@ class FakePage:
             raise RuntimeError("pdf failed")
         if path:
             from pathlib import Path
-            Path(path).write_bytes(b"%PDF-fake-recovered")
+            Path(path).write_bytes(b"%PDF-1.4\n<</Type /Page>>\n%%EOF")
 
     async def close(self):
         self.closed = True
@@ -296,7 +296,7 @@ def test_schema_v1_migration_adds_columns_and_version2(tmp_path):
 
 
 def test_md_only_archive_post_records_image_ledger(tmp_path, monkeypatch):
-    _fetch_stub(monkeypatch, [], data=b"IMG-BYTES")
+    _fetch_stub(monkeypatch, [], data=b"\xff\xd8\xff\xe0IMG-BYTES")
 
     class Ctx:
         def __init__(self):
@@ -560,7 +560,7 @@ def test_recovery_deleted_archived_post_not_reopened(tmp_path, monkeypatch):
     pdfa = tmp_path / "pdfa" / "2024" / f"{base}.pdf"
     for path in (pdf, pdfa):
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(b"%PDF-complete")
+        path.write_bytes(b"%PDF-1.4\n<</Type /Page>>\n%%EOF")
     md_path = tmp_path / "md" / "2024" / f"{base}.md"
     md_path.parent.mkdir(parents=True, exist_ok=True)
     md_path.write_text("complete md\n", encoding="utf-8")
@@ -577,7 +577,7 @@ def test_recovery_deleted_archived_post_not_reopened(tmp_path, monkeypatch):
     assert code == 0
     assert holder.all_gotos() == []
     assert calls == []
-    assert pdf.read_bytes() == b"%PDF-complete"
+    assert pdf.read_bytes() == b"%PDF-1.4\n<</Type /Page>>\n%%EOF"
     assert md_path.read_text(encoding="utf-8") == "complete md\n"
     with lj_archiver.YearEpubStore(
             tmp_path, 2024, create=False) as store:

@@ -50,7 +50,7 @@ class FakePage:
         self.pdf_calls.append(path)
         if self._pdf_raises:
             raise RuntimeError("pdf failed")
-        Path(path).write_bytes(b"%PDF-fake")
+        Path(path).write_bytes(b"%PDF-1.4\n<</Type /Page>>\n%%EOF")
 
     async def close(self):
         self.closed = True
@@ -98,7 +98,7 @@ def run_archive(context, checkpoint, base_dir, post_info=None, **flags):
     )
 
 
-async def _embed_stub(soup, md_post_dir, date_str, write_files=True):
+async def _embed_stub(soup, md_post_dir, date_str, write_files=True, post_url=""):
     # Mimic the real embed: it creates <md_post_dir>/images when writing.
     if write_files:
         (Path(md_post_dir) / "images").mkdir(parents=True, exist_ok=True)
@@ -108,7 +108,7 @@ async def _embed_stub(soup, md_post_dir, date_str, write_files=True):
 def _good_converter(pdf_path, pdfa_dir):
     pdfa_dir.mkdir(parents=True, exist_ok=True)
     out = pdfa_dir / pdf_path.name
-    out.write_bytes(b"%PDF-1.4 fake-pdfa")
+    out.write_bytes(b"%PDF-1.7\n<</Type /Page>>\n%%EOF")
     return out
 
 
@@ -225,7 +225,7 @@ def _create_all_files(tmp_path):
     warc = tmp_path / "warc" / "2020" / f"{BASE}.warc"
     for p in (pdf, pdfa):
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_bytes(b"%PDF-1.4 fake")
+        p.write_bytes(b"%PDF-1.4\n<</Type /Page>>\n%%EOF")
     md.parent.mkdir(parents=True, exist_ok=True)
     md.write_bytes(b"fake")
     lj_archiver.write_warc(warc, URL, "<html><body>x</body></html>",
@@ -262,7 +262,7 @@ def test_read_only_pdf_done_but_file_missing_returns_false(tmp_path, monkeypatch
     # Same checkpoint state with the file present -> True.
     pdf = tmp_path / "pdf" / "2020" / f"{BASE}.pdf"
     pdf.parent.mkdir(parents=True, exist_ok=True)
-    pdf.write_bytes(b"%PDF-fake")
+    pdf.write_bytes(b"%PDF-1.4\n<</Type /Page>>\n%%EOF")
     assert _fully(run_archive(FakeContext(), cp, tmp_path, pdf=True, read_only=True))
 
 
@@ -287,7 +287,7 @@ def test_warc_regenerated_when_file_missing_despite_done(tmp_path, monkeypatch):
 def test_md_reembedded_when_md_file_missing_despite_done(tmp_path, monkeypatch):
     calls = {"n": 0}
 
-    async def counting_embed(soup, md_post_dir, date_str, write_files=True):
+    async def counting_embed(soup, md_post_dir, date_str, write_files=True, post_url=""):
         calls["n"] += 1
         if write_files:
             (Path(md_post_dir) / "images").mkdir(parents=True, exist_ok=True)
@@ -352,7 +352,7 @@ def test_pdfa_retried_when_pdf_already_done(tmp_path, monkeypatch):
     cp["pdf_done"] = [URL]
     pdf_path = tmp_path / "pdf" / "2020" / f"{BASE}.pdf"
     pdf_path.parent.mkdir(parents=True, exist_ok=True)
-    pdf_path.write_bytes(b"%PDF-fake")
+    pdf_path.write_bytes(b"%PDF-1.4\n<</Type /Page>>\n%%EOF")
 
     ctx = FakeContext()
     assert _fully(run_archive(ctx, cp, tmp_path, pdf=True, pdfa=True))
@@ -384,7 +384,7 @@ def test_pdfa_without_pdf_generates_pdf_and_converts(tmp_path, monkeypatch):
 def test_md_rerun_does_not_reembed_images(tmp_path, monkeypatch):
     calls = {"n": 0}
 
-    async def counting_embed(soup, md_post_dir, date_str, write_files=True):
+    async def counting_embed(soup, md_post_dir, date_str, write_files=True, post_url=""):
         calls["n"] += 1
         if write_files:
             (Path(md_post_dir) / "images").mkdir(parents=True, exist_ok=True)
@@ -405,7 +405,7 @@ def test_md_rerun_does_not_reembed_images(tmp_path, monkeypatch):
 def test_epub_rerun_does_not_reembed_images(tmp_path, monkeypatch):
     calls = {"n": 0}
 
-    async def counting_embed(soup, md_post_dir, date_str, write_files=True):
+    async def counting_embed(soup, md_post_dir, date_str, write_files=True, post_url=""):
         calls["n"] += 1
         if write_files:
             (Path(md_post_dir) / "images").mkdir(parents=True, exist_ok=True)
@@ -423,7 +423,7 @@ def test_epub_rerun_does_not_reembed_images(tmp_path, monkeypatch):
 
 class _FakeImgResponse:
     status_code = 200
-    content = b"IMG-BYTES"
+    content = b"\xff\xd8\xff\xe0IMG-BYTES"
     headers = {}
 
     def iter_content(self, chunk_size=65536):
@@ -606,7 +606,7 @@ def _create_legacy_files(tmp_path):
     img = tmp_path / "md" / "2020" / LEGACY_BASE / "images" / "pic.jpg"
     for p in (pdf, warc, md, img):
         p.parent.mkdir(parents=True, exist_ok=True)
-    pdf.write_bytes(b"%PDF-old")
+    pdf.write_bytes(b"%PDF-1.4\n<</Type /Page>>\n%%EOF")
     lj_archiver.write_warc(warc, URL, "<html><body>x</body></html>", "2020-01-01T10:00:00Z")
     md.write_text(f"![x](./{LEGACY_BASE}/images/pic.jpg)\n", encoding="utf-8")
     img.write_bytes(b"img")
@@ -615,7 +615,7 @@ def _create_legacy_files(tmp_path):
 def test_legacy_files_are_renamed_not_regenerated(tmp_path, monkeypatch):
     calls = {"n": 0}
 
-    async def counting_embed(soup, md_post_dir, date_str, write_files=True):
+    async def counting_embed(soup, md_post_dir, date_str, write_files=True, post_url=""):
         calls["n"] += 1
         if write_files:
             (Path(md_post_dir) / "images").mkdir(parents=True, exist_ok=True)
@@ -636,7 +636,7 @@ def test_legacy_files_are_renamed_not_regenerated(tmp_path, monkeypatch):
     assert calls["n"] == 0
     new_pdf = tmp_path / "pdf" / "2020" / f"{BASE}.pdf"
     new_md = tmp_path / "md" / "2020" / f"{BASE}.md"
-    assert new_pdf.read_bytes() == b"%PDF-old"
+    assert new_pdf.read_bytes() == b"%PDF-1.4\n<</Type /Page>>\n%%EOF"
     _assert_warc_ok(tmp_path / "warc" / "2020" / f"{BASE}.warc")
     assert not (tmp_path / "pdf" / "2020" / f"{LEGACY_BASE}.pdf").exists()
     assert not (tmp_path / "md" / "2020" / f"{LEGACY_BASE}.md").exists()
@@ -671,7 +671,7 @@ def test_past_collision_second_post_regenerates(tmp_path, monkeypatch):
               "date": "2020-01-01", "time": "10:00", "title": "T"}
     legacy_pdf = tmp_path / "pdf" / "2020" / f"{LEGACY_BASE}.pdf"
     legacy_pdf.parent.mkdir(parents=True, exist_ok=True)
-    legacy_pdf.write_bytes(b"%PDF-shared")
+    legacy_pdf.write_bytes(b"%PDF-1.4\n<</Type /Page>>\n%%EOF")
     cp = lj_archiver._empty_checkpoint()
     cp["posts"] = [dict(info_a), dict(info_b)]
     cp["pdf_done"] = [info_a["url"], info_b["url"]]
@@ -681,7 +681,7 @@ def test_past_collision_second_post_regenerates(tmp_path, monkeypatch):
     assert ctx_a.pages == []  # renamed, not regenerated
     base_a = lj_archiver.post_filename_base(
         info_a["url"], "2020-01-01", "10:00", "T", posts=cp["posts"])
-    assert (tmp_path / "pdf" / "2020" / f"{base_a}.pdf").read_bytes() == b"%PDF-shared"
+    assert (tmp_path / "pdf" / "2020" / f"{base_a}.pdf").read_bytes() == b"%PDF-1.4\n<</Type /Page>>\n%%EOF"
 
     ctx_b = FakeContext()
     assert _fully(run_archive(ctx_b, cp, tmp_path, info_b, pdf=True))
@@ -692,7 +692,7 @@ def test_new_file_wins_over_legacy_when_both_exist(tmp_path, monkeypatch):
     monkeypatch.setattr(lj_archiver, "embed_images_and_save", _embed_stub)
     new_pdf = tmp_path / "pdf" / "2020" / f"{BASE}.pdf"
     legacy_pdf = tmp_path / "pdf" / "2020" / f"{LEGACY_BASE}.pdf"
-    for p, data in ((new_pdf, b"%PDF-new"), (legacy_pdf, b"%PDF-legacy")):
+    for p, data in ((new_pdf, b"%PDF-1.4\n<</Type /Page>>\n%%EOF"), (legacy_pdf, b"%PDF-1.7\n<</Type /Page>>\n%%EOF")):
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes(data)
     cp = lj_archiver._empty_checkpoint()
@@ -701,8 +701,8 @@ def test_new_file_wins_over_legacy_when_both_exist(tmp_path, monkeypatch):
 
     assert _fully(run_archive(ctx, cp, tmp_path, pdf=True))
     assert ctx.pages == []
-    assert new_pdf.read_bytes() == b"%PDF-new"
-    assert legacy_pdf.read_bytes() == b"%PDF-legacy"  # left untouched
+    assert new_pdf.read_bytes() == b"%PDF-1.4\n<</Type /Page>>\n%%EOF"
+    assert legacy_pdf.read_bytes() == b"%PDF-1.7\n<</Type /Page>>\n%%EOF"  # left untouched
 
 
 # --- Task 3: structured per-format outcomes --------------------------------

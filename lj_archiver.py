@@ -50,6 +50,7 @@ import logging
 import mimetypes
 import os
 import re
+import shutil
 import socket
 import ssl
 import sqlite3
@@ -702,6 +703,26 @@ def _parse_retry_after(value) -> float | None:
     return min(max(delta, 0.0), RETRY_AFTER_CAP_SECONDS)
 
 
+def _declared_content_type(headers):
+    """Content-Type response header (any casing), or None."""
+    if headers is None:
+        return None
+    getter = getattr(headers, "get", None)
+    if callable(getter):
+        for name in ("Content-Type", "content-type", "CONTENT-TYPE"):
+            try:
+                value = getter(name)
+            except Exception:
+                value = None
+            if value:
+                return value
+    if isinstance(headers, dict):
+        for key, value in headers.items():
+            if str(key).lower() == "content-type" and value:
+                return value
+    return None
+
+
 async def _fetch_image(src: str) -> dict:
     """Download one image applying the retry policy (assignment §9).
 
@@ -736,7 +757,8 @@ async def _fetch_image(src: str) -> dict:
                     "error": str(e), "attempts": attempt + 1}
         if status == 200:
             return {"data": data, "status": "downloaded",
-                    "error": "", "attempts": attempt + 1}
+                    "error": "", "attempts": attempt + 1,
+                    "declared_mime": _declared_content_type(resp_headers)}
         retryable = status in RETRYABLE_HTTP_STATUSES or status >= 500
         if retryable and attempt < MAX_RETRIES - 1:
             retry_after = _parse_retry_after(
@@ -769,8 +791,18 @@ async def _fetch_image(src: str) -> dict:
             "error": "retries exhausted", "attempts": MAX_RETRIES}
 
 
-async def embed_images_and_save(soup: BeautifulSoup, md_post_dir: Path, date_str: str, write_files: bool = True) -> tuple[int, list[dict]]:
+async def embed_images_and_save(soup: BeautifulSoup, md_post_dir: Path,
+                              date_str: str, write_files: bool = True,
+                              post_url: str = "") -> tuple[int, list[dict]]:
     """Download images for a post and rewrite img srcs locally.
+
+    Source candidate per <img> (see _image_candidate_url): srcset
+    (picture <source> first, then img srcset; widest width descriptor,
+    else largest density, else first) takes priority over src, then
+    data-src, then data-original. Relative candidates are resolved
+    against post_url. Downloaded bytes must pass content validation
+    (_validate_image_content) before they are written or returned as
+    a downloaded record for storage.
 
     Returns:
         (downloaded_count, records) where each record is
@@ -793,12 +825,8 @@ async def embed_images_and_save(soup: BeautifulSoup, md_post_dir: Path, date_str
     records: list[dict] = []
 
     for idx, img_tag in enumerate(soup.find_all("img"), start=1):
-        src = img_tag.get("src")
-        if not src:
-            continue
-        if src.startswith("//"):
-            src = "https:" + src
-        if not src.startswith("http"):
+        src = _image_candidate_url(img_tag, post_url)
+        if not src or not src.startswith("http"):
             continue
 
         ext = Path(urlparse(src).path).suffix or ".jpg"
@@ -813,14 +841,28 @@ async def embed_images_and_save(soup: BeautifulSoup, md_post_dir: Path, date_str
         try:
             outcome = await _fetch_image(src)
             record.update(outcome)
+            if record.get("status") == "downloaded":
+                declared = (outcome.get("declared_mime")
+                            or outcome.get("mime_type"))
+                ok, mime, verdict = _validate_image_content(
+                    outcome.get("data"), declared)
+                if not ok:
+                    logger.warning(
+                        f"Invalid image content from {src}: {verdict}")
+                    record["status"] = "retryable_failed"
+                    record["data"] = None
+                    record["error"] = "invalid image content"
+                else:
+                    record["mime_type"] = mime
             kind, nxt = _image_kind_and_retry(
                 record["status"], record["error"], record["attempts"])
             record["kind"] = kind
             record["next_retry_at"] = nxt
             records.append(record)
-            if outcome["status"] == "downloaded":
+            if record["status"] == "downloaded":
                 if write_files:
-                    (images_dir / local_name).write_bytes(outcome["data"])
+                    _atomic_write_bytes(images_dir / local_name,
+                                        record["data"])
                 img_tag['src'] = f"./images/{local_name}"
                 downloaded += 1
                 logger.debug(f"Downloaded image: {local_name}")
@@ -837,35 +879,80 @@ async def embed_images_and_save(soup: BeautifulSoup, md_post_dir: Path, date_str
 
     return downloaded, records
 
+def validate_pdfa_file(path) -> bool:
+    """PDF/A completeness (Ruling 6): structural PDF shape, plus a
+    veraPDF pass when veraPDF is on PATH (absent -> structural only;
+    full compliance is then not guaranteed)."""
+    path = Path(path)
+    if not _pdf_file_present(path):
+        return False
+    if shutil.which("verapdf") is None:
+        return True
+    try:
+        result = subprocess.run(
+            ["verapdf", "--format", "text", str(path)],
+            capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        logger.error(f"veraPDF validation failed for {path}: {e}")
+        return False
+    return getattr(result, "returncode", None) == 0
+
+
 def convert_pdf_to_pdfa(pdf_path: Path, pdfa_dir: Path) -> Optional[Path]:
     """Convert PDF to PDF/A format using Ghostscript.
-    
-    Returns:
-        Path to PDF/A file or None if conversion failed.
+
+    Returns the PDF/A path only when Ghostscript exits 0 within the
+    LJ_GS_TIMEOUT budget (default 300s) AND the output passes
+    validate_pdfa_file; gs missing / failure / invalid output -> None
+    (partial output removed).
     """
     pdfa_dir.mkdir(parents=True, exist_ok=True)
     pdfa_path = pdfa_dir / pdf_path.name
     gs_executable = "gs" if os.name != "nt" else "gswin64c"
-    
+    if shutil.which(gs_executable) is None:
+        logger.error("Ghostscript not found. PDF/A conversion "
+                     "skipped. Install from "
+                     "https://www.ghostscript.com/")
+        return None
     try:
-        subprocess.run([
+        timeout = int(os.environ.get("LJ_GS_TIMEOUT", "300"))
+    except (TypeError, ValueError):
+        timeout = 300
+    try:
+        result = subprocess.run([
             gs_executable,
-            "-dPDFA",
+            "-dPDFA=2",
             "-dBATCH",
             "-dNOPAUSE",
             "-dQUIET",
+            "-sColorConversionStrategy=RGB",
+            "-dPDFACompatibilityPolicy=1",
             "-sDEVICE=pdfwrite",
             f"-sOutputFile={pdfa_path}",
             str(pdf_path)
-        ], check=True, capture_output=True, text=True)
-        logger.info(f"Converted to PDF/A: {pdfa_path.name}")
-        return pdfa_path
+        ], capture_output=True, text=True, timeout=timeout)
     except FileNotFoundError:
-        logger.error("Ghostscript not found. PDF/A conversion skipped. Install from https://www.ghostscript.com/")
+        logger.error("Ghostscript not found. PDF/A conversion "
+                     "skipped. Install from "
+                     "https://www.ghostscript.com/")
         return None
-    except subprocess.CalledProcessError as e:
-        logger.error(f"PDF/A conversion failed: {e.stderr}")
+    except subprocess.TimeoutExpired as e:
+        logger.error(f"PDF/A conversion timed out after {timeout}s: {e}")
+        pdfa_path.unlink(missing_ok=True)
         return None
+    if getattr(result, "returncode", 1) != 0:
+        logger.error(
+            f"PDF/A conversion failed: "
+            f"{getattr(result, 'stderr', '') or ''}")
+        pdfa_path.unlink(missing_ok=True)
+        return None
+    if not validate_pdfa_file(pdfa_path):
+        logger.error(
+            f"PDF/A output failed validation: {pdfa_path.name}")
+        pdfa_path.unlink(missing_ok=True)
+        return None
+    logger.info(f"Converted to PDF/A: {pdfa_path.name}")
+    return pdfa_path
 
 def _utc_now_iso() -> str:
     """Current UTC time as an ISO-8601 `...Z` string (WARC-Date capture time).
@@ -875,10 +962,19 @@ def _utc_now_iso() -> str:
     """
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
+def _warc_digest_value(block: bytes) -> str:
+    """WARC digest header value: sha1:<base32(sha1(block))>."""
+    digest = hashlib.sha1(block).digest()
+    return "sha1:" + base64.b32encode(digest).decode("ascii")
+
+
 def write_warc(path: Path, url: str, html: str, date_iso: str) -> None:
     """Write a minimal valid WARC 1.0 file: a warcinfo record plus a response
     record wrapping the HTML in a minimal HTTP/1.1 response. All
-    Content-Length values are byte lengths of the UTF-8 encoded bodies."""
+    Content-Length values are byte lengths of the UTF-8 encoded bodies.
+    Each record carries a WARC-Block-Digest over its block bytes; the
+    response record also carries a WARC-Payload-Digest over the HTTP
+    body (the HTML bytes)."""
     warcinfo_body = b"software: lj-archiver\r\n"
     warcinfo_header = (
         "WARC/1.0\r\n"
@@ -886,6 +982,7 @@ def write_warc(path: Path, url: str, html: str, date_iso: str) -> None:
         f"WARC-Date: {date_iso}\r\n"
         f"WARC-Record-ID: <urn:uuid:{uuid.uuid4()}>\r\n"
         "Content-Type: application/warc-fields\r\n"
+        f"WARC-Block-Digest: {_warc_digest_value(warcinfo_body)}\r\n"
         f"Content-Length: {len(warcinfo_body)}\r\n"
         "\r\n"
     ).encode("utf-8")
@@ -906,6 +1003,8 @@ def write_warc(path: Path, url: str, html: str, date_iso: str) -> None:
         f"WARC-Date: {date_iso}\r\n"
         f"WARC-Record-ID: <urn:uuid:{uuid.uuid4()}>\r\n"
         "Content-Type: application/http;msgtype=response\r\n"
+        f"WARC-Block-Digest: {_warc_digest_value(http_block)}\r\n"
+        f"WARC-Payload-Digest: {_warc_digest_value(html_bytes)}\r\n"
         f"Content-Length: {len(http_block)}\r\n"
         "\r\n"
     ).encode("utf-8")
@@ -1013,6 +1112,102 @@ def _image_ext(local_name: str, mime_type: str) -> str:
     return ".bin"
 
 
+_IMAGE_MIME_BY_EXT = {
+    ".jpg": "image/jpeg", ".png": "image/png", ".gif": "image/gif",
+    ".webp": "image/webp", ".bmp": "image/bmp",
+}
+_IMAGE_EXTS_BY_MIME = {
+    "image/jpeg": {".jpg"}, "image/jpg": {".jpg"},
+    "image/png": {".png"}, "image/gif": {".gif"},
+    "image/webp": {".webp"}, "image/bmp": {".bmp"},
+    "image/x-bmp": {".bmp"},
+}
+
+
+def _validate_image_content(data, declared_mime=None):
+    """(ok, canonical_mime, error) for downloaded image bytes.
+
+    HTML error pages (leading '<' after whitespace) and bytes with
+    no recognized image signature are rejected; a declared
+    Content-Type, when present, must agree in family with the
+    sniffed signature.
+    """
+    if not data:
+        return (False, None, "empty image content")
+    if data.lstrip()[:1] == b"<":
+        return (False, None, "HTML payload, not an image")
+    ext = _sniff_image_ext(data)
+    if ext is None:
+        return (False, None, "unrecognized image signature")
+    mime = _IMAGE_MIME_BY_EXT[ext]
+    if declared_mime:
+        declared = str(declared_mime).split(";")[0].strip().lower()
+        if declared:
+            allowed = _IMAGE_EXTS_BY_MIME.get(declared)
+            if allowed is None or ext not in allowed:
+                return (False, None,
+                        f"declared mime {declared} does not match "
+                        f"sniffed {mime}")
+    return (True, mime, "")
+
+
+def _pick_srcset_candidate(srcset):
+    """Best URL from a srcset: largest width descriptor, else
+    largest density descriptor, else the first candidate."""
+    entries = []
+    for part in str(srcset or "").split(","):
+        tokens = part.split()
+        if not tokens:
+            continue
+        width = density = None
+        for token in tokens[1:]:
+            if token.endswith("w") and token[:-1].isdigit():
+                width = int(token[:-1])
+            elif token.endswith("x"):
+                try:
+                    density = float(token[:-1])
+                except ValueError:
+                    pass
+        entries.append((tokens[0], width, density))
+    if not entries:
+        return None
+    widths = [e for e in entries if e[1] is not None]
+    if widths:
+        return max(widths, key=lambda e: e[1])[0]
+    densities = [e for e in entries if e[2] is not None]
+    if densities:
+        return max(densities, key=lambda e: e[2])[0]
+    return entries[0][0]
+
+
+def _resolve_image_url(candidate, post_url=""):
+    resolved = urljoin(post_url, candidate.strip()) if post_url \
+        else candidate.strip()
+    if resolved.startswith("//"):
+        resolved = "https:" + resolved
+    return resolved
+
+
+def _image_candidate_url(img_tag, post_url=""):
+    """Source URL for one <img>: srcset (picture <source> first, then
+    img srcset) > src > data-src > data-original, resolved against
+    post_url when given."""
+    parent = getattr(img_tag, "parent", None)
+    if getattr(parent, "name", None) == "picture":
+        for source in parent.find_all("source"):
+            picked = _pick_srcset_candidate(source.get("srcset"))
+            if picked:
+                return _resolve_image_url(picked, post_url)
+    picked = _pick_srcset_candidate(img_tag.get("srcset"))
+    if picked:
+        return _resolve_image_url(picked, post_url)
+    for attr in ("src", "data-src", "data-original"):
+        value = (img_tag.get(attr) or "").strip()
+        if value:
+            return _resolve_image_url(value, post_url)
+    return None
+
+
 def _sniff_image_ext(data: bytes) -> str | None:
     """Canonical extension from magic bytes (None if unknown).
 
@@ -1049,6 +1244,119 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
         except Exception:
             pass
         raise
+
+
+def _sha256_file(path) -> str:
+    """SHA-256 hex digest of a file's bytes."""
+    hasher = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+def _tmp_artifact_path(path: Path) -> Path:
+    return path.with_name(
+        f".{path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex}")
+
+
+def _fsync_file(path) -> None:
+    """Best-effort flush/fsync of a just-written file."""
+    try:
+        with open(path, "r+b") as f:
+            f.flush()
+            os.fsync(f.fileno())
+    except (OSError, ValueError):
+        pass
+
+
+def _commit_replace(path: Path, tmp: Path, validator) -> str:
+    """Validate tmp, then atomically replace path; return sha256.
+
+    On any failure the tmp file is removed and a previously valid
+    target is left untouched.
+    """
+    try:
+        if validator is not None and not validator(tmp):
+            raise ValueError(f"artifact validation failed: {path}")
+        _fsync_file(tmp)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    try:
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return _sha256_file(path)
+
+
+def commit_artifact(path, write_fn, validator=None) -> str:
+    """Write via a same-directory tmp file, validate, os.replace.
+
+    write_fn(tmp_path) produces the artifact bytes at tmp; the tmp
+    file is fsynced before replacement. Returns the SHA-256 hex of
+    the final file. Validation failure raises ValueError and leaves
+    any previous valid target untouched (tmp removed).
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = _tmp_artifact_path(path)
+    try:
+        write_fn(tmp)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return _commit_replace(path, tmp, validator)
+
+
+async def commit_artifact_async(path, write_fn, validator=None) -> str:
+    """Async commit_artifact: write_fn(tmp) is awaited when it
+    returns an awaitable (e.g. Playwright page.pdf)."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = _tmp_artifact_path(path)
+    try:
+        result = write_fn(tmp)
+        if inspect.isawaitable(result):
+            await result
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return _commit_replace(path, tmp, validator)
+
+
+def validate_pdf_bytes(data: bytes) -> bool:
+    """Structural PDF check: %PDF- header, %%EOF in the last 1024
+    bytes, and at least one page (/Type /Page or /Count >= 1)."""
+    if not data or not data.startswith(b"%PDF-"):
+        return False
+    if b"%%EOF" not in data[-1024:]:
+        return False
+    if re.search(rb"/Type\s*/Page[^s]", data):
+        return True
+    match = re.search(rb"/Count\s+(\d+)", data)
+    return bool(match and int(match.group(1)) >= 1)
+
+
+def _pdf_bytes_present(path) -> bool:
+    """True when the file at path passes validate_pdf_bytes."""
+    try:
+        return validate_pdf_bytes(Path(path).read_bytes())
+    except OSError:
+        return False
 
 
 _UNSET_SENTINEL = object()
@@ -3957,16 +4265,68 @@ def _entry_html_with_comments(entry_html, comments_html) -> str:
             "</section>")
 
 
+def record_artifact(checkpoint, post_id, fmt, sha256,
+                    source_fingerprint=None, generated_at_iso=None):
+    """Record one committed artifact in the checkpoint manifest:
+    checkpoint['artifacts'][post_id][fmt] = {sha256,
+    source_fingerprint, generated_at, valid}. Returns the entry."""
+    if not isinstance(checkpoint.get("artifacts"), dict):
+        checkpoint["artifacts"] = {}
+    per_post = checkpoint["artifacts"].setdefault(str(post_id), {})
+    if not isinstance(per_post, dict):
+        per_post = {}
+        checkpoint["artifacts"][str(post_id)] = per_post
+    entry = {
+        "sha256": sha256,
+        "source_fingerprint": source_fingerprint,
+        "generated_at": generated_at_iso or _utc_now_iso(),
+        "valid": True,
+    }
+    per_post[str(fmt)] = entry
+    return entry
+
+
+def _manifest_entry(manifest, fmt):
+    if not isinstance(manifest, dict):
+        return None
+    entry = manifest.get(fmt)
+    return entry if isinstance(entry, dict) else None
+
+
+def _manifest_matches(manifest, fmt, candidate_paths) -> bool:
+    """True when no manifest hash is recorded for fmt, or the first
+    existing candidate file hashes to the recorded sha256. A present
+    file whose hash differs counts as missing (tampered/stale)."""
+    entry = _manifest_entry(manifest, fmt)
+    if entry is None:
+        return True
+    expected = entry.get("sha256")
+    if not expected:
+        return True
+    for candidate in candidate_paths:
+        candidate = Path(candidate)
+        try:
+            if candidate.is_file():
+                return _sha256_file(candidate) == expected
+        except OSError:
+            return False
+    return True
+
+
 def assess_post_outputs(base_dir, post_info, checkpoint, *, pdf, md, epub,
-                        warc, pdfa) -> dict:
+                        warc, pdfa, manifest=None) -> dict:
     """Local preflight: which requested formats are already complete.
 
     Purely local — no browser, no writes. A format counts complete
-    only when its artifact(s) exist on disk with non-zero size (MD
-    also needs its images/ dir); a checkpoint listing alone never
-    suffices. Legacy-named files count too (read-only never renames;
-    normal mode renames before assessing). Returns {format: bool}
-    for requested formats only, in canonical order.
+    only when its artifact(s) exist on disk and pass structural
+    validation (MD also needs its images/ dir; PDF/PDF-A must pass
+    validate_pdf_bytes); a checkpoint listing alone never suffices.
+    When a manifest entry (checkpoint['artifacts'][post_id]) is
+    passed and the present file's SHA-256 differs from the recorded
+    hash, the format counts as missing. Legacy-named files count
+    too (read-only never renames; normal mode renames before
+    assessing). Returns {format: bool} for requested formats only,
+    in canonical order.
     """
     base_dir = Path(base_dir)
     url = str(post_info.get("url") or "")
@@ -3974,22 +4334,38 @@ def assess_post_outputs(base_dir, post_info, checkpoint, *, pdf, md, epub,
     paths = _post_paths(base_dir, post_info, checkpoint)
     result = {}
     if pdf:
-        result["pdf"] = (_pdf_file_present(paths["post_pdf_path"])
-                         or _pdf_file_present(paths["legacy_pdf_path"]))
+        result["pdf"] = bool(
+            (_pdf_bytes_present(paths["post_pdf_path"])
+             or _pdf_bytes_present(paths["legacy_pdf_path"]))
+            and _manifest_matches(
+                manifest, "pdf",
+                (paths["post_pdf_path"], paths["legacy_pdf_path"])))
     if pdfa:
-        result["pdfa"] = (_pdf_file_present(paths["pdfa_path"])
-                          or _pdf_file_present(paths["legacy_pdfa_path"]))
+        result["pdfa"] = bool(
+            (_pdf_bytes_present(paths["pdfa_path"])
+             or _pdf_bytes_present(paths["legacy_pdfa_path"]))
+            and _manifest_matches(
+                manifest, "pdfa",
+                (paths["pdfa_path"], paths["legacy_pdfa_path"])))
     if md:
         new_ok = (_file_present(paths["post_md_path"])
                   and (paths["md_post_dir"] / "images").is_dir())
         legacy_ok = (_file_present(paths["legacy_md_path"])
                      and (paths["legacy_md_dir"] / "images").is_dir())
-        result["md"] = bool(new_ok or legacy_ok)
+        result["md"] = bool(
+            (new_ok or legacy_ok)
+            and _manifest_matches(
+                manifest, "md",
+                (paths["post_md_path"], paths["legacy_md_path"])))
     if epub:
         result["epub"] = epub_entry_complete(base_dir, post_info)
     if warc:
-        result["warc"] = (_warc_file_present(paths["warc_path"])
-                          or _warc_file_present(paths["legacy_warc_path"]))
+        result["warc"] = bool(
+            (_warc_file_present(paths["warc_path"])
+             or _warc_file_present(paths["legacy_warc_path"]))
+            and _manifest_matches(
+                manifest, "warc",
+                (paths["warc_path"], paths["legacy_warc_path"])))
     return result
 
 
@@ -4147,9 +4523,34 @@ async def archive_post(
         )
 
     def _assess():
+        pid = post_identity_key(post_info)
+        artifacts = checkpoint.get("artifacts")
+        manifest = artifacts.get(pid) \
+            if isinstance(artifacts, dict) else None
         return assess_post_outputs(
             base_dir, post_info, checkpoint,
-            pdf=pdf, md=md, epub=epub, warc=warc, pdfa=pdfa)
+            pdf=pdf, md=md, epub=epub, warc=warc, pdfa=pdfa,
+            manifest=manifest)
+
+    def _db_fingerprint():
+        """Stored yearly-DB fingerprint for this post, or None."""
+        try:
+            if not epub_db_path(base_dir, int(year)).exists():
+                return None
+            pid_epub = epub_entry_id(url, stored_title, epub_date)
+            with YearEpubStore(base_dir, int(year),
+                               create=False) as _store:
+                return _store.get_post_fingerprint(pid_epub)
+        except Exception as e:
+            logger.debug(f"DB fingerprint lookup failed: {e}")
+            return None
+
+    def _record_manifest(fmt, sha):
+        fingerprint = capture_fingerprint
+        if fingerprint is None:
+            fingerprint = _db_fingerprint()
+        record_artifact(checkpoint, post_identity_key(post_info), fmt,
+                        sha, fingerprint, _utc_now_iso())
 
     def _finish():
         final = _assess()
@@ -4230,6 +4631,7 @@ async def archive_post(
             try:
                 pdfa_result = convert_pdf_to_pdfa(post_pdf_path, pdfa_dir)
                 if pdfa_result is not None:
+                    _record_manifest("pdfa", _sha256_file(pdfa_result))
                     add_unique(checkpoint, "pdfa_done", url)
                     created_this_run.add("pdfa")
             except Exception as e:
@@ -4461,8 +4863,15 @@ async def archive_post(
         ) or (refresh_post and refresh_status == "changed"):
             try:
                 pdf_dir.mkdir(parents=True, exist_ok=True)
-                await page.pdf(path=str(post_pdf_path), format="A4", print_background=True)
+
+                async def _write_pdf(tmp):
+                    await page.pdf(path=str(tmp), format="A4",
+                                   print_background=True)
+
+                pdf_sha = await commit_artifact_async(
+                    post_pdf_path, _write_pdf, _pdf_bytes_present)
                 logger.info(f"Saved PDF: {post_pdf_path.name}")
+                _record_manifest("pdf", pdf_sha)
                 add_unique(checkpoint, "pdf_done", url)
                 if pdf:
                     created_this_run.add("pdf")
@@ -4477,6 +4886,8 @@ async def archive_post(
                 try:
                     pdfa_result = convert_pdf_to_pdfa(post_pdf_path, pdfa_dir)
                     if pdfa_result is not None:
+                        _record_manifest(
+                            "pdfa", _sha256_file(pdfa_result))
                         add_unique(checkpoint, "pdfa_done", url)
                         created_this_run.add("pdfa")
                 except Exception as e:
@@ -4499,7 +4910,9 @@ async def archive_post(
         need_images = need_md or need_epub
         if need_images:
             try:
-                img_count, image_records = await embed_images_and_save(entry_div, md_post_dir, date_str, write_files=need_md)
+                img_count, image_records = await embed_images_and_save(
+                    entry_div, md_post_dir, date_str,
+                    write_files=need_md, post_url=url)
                 # Image ledger: every fetched image is recorded in
                 # the yearly DB for the formats it was fetched for
                 # (Ruling 7), so later recovery never reopens the post.
@@ -4536,8 +4949,12 @@ async def archive_post(
                         post_id=extract_post_id(url), tags="",
                         security="", comment_count=comment_count)
                     post_md_path.parent.mkdir(parents=True, exist_ok=True)
-                    post_md_path.write_text(
-                        front_matter + md_content, encoding="utf-8")
+                    md_bytes = (front_matter + md_content).encode("utf-8")
+                    md_sha = commit_artifact(
+                        post_md_path,
+                        lambda tmp: Path(tmp).write_bytes(md_bytes),
+                        _file_present)
+                    _record_manifest("md", md_sha)
 
                     logger.info(f"Saved Markdown: {post_md_path.name} ({img_count} images)")
                     add_unique(checkpoint, "md_done", url)
@@ -4578,7 +4995,12 @@ async def archive_post(
         # Save WARC
         if "warc" in missing_set:
             try:
-                write_warc(warc_path, url, html, _utc_now_iso())
+                warc_sha = commit_artifact(
+                    warc_path,
+                    lambda tmp: write_warc(
+                        Path(tmp), url, html, _utc_now_iso()),
+                    _warc_file_present)
+                _record_manifest("warc", warc_sha)
                 logger.info(f"Saved WARC: {warc_path.name}")
                 add_unique(checkpoint, "warc_done", url)
                 created_this_run.add("warc")
@@ -4835,31 +5257,39 @@ async def _attempt_local_pdf(browser, base_dir, checkpoint, post_info,
     context = await browser.ensure_context()
     page = await context.new_page()
     try:
+        fingerprint = (full_row or {}).get("fingerprint")
+        identity = post_identity_key(post_info)
         if fmt == "pdfa" and _pdf_file_present(pdf_path):
             converted = convert_pdf_to_pdfa(pdf_path, paths["pdfa_dir"])
-            return converted is not None \
-                and _pdf_file_present(Path(converted))
-        pdf_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = pdf_path.with_name(
-            f".{pdf_path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex}")
-        ok = False
+            if converted is not None \
+                    and _pdf_file_present(Path(converted)):
+                record_artifact(checkpoint, identity, "pdfa",
+                                _sha256_file(converted), fingerprint,
+                                _utc_now_iso())
+                return True
+            return False
+
+        async def _write_tmp(tmp):
+            await _generate_pdf_from_html(
+                page, (full_row or {}).get("html") or "", tmp)
+
         try:
-            ok = await _generate_pdf_from_html(
-                page, (full_row or {}).get("html") or "", tmp_path)
+            pdf_sha = await commit_artifact_async(
+                pdf_path, _write_tmp, _pdf_bytes_present)
         except Exception as e:
             logger.error(f"Local PDF generation failed: {e}")
-            ok = False
-        if ok and _pdf_file_present(tmp_path):
-            os.replace(tmp_path, pdf_path)
-            if fmt == "pdf":
-                return True
-            converted = convert_pdf_to_pdfa(pdf_path, paths["pdfa_dir"])
-            return converted is not None \
-                and _pdf_file_present(Path(converted))
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
+            return False
+        record_artifact(checkpoint, identity, "pdf", pdf_sha,
+                        fingerprint, _utc_now_iso())
+        if fmt == "pdf":
+            return True
+        converted = convert_pdf_to_pdfa(pdf_path, paths["pdfa_dir"])
+        if converted is not None \
+                and _pdf_file_present(Path(converted)):
+            record_artifact(checkpoint, identity, "pdfa",
+                            _sha256_file(converted), fingerprint,
+                            _utc_now_iso())
+            return True
         return False
     finally:
         await page.close()
@@ -5001,7 +5431,12 @@ async def _run_recovery(args, base_dir, checkpoint):
                         complete = assess_post_outputs(
                             base_dir, post_info, checkpoint,
                             pdf=True, md=True, epub=True, warc=True,
-                            pdfa=True)
+                            pdfa=True,
+                            manifest=(checkpoint.get("artifacts") or {})
+                            .get(identity)
+                            if isinstance(
+                                checkpoint.get("artifacts"), dict)
+                            else None)
                         if complete and all(complete.values()):
                             for fmt_key, _rec in fmts:
                                 clear_format_failure(
@@ -5290,9 +5725,17 @@ async def run(args):
     logger.info(f"Date range: {args.start_year} - {args.end_year}")
     logger.info(f"Formats: PDF={args.pdf}, MD={args.md}, EPUB={args.epub}, WARC={args.warc}, PDF/A={args.pdfa}")
     logger.info(f"Read-only mode: {args.read_only}")
-    logger.info(f"Headless mode: {args.headless}")
+    logger.info(f"Headless mode: {getattr(args, 'headless', True)}")
     logger.info("=" * 60)
-    
+
+    if (getattr(args, "pdf", False) or getattr(args, "pdfa", False)) \
+            and not getattr(args, "headless", True):
+        logger.error(
+            "--no-headless cannot be used with PDF/PDF-A (Playwright "
+            "page.pdf requires headless); aborting before browser "
+            "launch. Re-run with --headless (the default).")
+        return 1
+
     if args.epub and not EPUB_AVAILABLE:
         logger.warning("EPUB requested but EbookLib not installed. Install: pip install ebooklib")
     

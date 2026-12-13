@@ -171,7 +171,7 @@ from bs4 import BeautifulSoup
 
 
 class _Resp:
-    def __init__(self, status_code=200, content=b"IMG", headers=None):
+    def __init__(self, status_code=200, content=b"\xff\xd8\xff\xe0IMG", headers=None):
         self.status_code = status_code
         self.content = content
         self.headers = headers or {}
@@ -245,7 +245,7 @@ def test_public_redirect_followed(tmp_path, monkeypatch):
     def fake_get(url, **kw):
         calls.append(url)
         if "final" in url:
-            return _Resp(200, b"IMG")
+            return _Resp(200, b"\xff\xd8\xff\xe0IMG")
         return _Resp(302, b"", {"Location": "https://example.com/final.jpg"})
 
     monkeypatch.setattr(lj_archiver.requests, "get", fake_get)
@@ -253,7 +253,7 @@ def test_public_redirect_followed(tmp_path, monkeypatch):
     downloaded, records = asyncio.run(
         lj_archiver.embed_images_and_save(soup, md_dir, "2024-01-01"))
     assert downloaded == 1
-    assert records[0]["data"] == b"IMG"
+    assert records[0]["data"] == b"\xff\xd8\xff\xe0IMG"
     assert len(calls) == 2
 
 
@@ -415,7 +415,7 @@ def test_image_counters_error_not_double_counted(tmp_path, monkeypatch, capsys):
         store.upsert_post(
             {"url": post20["url"], "title": "t",
              "date": "2020-01-01 10:00", "html": "<p>x</p>"},
-            [_img(1, "a.jpg", b"IMG", url="https://e/a.jpg")])
+            [_img(1, "a.jpg", b"\xff\xd8\xff\xe0IMG", url="https://e/a.jpg")])
 
     real_counters = lj_archiver.YearEpubStore.image_counters
 
@@ -446,7 +446,7 @@ def test_image_counters_error_not_double_counted(tmp_path, monkeypatch, capsys):
 # --- Group E: pinned-IP fetch (direct + pinned-proxy CONNECT) ---------------
 
 class _FakePinnedResp:
-    def __init__(self, status=200, headers=None, chunks=(b"IMG",)):
+    def __init__(self, status=200, headers=None, chunks=(b"\xff\xd8\xff\xe0IMG",)):
         self.status = status
         self.headers = headers or {}
         self._chunks = list(chunks)
@@ -519,11 +519,11 @@ def _embed(soup, md_dir):
 def test_pinned_direct_https_kwargs_and_ip_url(tmp_path, monkeypatch):
     _install_fake_pools(
         monkeypatch,
-        lambda m, u, h: _FakePinnedResp(200, {}, (b"IMG",)))
+        lambda m, u, h: _FakePinnedResp(200, {}, (b"\xff\xd8\xff\xe0IMG",)))
     soup, md_dir = _embed_one(tmp_path)
     downloaded, records = _embed(soup, md_dir)
     assert downloaded == 1
-    assert records[0]["data"] == b"IMG"
+    assert records[0]["data"] == b"\xff\xd8\xff\xe0IMG"
     assert _FakeProxyManager.instances == []
     (pool,) = _FakeHTTPSPool.instances
     assert pool.kwargs["host"] == "93.184.216.34"  # conftest fake DNS
@@ -537,7 +537,7 @@ def test_pinned_direct_https_kwargs_and_ip_url(tmp_path, monkeypatch):
 def test_pinned_dns_rebinding_second_resolution_ignored(tmp_path, monkeypatch):
     _install_fake_pools(
         monkeypatch,
-        lambda m, u, h: _FakePinnedResp(200, {}, (b"IMG",)))
+        lambda m, u, h: _FakePinnedResp(200, {}, (b"\xff\xd8\xff\xe0IMG",)))
     calls = {"n": 0}
 
     def flaky_dns(host, port, *a, **k):
@@ -559,7 +559,7 @@ def test_pinned_proxy_connect_uses_ip_literal(tmp_path, monkeypatch):
     monkeypatch.delenv("no_proxy", raising=False)
     _install_fake_pools(
         monkeypatch,
-        lambda m, u, h: _FakePinnedResp(200, {}, (b"IMG",)))
+        lambda m, u, h: _FakePinnedResp(200, {}, (b"\xff\xd8\xff\xe0IMG",)))
     soup, md_dir = _embed_one(tmp_path)
     downloaded, records = _embed(soup, md_dir)
     assert downloaded == 1
@@ -579,7 +579,7 @@ def test_pinned_direct_mode_ignores_proxy_env(tmp_path, monkeypatch):
     monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:8888")
     _install_fake_pools(
         monkeypatch,
-        lambda m, u, h: _FakePinnedResp(200, {}, (b"IMG",)))
+        lambda m, u, h: _FakePinnedResp(200, {}, (b"\xff\xd8\xff\xe0IMG",)))
     soup, md_dir = _embed_one(tmp_path)
     downloaded, _records = _embed(soup, md_dir)
     assert downloaded == 1
@@ -593,7 +593,7 @@ def test_pinned_no_proxy_bypasses_proxy_to_direct(tmp_path, monkeypatch):
     monkeypatch.delenv("no_proxy", raising=False)
     _install_fake_pools(
         monkeypatch,
-        lambda m, u, h: _FakePinnedResp(200, {}, (b"IMG",)))
+        lambda m, u, h: _FakePinnedResp(200, {}, (b"\xff\xd8\xff\xe0IMG",)))
     soup, md_dir = _embed_one(tmp_path)
     downloaded, _records = _embed(soup, md_dir)
     assert downloaded == 1
@@ -635,7 +635,7 @@ def test_pinned_oversize_blocked(tmp_path, monkeypatch):
 def test_pinned_ipv6_literal_url(tmp_path, monkeypatch):
     _install_fake_pools(
         monkeypatch,
-        lambda m, u, h: _FakePinnedResp(200, {}, (b"IMG",)))
+        lambda m, u, h: _FakePinnedResp(200, {}, (b"\xff\xd8\xff\xe0IMG",)))
     v6 = "2606:2800:220:1:248:1893:25c8:1946"
     monkeypatch.setattr(
         lj_archiver.socket, "getaddrinfo",
@@ -752,7 +752,7 @@ def test_pinned_resp_closed_on_success_error_and_oversize(tmp_path, monkeypatch)
 
     # success path
     _install_fake_pools(monkeypatch, handler_maker(
-        _FakePinnedResp(200, {}, (b"IMG",))))
+        _FakePinnedResp(200, {}, (b"\xff\xd8\xff\xe0IMG",))))
     soup, md_dir = _embed_one(tmp_path)
     downloaded, _r = _embed(soup, md_dir)
     assert downloaded == 1
@@ -784,7 +784,7 @@ def test_pinned_https_proxy_passes_proxy_ssl_context(tmp_path, monkeypatch):
     monkeypatch.delenv("no_proxy", raising=False)
     _install_fake_pools(
         monkeypatch,
-        lambda m, u, h: _FakePinnedResp(200, {}, (b"IMG",)))
+        lambda m, u, h: _FakePinnedResp(200, {}, (b"\xff\xd8\xff\xe0IMG",)))
     soup, md_dir = _embed_one(tmp_path)
     downloaded, _r = _embed(soup, md_dir)
     assert downloaded == 1
