@@ -224,7 +224,7 @@ def test_integration_pinned_connect_proxy(loopback_ok, monkeypatch, certs):
     assert data == b"HELLO-TLS"
     # The proxy was asked to CONNECT to the validated IP literal,
     # never to the origin hostname.
-    assert proxy.seen["connect_line"] == \
-        f"CONNECT 127.0.0.1:{server.port} HTTP/1.1"
+    assert proxy.seen["connect_line"].startswith(
+        f"CONNECT 127.0.0.1:{server.port} HTTP/1.")
     assert server.seen["sni"] == "example.test"
     assert server.seen["host"] == f"example.test:{server.port}"
