@@ -37,6 +37,12 @@ for _key, _value in {
     "LJ_REFRESH_POSTS_DAYS": "0",
     "LJ_REFRESH_POSTS_ALL": "0",
     "LJ_STORAGE_STATE": "",
+    "LJ_STRICT_COMMENTS": "0",
+    # Deterministic PDFA_def.ps search in tests: a nonexistent root
+    # means no search (argv unchanged), regardless of whether the
+    # test machine has /usr/share/ghostscript installed. Tests that
+    # exercise the search set LJ_GS_LIBDIR to a tmp tree themselves.
+    "LJ_GS_LIBDIR": "/nonexistent-lj-test-gs-libdir",
 }.items():
     os.environ[_key] = _value
 

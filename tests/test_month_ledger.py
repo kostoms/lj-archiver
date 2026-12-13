@@ -55,6 +55,7 @@ def test_empty_checkpoint_v2_shape():
         "failed": [],
         "post_failures": {},
         "artifacts": {},
+        "pending_revisions": {},
     }
 
 

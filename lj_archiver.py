@@ -163,15 +163,41 @@ def setup_logging(base_dir: Path, verbose: bool = False,
     return logger
 
 # -------------------- Defaults --------------------
-DEFAULT_BASE_DIR = Path(os.getenv("LJ_ARCHIVE_DIR", "archive"))
-DEFAULT_START_YEAR = int(os.getenv("LJ_START_YEAR", "2000"))
-DEFAULT_END_YEAR = int(os.getenv("LJ_END_YEAR", "2100"))
+def _env_int(name, default):
+    """Module-level int env var: invalid value -> default + warning."""
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        logging.getLogger(__name__).warning(
+            f"Invalid {name}={raw!r}; using default {default}")
+        return default
 
-DEFAULT_PAGE_TIMEOUT = float(os.getenv("LJ_PAGE_TIMEOUT", "30"))
-DEFAULT_PAGE_PAUSE = float(os.getenv("LJ_PAGE_PAUSE", "1.5"))
-DEFAULT_SCROLL_PAUSE = float(os.getenv("LJ_SCROLL_PAUSE", "0.8"))
-DEFAULT_RENDER_PAUSE = float(os.getenv("LJ_RENDER_PAUSE", "2.0"))
-DEFAULT_RATE_LIMIT = float(os.getenv("LJ_RATE_LIMIT", "2.0"))
+
+def _env_float(name, default):
+    """Module-level float env var: invalid value -> default + warning."""
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        logging.getLogger(__name__).warning(
+            f"Invalid {name}={raw!r}; using default {default}")
+        return default
+
+
+DEFAULT_BASE_DIR = Path(os.getenv("LJ_ARCHIVE_DIR", "archive"))
+DEFAULT_START_YEAR = _env_int("LJ_START_YEAR", 2000)
+DEFAULT_END_YEAR = _env_int("LJ_END_YEAR", 2100)
+
+DEFAULT_PAGE_TIMEOUT = _env_float("LJ_PAGE_TIMEOUT", 30)
+DEFAULT_PAGE_PAUSE = _env_float("LJ_PAGE_PAUSE", 1.5)
+DEFAULT_SCROLL_PAUSE = _env_float("LJ_SCROLL_PAUSE", 0.8)
+DEFAULT_RENDER_PAUSE = _env_float("LJ_RENDER_PAUSE", 2.0)
+DEFAULT_RATE_LIMIT = _env_float("LJ_RATE_LIMIT", 2.0)
 
 DEFAULT_ENABLE_PDF = os.getenv("LJ_ENABLE_PDF", "1") == "1"
 DEFAULT_ENABLE_MD = os.getenv("LJ_ENABLE_MD", "1") == "1"
@@ -182,8 +208,8 @@ DEFAULT_READ_ONLY = os.getenv("LJ_READ_ONLY", "0") == "1"
 DEFAULT_HEADLESS = os.getenv("LJ_HEADLESS", "1") == "1"
 DEFAULT_VERBOSE = os.getenv("LJ_VERBOSE", "0") == "1"
 
-MAX_RETRIES = int(os.getenv("LJ_MAX_RETRIES", "3"))
-RETRY_DELAY = float(os.getenv("LJ_RETRY_DELAY", "5.0"))
+MAX_RETRIES = _env_int("LJ_MAX_RETRIES", 3)
+RETRY_DELAY = _env_float("LJ_RETRY_DELAY", 5.0)
 
 CHECKPOINT_FILE = "checkpoint.json"
 BASE_URL = "https://livejournal.com"
@@ -946,6 +972,25 @@ def validate_pdfa_file(path) -> bool:
     return validate_pdfa_level(path) is not None
 
 
+def _find_pdfa_def_ps() -> Optional[Path]:
+    """Best-effort PDFA_def.ps (Ghostscript OutputIntent definition).
+
+    Search roots: colon-separated ``LJ_GS_LIBDIR``, else the default
+    Ghostscript share dirs. Within each root, ``<root>/*/lib/`` is
+    tried before ``<root>/*/`` (sorted, first hit wins). Absent ->
+    None (conversion proceeds exactly as before).
+    """
+    env_roots = [r for r in os.getenv("LJ_GS_LIBDIR", "").split(":") if r]
+    roots = env_roots or ["/usr/share/ghostscript",
+                          "/usr/local/share/ghostscript"]
+    for root in roots:
+        for pattern in ("*/lib/PDFA_def.ps", "*/PDFA_def.ps"):
+            hits = sorted(Path(root).glob(pattern))
+            if hits:
+                return hits[0]
+    return None
+
+
 def convert_pdf_to_pdfa(pdf_path: Path, pdfa_dir: Path) -> Optional[Path]:
     """Convert PDF to PDF/A format using Ghostscript.
 
@@ -969,19 +1014,27 @@ def convert_pdf_to_pdfa(pdf_path: Path, pdfa_dir: Path) -> Optional[Path]:
     except (TypeError, ValueError):
         timeout = 300
     tmp_path = _tmp_artifact_path(pdfa_path)
+    gs_argv = [
+        gs_executable,
+        "-dPDFA=2",
+        "-dBATCH",
+        "-dNOPAUSE",
+        "-dQUIET",
+        "-sColorConversionStrategy=RGB",
+        "-dPDFACompatibilityPolicy=1",
+        "-sDEVICE=pdfwrite",
+        f"-sOutputFile={tmp_path}",
+    ]
+    # PDFA_def.ps (when found) is an extra PostScript INPUT defining
+    # the OutputIntent; it must precede the PDF input. Policy stays
+    # the permissive =1 (documented choice, not tightened to 2).
+    pdfa_def = _find_pdfa_def_ps()
+    if pdfa_def is not None:
+        gs_argv.append(str(pdfa_def))
+    gs_argv.append(str(pdf_path))
     try:
-        result = subprocess.run([
-            gs_executable,
-            "-dPDFA=2",
-            "-dBATCH",
-            "-dNOPAUSE",
-            "-dQUIET",
-            "-sColorConversionStrategy=RGB",
-            "-dPDFACompatibilityPolicy=1",
-            "-sDEVICE=pdfwrite",
-            f"-sOutputFile={tmp_path}",
-            str(pdf_path)
-        ], capture_output=True, text=True, timeout=timeout)
+        result = subprocess.run(
+            gs_argv, capture_output=True, text=True, timeout=timeout)
     except FileNotFoundError:
         logger.error("Ghostscript not found. PDF/A conversion "
                      "skipped. Install from "
@@ -3119,6 +3172,7 @@ def _empty_checkpoint() -> dict:
         "failed": [],
         "post_failures": {},
         "artifacts": {},
+        "pending_revisions": {},
     }
 
 def checkpoint_matches(cp: dict, username: str, start_year: int, end_year: int) -> bool:
@@ -5233,6 +5287,52 @@ def record_artifact(checkpoint, post_id, fmt, sha256,
     return entry
 
 
+def _checkpoint_pending_entry(checkpoint, post_id):
+    """Checkpoint-side pending revision for post_id, or None.
+
+    Shape: {html, fingerprint, captured_at, url} under
+    checkpoint['pending_revisions'][post_id]. Used only when no
+    yearly DB pending is available (both EPUB and MD disabled).
+    """
+    pendings = checkpoint.get("pending_revisions") \
+        if isinstance(checkpoint, dict) else None
+    if not isinstance(pendings, dict):
+        return None
+    entry = pendings.get(str(post_id))
+    if not isinstance(entry, dict) or not entry.get("fingerprint"):
+        return None
+    return entry
+
+
+def _stored_fingerprint_for(checkpoint, post_id, store_or_none=None,
+                            epub_id=None):
+    """Stored source fingerprint for a post, DB first then manifest.
+
+    When a yearly store is supplied its fingerprint wins; otherwise
+    (PDF/WARC-only configs with no DB) fall back to the manifest's
+    source_fingerprint, preferring pdf, then warc, then pdfa/md/epub.
+    """
+    if store_or_none is not None:
+        try:
+            fp = store_or_none.get_post_fingerprint(
+                epub_id or str(post_id))
+        except Exception:
+            fp = None
+        if fp is not None:
+            return fp
+    artifacts = checkpoint.get("artifacts") \
+        if isinstance(checkpoint, dict) else None
+    per_post = artifacts.get(str(post_id)) \
+        if isinstance(artifacts, dict) else None
+    if not isinstance(per_post, dict):
+        return None
+    for fmt in ("pdf", "warc", "pdfa", "md", "epub"):
+        entry = per_post.get(fmt)
+        if isinstance(entry, dict) and entry.get("source_fingerprint"):
+            return entry["source_fingerprint"]
+    return None
+
+
 def _manifest_entry(manifest, fmt):
     if not isinstance(manifest, dict):
         return None
@@ -5545,11 +5645,17 @@ async def archive_post(
         )
 
     # Pending source revision (G2): read once up front so preflight
-    # completeness is judged against it. Only meaningful when a
-    # yearly store is in play (epub or md enabled); with neither,
-    # pending storage is moot and refresh keeps the C2 behaviour.
+    # completeness is judged against it. With a yearly store in play
+    # (epub or md enabled) the DB pending governs. With neither
+    # (PDF/PDF-A/WARC-only), a checkpoint-side pending revision is
+    # used instead (H4): it is read for preflight and cleared once
+    # promoted / superseded / a DB source upsert succeeds.
     pending_revision = None
     pending_fp = None
+    ckpt_pending = _checkpoint_pending_entry(
+        checkpoint, post_identity_key(post_info))
+    ckpt_pending_fp = ckpt_pending["fingerprint"] if ckpt_pending \
+        else None
     if epub or md:
         try:
             if epub_db_path(base_dir, int(year)).exists():
@@ -5562,6 +5668,21 @@ async def archive_post(
                     pending_fp = pending_revision["fingerprint"]
         except Exception as e:
             logger.debug(f"Pending revision lookup failed: {e}")
+    elif ckpt_pending:
+        pending_fp = ckpt_pending_fp
+
+    def _clear_ckpt_pending():
+        nonlocal ckpt_pending, ckpt_pending_fp, pending_fp
+        if ckpt_pending is None:
+            return
+        _fp = ckpt_pending_fp
+        pendings = checkpoint.get("pending_revisions")
+        if isinstance(pendings, dict):
+            pendings.pop(post_identity_key(post_info), None)
+        ckpt_pending = None
+        ckpt_pending_fp = None
+        if pending_fp == _fp:
+            pending_fp = None
 
     def _assess():
         pid = post_identity_key(post_info)
@@ -5646,6 +5767,17 @@ async def archive_post(
                                     unsatisfied=unsatisfied,
                                     pdf_dependency=pdf_dependency,
                                     refresh_status=refresh_status)
+        # Checkpoint pending promotion: every requested format's
+        # manifest source_fingerprint equals the pending fingerprint
+        # (they were generated from that capture) -> clear it.
+        if ckpt_pending is not None and not (epub or md):
+            _arts = checkpoint.get("artifacts")
+            _man = _arts.get(pid) if isinstance(_arts, dict) else None
+            if isinstance(_man, dict) and all(
+                    isinstance(_man.get(f), dict)
+                    and _man[f].get("source_fingerprint")
+                    == ckpt_pending_fp for f in requested):
+                _clear_ckpt_pending()
         # Fully satisfied: drop any orphan legacy entry (no ledger
         # entry left for this post, e.g. failures predating it).
         if pid not in (checkpoint.get("post_failures") or {}):
@@ -5908,11 +6040,17 @@ async def archive_post(
             pid_epub = epub_entry_id(url, stored_title, epub_date)
             db_fingerprint = None
             try:
+                _identity = post_identity_key(post_info)
                 if epub_db_path(base_dir, int(year)).exists():
                     with YearEpubStore(base_dir, int(year),
                                        create=False) as _store:
-                        db_fingerprint = _store.get_post_fingerprint(
-                            pid_epub)
+                        db_fingerprint = _stored_fingerprint_for(
+                            checkpoint, _identity, _store,
+                            epub_id=pid_epub)
+                else:
+                    # No yearly DB (PDF/WARC-only): manifest fallback.
+                    db_fingerprint = _stored_fingerprint_for(
+                        checkpoint, _identity, None)
             except Exception as e:
                 logger.debug(f"Refresh fingerprint lookup failed: {e}")
             if db_fingerprint is not None \
@@ -6212,8 +6350,8 @@ async def archive_post(
         # pending html locally (recovery) and promotion happens only
         # once every enabled format is complete for the pending
         # fingerprint. Only applies with a yearly store in play
-        # (epub or md enabled); PDF/WARC-only runs keep the C2
-        # behaviour above (fingerprint not advanced, source dropped).
+        # (epub or md enabled); PDF/WARC-only runs use the
+        # checkpoint-side pending below instead (H4).
         if refresh_post and refresh_status == "changed" \
                 and not source_upserted and format_errors \
                 and (epub or md) and capture_fingerprint:
@@ -6254,6 +6392,30 @@ async def archive_post(
                     format_errors.setdefault(
                         "epub", (str(e), e, None))
                 logger.error(f"Could not store pending revision: {e}")
+
+        # Checkpoint-side pending (H4): same partial-failure capture,
+        # but both epub and md are disabled this run so no yearly DB
+        # pending is available. Store the full captured source html
+        # (the same combined entry html a DB upsert would hold) in
+        # the checkpoint; recovery regenerates locally from it. A
+        # superseding capture simply replaces this entry.
+        if refresh_post and refresh_status == "changed" \
+                and not source_upserted and format_errors \
+                and not (epub or md) and capture_fingerprint:
+            try:
+                _combined = _entry_html_with_comments(
+                    str(entry_div), comments_html)
+                _entry = {"html": _combined,
+                          "fingerprint": capture_fingerprint,
+                          "captured_at": _utc_now_iso(), "url": url}
+                checkpoint.setdefault("pending_revisions", {})[
+                    post_identity_key(post_info)] = _entry
+                ckpt_pending = dict(_entry)
+                ckpt_pending_fp = capture_fingerprint
+                pending_fp = capture_fingerprint
+            except Exception as e:
+                logger.error(
+                    f"Could not store checkpoint pending revision: {e}")
 
         # Pending disposition for the other flows: a capture equal
         # to the pending fingerprint whose missing formats all
@@ -6304,6 +6466,19 @@ async def archive_post(
                         created_this_run.add("epub")
                     pending_revision = None
                     pending_fp = None
+
+        # Checkpoint pending disposition (H4): cleared when a DB
+        # source upsert succeeded error-free (a later epub/md-enabled
+        # run supersedes the checkpoint copy), or when this capture
+        # is the pending revision and every format is complete for
+        # it (promotion: manifest fingerprints equal pending).
+        if ckpt_pending is not None:
+            if source_upserted and not format_errors:
+                _clear_ckpt_pending()
+            elif capture_fingerprint \
+                    and capture_fingerprint == ckpt_pending_fp \
+                    and not format_errors and all(_assess().values()):
+                _clear_ckpt_pending()
 
         return _finish()
 
@@ -6594,6 +6769,13 @@ async def _run_recovery(args, base_dir, checkpoint):
             save_checkpoint(base_dir, checkpoint)
 
     checkpoint["posts"] = known_posts_in_range(checkpoint, 0, 9999)
+    # Checkpoint-side pending revisions (H4): handled locally after
+    # the DB pendings below and never via an LJ visit, so their
+    # identities are excluded from the reopen-source paths.
+    _ck_pendings = checkpoint.get("pending_revisions") \
+        if isinstance(checkpoint.get("pending_revisions"), dict) else {}
+    ckpt_pending_ids = {str(k) for k, v in _ck_pendings.items()
+                        if isinstance(v, dict) and v.get("fingerprint")}
     ledger_by_url, ledger_by_identity = {}, {}
     for post in checkpoint.get("posts") or []:
         ledger_by_url[normalize_url(str(post.get("url") or ""))] = post
@@ -6672,6 +6854,8 @@ async def _run_recovery(args, base_dir, checkpoint):
                 for fkey, frec in list(nodb_failures.items()):
                     if not isinstance(frec, dict):
                         continue
+                    if str(fkey) in ckpt_pending_ids:
+                        continue  # checkpoint pending: local phase below
                     furl = str(frec.get("url") or "")
                     fpost = ledger_by_url.get(normalize_url(furl)) \
                         or ledger_by_identity.get(str(fkey))
@@ -6994,6 +7178,8 @@ async def _run_recovery(args, base_dir, checkpoint):
                 for key, rec in list(failures.items()):
                     if not isinstance(rec, dict):
                         continue
+                    if str(key) in ckpt_pending_ids:
+                        continue  # checkpoint pending: local phase below
                     furl = str(rec.get("url") or "")
                     db_row = db_by_url.get(normalize_url(furl)) \
                         or db_by_id.get(str(key))
@@ -7291,6 +7477,138 @@ async def _run_recovery(args, base_dir, checkpoint):
                     logger.error(
                         f"Recovery: EPUB rebuild for {year} failed: "
                         f"{report.get('error')}")
+        # ---- (a1) checkpoint pending revisions (H4) ----
+        # After the DB pendings above: generate the missing enabled
+        # PDF/PDF-A/WARC formats LOCALLY from the pending html (no LJ
+        # visits), stamp the manifest with the pending fingerprint,
+        # and clear the pending once every enabled format is
+        # complete for it (promotion).
+        for _ck_id in sorted(ckpt_pending_ids):
+            if stopped:
+                break
+            pend = _ck_pendings.get(_ck_id)
+            if not isinstance(pend, dict) or not pend.get("fingerprint"):
+                continue
+            pend_fp = pend["fingerprint"]
+            pend_html = pend.get("html") or ""
+            failures_now = checkpoint.get("post_failures") or {}
+            frec = failures_now.get(_ck_id) \
+                if isinstance(failures_now, dict) else None
+            post_info = ledger_by_identity.get(_ck_id) \
+                or ledger_by_url.get(normalize_url(
+                    str(pend.get("url") or "")))
+            if post_info is None:
+                continue
+            identity = _ck_id
+            url = str(post_info.get("url") or pend.get("url") or "")
+            pending_posts.add(identity)
+            failure_fmts = {}
+            if isinstance(frec, dict) and isinstance(
+                    frec.get("formats"), dict):
+                failure_fmts = {
+                    str(f): r for f, r in frec["formats"].items()
+                    if isinstance(r, dict)}
+            enabled = _requested_formats(
+                bool(getattr(args, "pdf", False)),
+                bool(getattr(args, "md", False)),
+                bool(getattr(args, "epub", False)),
+                bool(getattr(args, "warc", False)),
+                bool(getattr(args, "pdfa", False)))
+            for _f in failure_fmts:
+                if _f in ("pdf", "pdfa", "md", "epub", "warc") \
+                        and _f not in enabled:
+                    enabled.append(_f)
+            # Only PDF/PDF-A/WARC can be regenerated locally here.
+            check_fmts = [f for f in enabled
+                          if f in ("pdf", "pdfa", "warc")]
+
+            def _ck_manifest():
+                arts = checkpoint.get("artifacts")
+                man = arts.get(identity) \
+                    if isinstance(arts, dict) else None
+                return man if isinstance(man, dict) else None
+
+            def _ck_assess():
+                return assess_post_outputs(
+                    base_dir, post_info, checkpoint,
+                    pdf=True, md=True, epub=False, warc=True,
+                    pdfa=True, manifest=_ck_manifest(),
+                    pending_fingerprint=pend_fp)
+
+            def _ck_eligible(fmt_key):
+                rec = failure_fmts.get(fmt_key)
+                if rec is None:
+                    return True
+                return _format_eligible(
+                    str(rec.get("kind") or "transient"), rec,
+                    retry_permanent)
+
+            attempted = False
+            post_still_eligible = False
+            pdf_ready = bool(_ck_assess().get("pdf"))
+            if not pdf_ready and (
+                    "pdf" in check_fmts or "pdfa" in check_fmts) \
+                    and _ck_eligible("pdf"):
+                attempted = True
+                pdf_ready = await _attempt_local_pdf(
+                    browser, base_dir, checkpoint, post_info,
+                    {"html": pend_html, "fingerprint": pend_fp}, "pdf")
+                if pdf_ready:
+                    add_unique(checkpoint, "pdf_done", url)
+                    clear_format_failure(checkpoint, identity, "pdf")
+            if "pdfa" in check_fmts and not _ck_assess().get("pdfa") \
+                    and _ck_eligible("pdfa") and pdf_ready:
+                attempted = True
+                ok = await _attempt_local_pdf(
+                    browser, base_dir, checkpoint, post_info,
+                    {"html": pend_html, "fingerprint": pend_fp}, "pdfa")
+                if ok:
+                    add_unique(checkpoint, "pdfa_done", url)
+                    clear_format_failure(checkpoint, identity, "pdfa")
+            if "warc" in check_fmts and not _ck_assess().get("warc") \
+                    and _ck_eligible("warc"):
+                attempted = True
+                try:
+                    _warc_path = _post_paths(
+                        base_dir, post_info, checkpoint)["warc_path"]
+                    _warc_sha = commit_artifact(
+                        _warc_path,
+                        lambda tmp: write_warc(
+                            Path(tmp), url, pend_html, _utc_now_iso()),
+                        _warc_file_present)
+                    record_artifact(checkpoint, identity, "warc",
+                                    _warc_sha, pend_fp, _utc_now_iso())
+                    add_unique(checkpoint, "warc_done", url)
+                    clear_format_failure(checkpoint, identity, "warc")
+                except Exception as e:
+                    logger.error(
+                        f"Checkpoint-pending WARC generation failed "
+                        f"for {url}: {e}")
+            final_assess = _ck_assess()
+            complete = bool(check_fmts) and all(
+                final_assess.get(f) for f in check_fmts)
+            if complete:
+                pendings_now = checkpoint.get("pending_revisions")
+                if isinstance(pendings_now, dict):
+                    pendings_now.pop(identity, None)
+                for _f in list(failure_fmts):
+                    clear_format_failure(checkpoint, identity, _f)
+                pending_promoted += 1
+            else:
+                for fmt_key in check_fmts:
+                    if final_assess.get(fmt_key):
+                        continue
+                    _kind = str((failure_fmts.get(fmt_key) or {})
+                                .get("kind") or "transient")
+                    _still(identity, f"{url} format={fmt_key}"
+                           f" kind={_kind}")
+                    if _ck_eligible(fmt_key):
+                        eligible_still_failed = True
+                        post_still_eligible = True
+            if attempted or complete:
+                _save()
+            if strict and post_still_eligible:
+                stopped = True
     finally:
         await browser.close_all()
 
@@ -7494,6 +7812,9 @@ async def run(args):
         not args.read_only
         and (refresh_posts_all or refresh_posts_days > 0))
     strict = bool(getattr(args, "strict", False))
+    # Opt-in (--strict-comments): partial comments alone fail the
+    # exit code; formats/preflight are unaffected.
+    strict_comments = bool(getattr(args, "strict_comments", False))
     refresh_today = datetime.date.today()
     refresh_checked = refresh_unchanged = refresh_changed = 0
     refresh_failed = refresh_unavailable = 0
@@ -7993,7 +8314,8 @@ async def run(args):
 
     return 0 if (stats.exit_ok() and failed_count == 0
                  and not book_failed and not strict_abort
-                 and not failed_months) else 1
+                 and not failed_months
+                 and not (strict_comments and comments_partial)) else 1
 
 # -------------------- CLI --------------------
 def _refresh_months_type(value) -> int:
@@ -8043,8 +8365,8 @@ def build_parser() -> argparse.ArgumentParser:
     import time via the module-level ``DEFAULT_*`` constants), so callers
     and tests can monkeypatch the environment before building the parser.
     """
-    start_year = int(os.getenv("LJ_START_YEAR", "2000"))
-    end_year = int(os.getenv("LJ_END_YEAR", "2100"))
+    start_year = _env_int("LJ_START_YEAR", 2000)
+    end_year = _env_int("LJ_END_YEAR", 2100)
     output = os.getenv("LJ_ARCHIVE_DIR", "archive")
     enable_pdf = os.getenv("LJ_ENABLE_PDF", "1") == "1"
     enable_md = os.getenv("LJ_ENABLE_MD", "1") == "1"
@@ -8057,6 +8379,7 @@ def build_parser() -> argparse.ArgumentParser:
     retry_failed_only = os.getenv("LJ_RETRY_FAILED_ONLY", "0") == "1"
     retry_permanent = os.getenv("LJ_RETRY_PERMANENT", "0") == "1"
     strict = os.getenv("LJ_STRICT", "0") == "1"
+    strict_comments = os.getenv("LJ_STRICT_COMMENTS", "0") == "1"
     refresh_posts_all = os.getenv("LJ_REFRESH_POSTS_ALL", "0") == "1"
 
     parser = argparse.ArgumentParser(
@@ -8105,11 +8428,15 @@ Environment Variables:
   LJ_RETRY_FAILED_ONLY - Archive-wide failure-only recovery (default: 0)
   LJ_RETRY_PERMANENT  - Also retry permanent failures in recovery (default: 0)
   LJ_STRICT           - Recovery: stop at first unrecovered failure (default: 0)
+  LJ_STRICT_COMMENTS  - Fail (exit 1) when any post has partial comments (default: 0)
+  LJ_GS_LIBDIR        - Ghostscript lib search roots for PDFA_def.ps
+                        (colon-separated; default:
+                        /usr/share/ghostscript:/usr/local/share/ghostscript)
   LJ_REFRESH_POSTS_DAYS - Content refresh window in days (default: 0 = off)
   LJ_REFRESH_POSTS_ALL  - Content refresh for all posts in range (default: 0)
   LJ_STORAGE_STATE      - Browser storage state file (default: unset)
   LJ_GS_TIMEOUT         - Ghostscript timeout in seconds (default: 300)
-  LJ_IMAGE_PROXY        - Image fetch mode: auto/system/direct (default: auto)
+  LJ_IMAGE_PROXY        - Image fetch mode: auto/pinned/system/direct (default: auto)
         """
     )
     
@@ -8161,6 +8488,11 @@ Environment Variables:
         "--strict", action=argparse.BooleanOptionalAction,
         default=strict,
         help="In recovery, stop at the first unrecovered failure")
+    parser.add_argument(
+        "--strict-comments", action=argparse.BooleanOptionalAction,
+        default=strict_comments,
+        help="Fail (exit 1) when any archived post has partial "
+             "comments (comments_status='partial')")
 
     # Discovery options (month ledger): env defaults are strings so
     # argparse applies the type validators to them at parse time too
