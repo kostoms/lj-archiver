@@ -1232,12 +1232,170 @@ async def collect_posts(
     return posts
 
 # -------------------- Archive Post --------------------
+def _requested_formats(pdf, md, epub, warc, pdfa) -> list[str]:
+    """Requested format keys in canonical order."""
+    pairs = (("pdf", pdf), ("pdfa", pdfa), ("md", md),
+             ("epub", epub), ("warc", warc))
+    return [name for name, enabled in pairs if enabled]
+
+
+def _outcomes_result(requested, created, unsatisfied=(),
+                     pdf_dependency=False, hard_failure=False) -> dict:
+    """Build archive_post's per-format outcome dict.
+
+    Each requested format maps to "created" (produced this run),
+    "reused" (already valid before this run) or "failed".
+    ``pdf_dependency`` marks that the PDF was generated/used only as
+    the PDF/A source (pdfa requested without pdf) — it is a note,
+    never a requested-format outcome.
+    """
+    result = {}
+    for fmt in requested:
+        if fmt in unsatisfied:
+            result[fmt] = "failed"
+        elif fmt in created:
+            result[fmt] = "created"
+        else:
+            result[fmt] = "reused"
+    if pdf_dependency:
+        result["pdf_dependency"] = True
+    if hard_failure and not requested:
+        # No formats were requested, but the visit itself failed:
+        # keep the failure visible to _post_fully_archived().
+        result["_error"] = True
+    return result
+
+
+def _post_fully_archived(result) -> bool:
+    """True iff every requested format outcome is created/reused.
+
+    Accepts the dict returned by archive_post; plain bools (legacy
+    test fakes) pass through unchanged.
+    """
+    if isinstance(result, bool):
+        return result
+    if not isinstance(result, dict):
+        return bool(result)
+    if result.get("_error"):
+        return False
+    keys = ("pdf", "pdfa", "md", "epub", "warc")
+    return all(result.get(k) in ("created", "reused")
+               for k in keys if k in result)
+
+
+class FormatStats:
+    """Per-format counters for the final summary (§5).
+
+    Invariants (asserted by tests): complete == created + reused and
+    complete + failed == total for every tracked format.
+    """
+
+    FORMATS = ("pdf", "pdfa", "md", "epub", "warc")
+
+    def __init__(self):
+        self.rows = {
+            f: {"total": 0, "complete": 0, "created": 0,
+                "reused": 0, "failed": 0}
+            for f in self.FORMATS
+        }
+        self.enabled = []
+        self.posts_total = 0
+        self.fully_archived = 0
+        self.partially_archived = 0
+        self.epub_image_stats = {
+            "downloaded": 0, "unavailable": 0, "retryable_failed": 0,
+        }
+
+    def set_total(self, fmt, total):
+        if fmt not in self.enabled:
+            self.enabled.append(fmt)
+        self.rows[fmt]["total"] = total
+
+    def record(self, fmt, outcome):
+        if outcome not in ("created", "reused", "failed"):
+            outcome = "failed"
+        row = self.rows[fmt]
+        row[outcome] += 1
+        if outcome != "failed":
+            row["complete"] += 1
+
+    def record_result(self, result, enabled):
+        if isinstance(result, bool):
+            outcome = "reused" if result else "failed"
+            for fmt in enabled:
+                self.record(fmt, outcome)
+            return
+        for fmt in enabled:
+            self.record(fmt, result.get(fmt, "failed")
+                        if isinstance(result, dict) else "failed")
+
+    def assert_invariants(self):
+        for fmt, row in self.rows.items():
+            assert row["complete"] == row["created"] + row["reused"], fmt
+            assert row["complete"] + row["failed"] == row["total"], fmt
+
+    def exit_ok(self):
+        return all(self.rows[f]["failed"] == 0 for f in self.enabled)
+
+
+def format_summary(stats, epub_year_reports, base_dir, args,
+                   fully_archived=None, partially_archived=None) -> list[str]:
+    """Render the §5 final summary lines (enabled formats only)."""
+    if fully_archived is None:
+        fully_archived = stats.fully_archived
+    if partially_archived is None:
+        partially_archived = stats.partially_archived
+    labels = {"pdf": "PDF", "pdfa": "PDF/A", "md": "Markdown",
+              "epub": "EPUB source entries", "warc": "WARC"}
+    lines = [
+        f"Posts discovered: {stats.posts_total}",
+        f"Fully archived: {fully_archived}",
+        f"Partially archived: {partially_archived}",
+    ]
+
+    def row_line(fmt):
+        r = stats.rows[fmt]
+        return (f"{labels[fmt]}: {r['complete']}/{r['total']} complete "
+                f"({r['created']} created, {r['reused']} reused, "
+                f"{r['failed']} failed)")
+
+    for fmt in ("pdf", "pdfa", "md"):
+        if fmt in stats.enabled:
+            lines.append(row_line(fmt))
+    if "epub" in stats.enabled:
+        lines.append(row_line("epub"))
+        img = stats.epub_image_stats
+        lines.append(
+            f"EPUB images: {img['downloaded']} downloaded, "
+            f"{img['unavailable']} unavailable, "
+            f"{img['retryable_failed']} retryable failures"
+        )
+    if epub_year_reports:
+        lines.append("EPUB books:")
+        for rep in epub_year_reports:
+            if rep.get("status") == "SUCCESS":
+                lines.append(
+                    f"  {rep['year']}: SUCCESS — {rep['chapters']} chapters, "
+                    f"{rep['images_embedded']} images embedded, "
+                    f"{rep['images_unavailable']} unavailable "
+                    f"({rep.get('path')})"
+                )
+            else:
+                lines.append(
+                    f"  {rep['year']}: FAILED — {rep.get('error')}"
+                )
+    if "warc" in stats.enabled:
+        lines.append(row_line("warc"))
+    lines.append(f"Archive location: {base_dir}")
+    return lines
+
+
 async def archive_post(
     context: BrowserContext, post_info: dict, base_dir: Path,
     checkpoint: dict, pdf: bool, md: bool, epub: bool, warc: bool,
     pdfa: bool, read_only: bool, pbar: tqdm,
     epub_path: Path | None = None,
-) -> bool:
+) -> dict:
     """Archive a single LiveJournal post in multiple formats.
     
     This function handles the complete archival workflow for a single post:
@@ -1276,7 +1434,11 @@ async def archive_post(
             EPUB checks also require this file to exist on disk)
     
     Returns:
-        bool: True if archiving succeeded, False if failed
+        dict: Per-format outcomes for every requested format
+        ({"pdf": "created"|"reused"|"failed", "pdfa": ..., "md": ...,
+        "epub": ..., "warc": ...}; epub = source-entry outcome).
+        When PDF/A is requested without PDF, the result also carries
+        "pdf_dependency": True. Use _post_fully_archived() for a bool.
     
     Side Effects:
         - Creates year-based subdirectories in base_dir
@@ -1315,6 +1477,10 @@ async def archive_post(
     time_str = post_info['time']
     stored_title = post_info['title']
     
+    requested = _requested_formats(pdf, md, epub, warc, pdfa)
+    created_this_run: set[str] = set()
+    pdf_dependency = bool(pdfa and not pdf)
+
     pbar.set_description(f"Processing: {stored_title[:30]}")
     logger.info(f"Processing: {url} ({date_str} {time_str})")
     page = await context.new_page()
@@ -1359,7 +1525,10 @@ async def archive_post(
         if not entry_div:
             logger.warning(f"Could not extract content for {url}")
             _record_failure(checkpoint, url, "Could not extract content")
-            return False
+            return _outcomes_result(requested, created_this_run,
+                                    unsatisfied=requested,
+                                    pdf_dependency=pdf_dependency,
+                                    hard_failure=True)
         
         # Use stored title or extract from page. The filename base
         # carries the LJ post ID as a suffix (unique per post within
@@ -1442,9 +1611,12 @@ async def archive_post(
                     f"Read-only check: archive incomplete for {filename_base}, "
                     f"missing: {', '.join(missing)}"
                 )
-                return False
+                return _outcomes_result(requested, created_this_run,
+                                        unsatisfied=missing,
+                                        pdf_dependency=pdf_dependency)
             logger.info(f"Would archive: {filename_base}")
-            return True
+            return _outcomes_result(requested, created_this_run,
+                                    pdf_dependency=pdf_dependency)
 
         # Generate PDF (pdfa implies needing the PDF source); regenerate
         # when the checkpoint claims done but the file is gone.
@@ -1457,6 +1629,8 @@ async def archive_post(
                 await page.pdf(path=str(post_pdf_path), format="A4", print_background=True)
                 logger.info(f"Saved PDF: {post_pdf_path.name}")
                 add_unique(checkpoint, "pdf_done", url)
+                if pdf:
+                    created_this_run.add("pdf")
             except Exception as e:
                 logger.error(f"Failed to generate PDF: {e}", exc_info=True)
 
@@ -1472,6 +1646,7 @@ async def archive_post(
                     pdfa_result = convert_pdf_to_pdfa(post_pdf_path, pdfa_dir)
                     if pdfa_result is not None:
                         add_unique(checkpoint, "pdfa_done", url)
+                        created_this_run.add("pdfa")
                 except Exception as e:
                     logger.error(f"Failed to convert to PDF/A: {e}", exc_info=True)
             else:
@@ -1500,6 +1675,7 @@ async def archive_post(
 
                     logger.info(f"Saved Markdown: {post_md_path.name} ({img_count} images)")
                     add_unique(checkpoint, "md_done", url)
+                    created_this_run.add("md")
 
                 if need_epub:
                     epub_entry = {
@@ -1513,6 +1689,7 @@ async def archive_post(
                     # only the small ref joins the checkpoint.
                     ref = write_epub_entry(base_dir, epub_entry)
                     _epub_note_ref(checkpoint, ref)
+                    created_this_run.add("epub")
 
             except Exception as e:
                 logger.error(f"Failed to generate Markdown: {e}", exc_info=True)
@@ -1526,6 +1703,7 @@ async def archive_post(
                 write_warc(warc_path, url, html, _utc_now_iso())
                 logger.info(f"Saved WARC: {warc_path.name}")
                 add_unique(checkpoint, "warc_done", url)
+                created_this_run.add("warc")
             except Exception as e:
                 logger.error(f"Failed to save WARC: {e}", exc_info=True)
 
@@ -1555,16 +1733,23 @@ async def archive_post(
             reason = f"Unsatisfied formats: {', '.join(unsatisfied)}"
             logger.error(f"Archive incomplete for {url}: {reason}")
             _record_failure(checkpoint, url, reason)
-            return False
+            return _outcomes_result(requested, created_this_run,
+                                    unsatisfied=unsatisfied,
+                                    pdf_dependency=pdf_dependency)
 
         _clear_failed(checkpoint, url)
         add_unique(checkpoint, "checked", url)
-        return True
+        return _outcomes_result(requested, created_this_run,
+                                pdf_dependency=pdf_dependency)
 
     except Exception as e:
         logger.error(f"Failed to archive {url}: {e}", exc_info=True)
         _record_failure(checkpoint, url, str(e))
-        return False
+        return _outcomes_result(
+            requested, created_this_run,
+            unsatisfied=[f for f in requested
+                         if f not in created_this_run],
+            pdf_dependency=pdf_dependency, hard_failure=True)
         
     finally:
         await page.close()
@@ -1661,21 +1846,31 @@ async def run(args):
         success_count = 0
         failed_count = 0
         epub_path = base_dir / f"{args.username}_lj_archive.epub"
+        stats = FormatStats()
+        stats.posts_total = total
+        enabled_formats = _requested_formats(
+            args.pdf, args.md, args.epub, args.warc, args.pdfa
+        )
+        for fmt in enabled_formats:
+            stats.set_total(fmt, total)
 
         with tqdm(total=total, desc="Archiving posts",
                   unit="post") as pbar:
             for idx, post_info in enumerate(checkpoint["posts"], 1):
-                success = await archive_post(
+                result = await archive_post(
                     context, post_info, base_dir, checkpoint,
                     pdf=args.pdf, md=args.md, epub=args.epub, warc=args.warc,
                     pdfa=args.pdfa, read_only=args.read_only, pbar=pbar,
                     epub_path=epub_path
                 )
 
-                if success:
+                stats.record_result(result, enabled_formats)
+                if _post_fully_archived(result):
                     success_count += 1
+                    stats.fully_archived += 1
                 else:
                     failed_count += 1
+                    stats.partially_archived += 1
 
                 pbar.update(1)
                 # Periodic saves: EPUB entry files are durable per
@@ -1686,8 +1881,13 @@ async def run(args):
                 if idx % CHECKPOINT_SAVE_EVERY == 0:
                     save_checkpoint(base_dir, checkpoint)
 
-                # Rate limiting
-                if idx < total:
+                # Rate limiting (skipped when nothing was fetched:
+                # every requested format was already reused)
+                all_reused = isinstance(result, dict) and bool(result) and all(
+                    v == "reused" for k, v in result.items()
+                    if k in FormatStats.FORMATS
+                )
+                if idx < total and not all_reused:
                     await asyncio.sleep(DEFAULT_RATE_LIMIT)
 
         # Final save so a completed run persists all progress.
@@ -1768,16 +1968,14 @@ async def run(args):
                         logger.error("EPUB creation failed")
                         failed_count += 1
 
-    # Final summary
+    # Final summary (per-format statistics, §5)
     logger.info("=" * 60)
     logger.info("Archiving completed")
-    logger.info(f"Total posts: {total}")
-    logger.info(f"Successful: {success_count}")
-    logger.info(f"Failed: {failed_count}")
-    logger.info(f"Archive location: {base_dir}")
+    for line in format_summary(stats, [], base_dir, args):
+        logger.info(line)
     logger.info("=" * 60)
 
-    return 0 if failed_count == 0 else 1
+    return 0 if stats.exit_ok() and failed_count == 0 else 1
 
 # -------------------- CLI --------------------
 def build_parser() -> argparse.ArgumentParser:

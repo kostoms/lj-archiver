@@ -138,7 +138,7 @@ def test_archive_post_writes_real_warc_and_dedupes(tmp_path, monkeypatch):
             )
         )
 
-    assert run() is True
+    assert lj_archiver._post_fully_archived(run())
 
     warc_files = list(tmp_path.rglob("*.warc"))
     assert len(warc_files) == 1
@@ -156,5 +156,5 @@ def test_archive_post_writes_real_warc_and_dedupes(tmp_path, monkeypatch):
     assert len(records) == 2
 
     # Second run must not duplicate warc_done.
-    assert run() is True
+    assert lj_archiver._post_fully_archived(run())
     assert cp["warc_done"] == [URL]

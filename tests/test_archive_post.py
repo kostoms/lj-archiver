@@ -65,6 +65,10 @@ class StubPBar:
         pass
 
 
+def _fully(result):
+    return lj_archiver._post_fully_archived(result)
+
+
 def run_archive(context, checkpoint, base_dir, post_info=None, **flags):
     kwargs = {
         "pdf": False,
@@ -109,7 +113,7 @@ def test_pdfa_not_marked_done_when_conversion_fails(tmp_path, monkeypatch):
     )
     cp = lj_archiver._empty_checkpoint()
 
-    assert run_archive(FakeContext(), cp, tmp_path, pdf=True, pdfa=True) is False
+    assert _fully(run_archive(FakeContext(), cp, tmp_path, pdf=True, pdfa=True)) is False
 
     assert len(list(tmp_path.rglob("*.pdf"))) == 1
     assert cp["pdfa_done"] == []
@@ -123,7 +127,7 @@ def test_pdfa_marked_done_when_conversion_succeeds(tmp_path, monkeypatch):
     monkeypatch.setattr(lj_archiver, "convert_pdf_to_pdfa", _good_converter)
     cp = lj_archiver._empty_checkpoint()
 
-    assert run_archive(FakeContext(), cp, tmp_path, pdf=True, pdfa=True) is True
+    assert _fully(run_archive(FakeContext(), cp, tmp_path, pdf=True, pdfa=True))
 
     assert len(list(tmp_path.rglob("*.pdf"))) == 2  # PDF + PDF/A
     assert cp["pdfa_done"] == [URL]
@@ -134,7 +138,7 @@ def test_epub_only_no_md_file_and_no_duplicate_on_rerun(tmp_path, monkeypatch):
     monkeypatch.setattr(lj_archiver, "embed_images_and_save", _embed_stub)
     cp = lj_archiver._empty_checkpoint()
 
-    assert run_archive(FakeContext(), cp, tmp_path, md=False, epub=True) is True
+    assert _fully(run_archive(FakeContext(), cp, tmp_path, md=False, epub=True))
 
     assert list(tmp_path.rglob("*.md")) == []
     assert cp["md_done"] == []
@@ -149,7 +153,7 @@ def test_epub_only_no_md_file_and_no_duplicate_on_rerun(tmp_path, monkeypatch):
     assert loaded["images"] == []
 
     # Second run with the same args must not duplicate epub_data.
-    assert run_archive(FakeContext(), cp, tmp_path, md=False, epub=True) is True
+    assert _fully(run_archive(FakeContext(), cp, tmp_path, md=False, epub=True))
 
     assert list(tmp_path.rglob("*.md")) == []
     assert cp["md_done"] == []
@@ -161,7 +165,7 @@ def test_md_only_writes_md_and_no_epub_data(tmp_path, monkeypatch):
     monkeypatch.setattr(lj_archiver, "embed_images_and_save", _embed_stub)
     cp = lj_archiver._empty_checkpoint()
 
-    assert run_archive(FakeContext(), cp, tmp_path, md=True, epub=False) is True
+    assert _fully(run_archive(FakeContext(), cp, tmp_path, md=True, epub=False))
 
     md_files = list(tmp_path.rglob("*.md"))
     assert len(md_files) == 1
@@ -193,7 +197,7 @@ def test_read_only_missing_files_returns_false_and_creates_no_files(
         read_only=True,
     )
 
-    assert result is False
+    assert _fully(result) is False
     assert ctx.pages[0].goto_calls >= 1
     assert ctx.pages[0].pdf_calls == []
     assert list(tmp_path.rglob("*.pdf")) == []
@@ -229,10 +233,10 @@ def test_read_only_all_files_present_returns_true(tmp_path, monkeypatch):
         "html": "<p>x</p>", "images": [],
     }]
     ctx = FakeContext()
-    assert run_archive(
+    assert _fully(run_archive(
         ctx, cp, tmp_path, pdf=True, md=True, epub=True, warc=True,
         pdfa=True, read_only=True
-    ) is True
+    ))
     assert ctx.pages[0].pdf_calls == []
 
 
@@ -240,12 +244,12 @@ def test_read_only_pdf_done_but_file_missing_returns_false(tmp_path, monkeypatch
     monkeypatch.setattr(lj_archiver, "embed_images_and_save", _embed_stub)
     cp = lj_archiver._empty_checkpoint()
     cp["pdf_done"] = [URL]  # checkpoint claims done, file was deleted
-    assert run_archive(FakeContext(), cp, tmp_path, pdf=True, read_only=True) is False
+    assert _fully(run_archive(FakeContext(), cp, tmp_path, pdf=True, read_only=True)) is False
     # Same checkpoint state with the file present -> True.
     pdf = tmp_path / "pdf" / "2020" / f"{BASE}.pdf"
     pdf.parent.mkdir(parents=True, exist_ok=True)
     pdf.write_bytes(b"%PDF-fake")
-    assert run_archive(FakeContext(), cp, tmp_path, pdf=True, read_only=True) is True
+    assert _fully(run_archive(FakeContext(), cp, tmp_path, pdf=True, read_only=True))
 
 
 def test_pdf_regenerated_when_file_missing_despite_done(tmp_path, monkeypatch):
@@ -253,7 +257,7 @@ def test_pdf_regenerated_when_file_missing_despite_done(tmp_path, monkeypatch):
     cp = lj_archiver._empty_checkpoint()
     cp["pdf_done"] = [URL]
     ctx = FakeContext()
-    assert run_archive(ctx, cp, tmp_path, pdf=True) is True
+    assert _fully(run_archive(ctx, cp, tmp_path, pdf=True))
     assert len(ctx.pages[0].pdf_calls) == 1
     assert (tmp_path / "pdf" / "2020" / f"{BASE}.pdf").exists()
 
@@ -262,7 +266,7 @@ def test_warc_regenerated_when_file_missing_despite_done(tmp_path, monkeypatch):
     monkeypatch.setattr(lj_archiver, "embed_images_and_save", _embed_stub)
     cp = lj_archiver._empty_checkpoint()
     cp["warc_done"] = [URL]
-    assert run_archive(FakeContext(), cp, tmp_path, warc=True) is True
+    assert _fully(run_archive(FakeContext(), cp, tmp_path, warc=True))
     assert (tmp_path / "warc" / "2020" / f"{BASE}.warc").exists()
 
 
@@ -278,7 +282,7 @@ def test_md_reembedded_when_md_file_missing_despite_done(tmp_path, monkeypatch):
     monkeypatch.setattr(lj_archiver, "embed_images_and_save", counting_embed)
     cp = lj_archiver._empty_checkpoint()
     cp["md_done"] = [URL]
-    assert run_archive(FakeContext(), cp, tmp_path, md=True) is True
+    assert _fully(run_archive(FakeContext(), cp, tmp_path, md=True))
     assert calls["n"] == 1
     assert (tmp_path / "md" / "2020" / f"{BASE}.md").exists()
 
@@ -289,21 +293,21 @@ def test_failed_dedup_and_cleanup_on_success(tmp_path, monkeypatch):
     cp = lj_archiver._empty_checkpoint()
 
     failing = FakeContext(lambda: FakePage(goto_raises=True))
-    assert run_archive(failing, cp, tmp_path) is False
+    assert _fully(run_archive(failing, cp, tmp_path)) is False
     assert len([e for e in cp["failed"] if e["url"] == URL]) == 1
 
     # Repeating the failure replaces the entry instead of appending another.
-    assert run_archive(failing, cp, tmp_path) is False
+    assert _fully(run_archive(failing, cp, tmp_path)) is False
     assert len(cp["failed"]) == 1
     assert cp["failed"][0]["url"] == URL
 
     # A later success removes the failed entry for this url.
-    assert run_archive(FakeContext(), cp, tmp_path) is True
+    assert _fully(run_archive(FakeContext(), cp, tmp_path))
     assert cp["failed"] == []
     assert cp["checked"] == [URL]
 
     # And checked stays deduplicated on a further success.
-    assert run_archive(FakeContext(), cp, tmp_path) is True
+    assert _fully(run_archive(FakeContext(), cp, tmp_path))
     assert cp["checked"] == [URL]
 
 
@@ -313,7 +317,7 @@ def test_pdf_failure_returns_false_and_keeps_failed(tmp_path, monkeypatch):
     monkeypatch.setattr(lj_archiver, "embed_images_and_save", _embed_stub)
     cp = lj_archiver._empty_checkpoint()
     ctx = FakeContext(lambda: FakePage(pdf_raises=True))
-    assert run_archive(ctx, cp, tmp_path, pdf=True) is False
+    assert _fully(run_archive(ctx, cp, tmp_path, pdf=True)) is False
     assert len([e for e in cp["failed"] if e["url"] == URL]) == 1
     assert URL not in cp["checked"]
     assert URL not in cp["pdf_done"]
@@ -337,7 +341,7 @@ def test_pdfa_retried_when_pdf_already_done(tmp_path, monkeypatch):
     pdf_path.write_bytes(b"%PDF-fake")
 
     ctx = FakeContext()
-    assert run_archive(ctx, cp, tmp_path, pdf=True, pdfa=True) is True
+    assert _fully(run_archive(ctx, cp, tmp_path, pdf=True, pdfa=True))
     assert len(calls) == 1
     assert cp["pdfa_done"] == [URL]
     assert ctx.pages[0].pdf_calls == []
@@ -354,7 +358,7 @@ def test_pdfa_without_pdf_generates_pdf_and_converts(tmp_path, monkeypatch):
     monkeypatch.setattr(lj_archiver, "convert_pdf_to_pdfa", converter)
     cp = lj_archiver._empty_checkpoint()
     ctx = FakeContext()
-    assert run_archive(ctx, cp, tmp_path, pdf=False, pdfa=True) is True
+    assert _fully(run_archive(ctx, cp, tmp_path, pdf=False, pdfa=True))
     assert len(ctx.pages[0].pdf_calls) == 1
     assert len(calls) == 1
     assert cp["pdfa_done"] == [URL]
@@ -374,13 +378,13 @@ def test_md_rerun_does_not_reembed_images(tmp_path, monkeypatch):
 
     monkeypatch.setattr(lj_archiver, "embed_images_and_save", counting_embed)
     cp = lj_archiver._empty_checkpoint()
-    assert run_archive(
+    assert _fully(run_archive(
         FakeContext(), cp, tmp_path, md=True, pdf=False, epub=False
-    ) is True
+    ))
     assert calls["n"] == 1
-    assert run_archive(
+    assert _fully(run_archive(
         FakeContext(), cp, tmp_path, md=True, pdf=False, epub=False
-    ) is True
+    ))
     assert calls["n"] == 1
 
 
@@ -395,9 +399,9 @@ def test_epub_rerun_does_not_reembed_images(tmp_path, monkeypatch):
 
     monkeypatch.setattr(lj_archiver, "embed_images_and_save", counting_embed)
     cp = lj_archiver._empty_checkpoint()
-    assert run_archive(FakeContext(), cp, tmp_path, md=False, epub=True) is True
+    assert _fully(run_archive(FakeContext(), cp, tmp_path, md=False, epub=True))
     assert calls["n"] == 1
-    assert run_archive(FakeContext(), cp, tmp_path, md=False, epub=True) is True
+    assert _fully(run_archive(FakeContext(), cp, tmp_path, md=False, epub=True))
     assert calls["n"] == 1
 
 
@@ -419,7 +423,7 @@ def test_md_image_links_resolve_relative_to_md_file(tmp_path, monkeypatch):
     )
     cp = lj_archiver._empty_checkpoint()
     ctx = FakeContext(lambda: FakePage(html=html))
-    assert run_archive(ctx, cp, tmp_path, md=True, pdf=False, epub=False) is True
+    assert _fully(run_archive(ctx, cp, tmp_path, md=True, pdf=False, epub=False))
 
     md_files = list(tmp_path.rglob("*.md"))
     assert len(md_files) == 1
@@ -450,9 +454,9 @@ def test_epub_only_does_not_create_md_dir(tmp_path, monkeypatch):
     )
     cp = lj_archiver._empty_checkpoint()
     ctx = FakeContext(lambda: FakePage(html=html))
-    assert run_archive(
+    assert _fully(run_archive(
         ctx, cp, tmp_path, md=False, epub=True, pdf=False, warc=False
-    ) is True
+    ))
 
     assert not (tmp_path / "md").exists()
     assert list(tmp_path.rglob("*.md")) == []
@@ -468,16 +472,16 @@ def test_epub_only_does_not_create_md_dir(tmp_path, monkeypatch):
 def test_no_pdf_dir_when_pdf_and_pdfa_disabled(tmp_path, monkeypatch):
     monkeypatch.setattr(lj_archiver, "embed_images_and_save", _embed_stub)
     cp = lj_archiver._empty_checkpoint()
-    assert run_archive(
+    assert _fully(run_archive(
         FakeContext(), cp, tmp_path, pdf=False, pdfa=False, md=True
-    ) is True
+    ))
     assert not (tmp_path / "pdf").exists()
 
 
 def test_no_warc_dir_when_warc_disabled(tmp_path, monkeypatch):
     monkeypatch.setattr(lj_archiver, "embed_images_and_save", _embed_stub)
     cp = lj_archiver._empty_checkpoint()
-    assert run_archive(FakeContext(), cp, tmp_path, warc=False, md=True) is True
+    assert _fully(run_archive(FakeContext(), cp, tmp_path, warc=False, md=True))
     assert not (tmp_path / "warc").exists()
 
 
@@ -497,9 +501,9 @@ def test_read_only_epub_book_file_missing_returns_false(tmp_path, monkeypatch):
     monkeypatch.setattr(lj_archiver, "embed_images_and_save", _embed_stub)
     cp = _cp_with_epub_entry(tmp_path)
     epub_path = tmp_path / "alice_lj_archive.epub"
-    assert run_archive(
+    assert _fully(run_archive(
         FakeContext(), cp, tmp_path, epub=True, read_only=True, epub_path=epub_path
-    ) is False
+    )) is False
 
 
 def test_read_only_epub_book_file_present_returns_true(tmp_path, monkeypatch):
@@ -507,9 +511,9 @@ def test_read_only_epub_book_file_present_returns_true(tmp_path, monkeypatch):
     cp = _cp_with_epub_entry(tmp_path)
     epub_path = tmp_path / "alice_lj_archive.epub"
     epub_path.write_bytes(b"EPUB-fake")
-    assert run_archive(
+    assert _fully(run_archive(
         FakeContext(), cp, tmp_path, epub=True, read_only=True, epub_path=epub_path
-    ) is True
+    ))
 
 
 # --- #8 archive_post goto timeout -------------------------------------------
@@ -519,7 +523,7 @@ def test_archive_post_goto_uses_default_page_timeout(tmp_path, monkeypatch):
     monkeypatch.setattr(lj_archiver, "embed_images_and_save", _embed_stub)
     cp = lj_archiver._empty_checkpoint()
     ctx = FakeContext()
-    assert run_archive(ctx, cp, tmp_path) is True
+    assert _fully(run_archive(ctx, cp, tmp_path))
     assert ctx.pages[0].goto_kwargs
     assert ctx.pages[0].goto_kwargs[0].get("timeout") == 7500
 
@@ -535,10 +539,10 @@ def test_two_posts_same_name_different_ids_do_not_overwrite(tmp_path, monkeypatc
     cp = lj_archiver._empty_checkpoint()
     cp["posts"] = [dict(info_a), dict(info_b)]
 
-    assert run_archive(FakeContext(), cp, tmp_path, info_a,
-                       pdf=True, md=True, warc=True) is True
-    assert run_archive(FakeContext(), cp, tmp_path, info_b,
-                       pdf=True, md=True, warc=True) is True
+    assert _fully(run_archive(FakeContext(), cp, tmp_path, info_a,
+                       pdf=True, md=True, warc=True))
+    assert _fully(run_archive(FakeContext(), cp, tmp_path, info_b,
+                       pdf=True, md=True, warc=True))
 
     for ext in ("pdf", "md", "warc"):
         found = list(tmp_path.rglob(f"*.{ext}"))
@@ -559,8 +563,8 @@ def test_id_less_colliding_posts_write_distinct_n_files(tmp_path, monkeypatch):
     cp = lj_archiver._empty_checkpoint()
     cp["posts"] = [dict(info_b), dict(info_a)]
 
-    assert run_archive(FakeContext(), cp, tmp_path, info_b, pdf=True) is True
-    assert run_archive(FakeContext(), cp, tmp_path, info_a, pdf=True) is True
+    assert _fully(run_archive(FakeContext(), cp, tmp_path, info_b, pdf=True))
+    assert _fully(run_archive(FakeContext(), cp, tmp_path, info_a, pdf=True))
 
     assert (tmp_path / "pdf" / "2020" / f"{LEGACY_BASE}.n1.pdf").exists()
     assert (tmp_path / "pdf" / "2020" / f"{LEGACY_BASE}.n2.pdf").exists()
@@ -598,7 +602,7 @@ def test_legacy_files_are_renamed_not_regenerated(tmp_path, monkeypatch):
     cp["warc_done"] = [URL]
     ctx = FakeContext()
 
-    assert run_archive(ctx, cp, tmp_path, pdf=True, md=True, warc=True) is True
+    assert _fully(run_archive(ctx, cp, tmp_path, pdf=True, md=True, warc=True))
 
     assert ctx.pages[0].pdf_calls == []
     assert calls["n"] == 0
@@ -622,8 +626,8 @@ def test_read_only_accepts_legacy_files_and_renames_nothing(tmp_path, monkeypatc
     cp["warc_done"] = [URL]
     ctx = FakeContext()
 
-    assert run_archive(ctx, cp, tmp_path, pdf=True, md=True, warc=True,
-                       read_only=True) is True
+    assert _fully(run_archive(ctx, cp, tmp_path, pdf=True, md=True, warc=True,
+                       read_only=True))
 
     assert (tmp_path / "pdf" / "2020" / f"{LEGACY_BASE}.pdf").exists()
     assert (tmp_path / "md" / "2020" / f"{LEGACY_BASE}.md").exists()
@@ -645,14 +649,14 @@ def test_past_collision_second_post_regenerates(tmp_path, monkeypatch):
     cp["pdf_done"] = [info_a["url"], info_b["url"]]
 
     ctx_a = FakeContext()
-    assert run_archive(ctx_a, cp, tmp_path, info_a, pdf=True) is True
+    assert _fully(run_archive(ctx_a, cp, tmp_path, info_a, pdf=True))
     assert ctx_a.pages[0].pdf_calls == []  # renamed, not regenerated
     base_a = lj_archiver.post_filename_base(
         info_a["url"], "2020-01-01", "10:00", "T", posts=cp["posts"])
     assert (tmp_path / "pdf" / "2020" / f"{base_a}.pdf").read_bytes() == b"shared-old"
 
     ctx_b = FakeContext()
-    assert run_archive(ctx_b, cp, tmp_path, info_b, pdf=True) is True
+    assert _fully(run_archive(ctx_b, cp, tmp_path, info_b, pdf=True))
     assert len(ctx_b.pages[0].pdf_calls) == 1  # legacy gone -> regenerate
 
 
@@ -667,10 +671,45 @@ def test_new_file_wins_over_legacy_when_both_exist(tmp_path, monkeypatch):
     cp["pdf_done"] = [URL]
     ctx = FakeContext()
 
-    assert run_archive(ctx, cp, tmp_path, pdf=True) is True
+    assert _fully(run_archive(ctx, cp, tmp_path, pdf=True))
     assert ctx.pages[0].pdf_calls == []
     assert new_pdf.read_bytes() == b"new"
     assert legacy_pdf.read_bytes() == b"legacy"  # left untouched
+
+
+# --- Task 3: structured per-format outcomes --------------------------------
+
+def test_result_dict_pdf_created(tmp_path, monkeypatch):
+    monkeypatch.setattr(lj_archiver, "embed_images_and_save", _embed_stub)
+    cp = lj_archiver._empty_checkpoint()
+    result = run_archive(FakeContext(), cp, tmp_path, pdf=True)
+    assert result == {"pdf": "created"}
+
+
+def test_result_dict_pdf_failure(tmp_path, monkeypatch):
+    monkeypatch.setattr(lj_archiver, "embed_images_and_save", _embed_stub)
+    cp = lj_archiver._empty_checkpoint()
+    ctx = FakeContext(lambda: FakePage(pdf_raises=True))
+    result = run_archive(ctx, cp, tmp_path, pdf=True)
+    assert result == {"pdf": "failed"}
+
+
+def test_result_pdfa_only_dependency_not_a_pdf_outcome(tmp_path, monkeypatch):
+    monkeypatch.setattr(lj_archiver, "embed_images_and_save", _embed_stub)
+    monkeypatch.setattr(lj_archiver, "convert_pdf_to_pdfa", _good_converter)
+    cp = lj_archiver._empty_checkpoint()
+    result = run_archive(FakeContext(), cp, tmp_path, pdf=False, pdfa=True)
+    assert result["pdfa"] == "created"
+    assert "pdf" not in result
+    assert result.get("pdf_dependency") is True
+
+
+def test_result_empty_when_no_formats_requested(tmp_path, monkeypatch):
+    monkeypatch.setattr(lj_archiver, "embed_images_and_save", _embed_stub)
+    cp = lj_archiver._empty_checkpoint()
+    result = run_archive(FakeContext(), cp, tmp_path)
+    assert result == {}
+    assert _fully(result) is True
 
 
 def test_id_less_single_post_keeps_legacy_filename_on_disk(tmp_path, monkeypatch):
@@ -680,6 +719,6 @@ def test_id_less_single_post_keeps_legacy_filename_on_disk(tmp_path, monkeypatch
     cp = lj_archiver._empty_checkpoint()
     cp["posts"] = [dict(info)]
 
-    assert run_archive(FakeContext(), cp, tmp_path, info, pdf=True) is True
+    assert _fully(run_archive(FakeContext(), cp, tmp_path, info, pdf=True))
     assert (tmp_path / "pdf" / "2020" / f"{LEGACY_BASE}.pdf").exists()
     assert not (tmp_path / "pdf" / "2020" / f"{BASE}.pdf").exists()

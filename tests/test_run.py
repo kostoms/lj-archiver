@@ -162,6 +162,32 @@ def test_run_all_posts_succeed_returns_0(tmp_path, monkeypatch):
     assert calls == [url]
 
 
+def test_run_dict_result_partial_failure_returns_1(tmp_path, monkeypatch):
+    url = "https://alice.livejournal.com/2020/01/01/1.html"
+    _setup_with_posts(
+        tmp_path, monkeypatch, [_post(url)],
+        {url: {"pdf": "created", "md": "failed"}},
+    )
+    args = _make_args(tmp_path)
+    args.pdf = True
+    args.md = True
+    args.epub = False
+    assert asyncio.run(lj_archiver.run(args)) == 1
+
+
+def test_run_dict_result_all_created_returns_0(tmp_path, monkeypatch):
+    url = "https://alice.livejournal.com/2020/01/01/1.html"
+    _setup_with_posts(
+        tmp_path, monkeypatch, [_post(url)],
+        {url: {"pdf": "created", "md": "reused"}},
+    )
+    args = _make_args(tmp_path)
+    args.pdf = True
+    args.md = True
+    args.epub = False
+    assert asyncio.run(lj_archiver.run(args)) == 0
+
+
 def test_run_creates_nested_output_dir(tmp_path, monkeypatch):
     nested = tmp_path / "deep" / "nested" / "archive"
     args = _make_args(tmp_path)
