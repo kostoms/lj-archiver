@@ -100,38 +100,65 @@ class TqdmLoggingHandler(logging.Handler):
             self.handleError(record)
 
 
-def setup_logging(base_dir: Path, verbose: bool = False) -> logging.Logger:
-    """Configure structured logging to file and console."""
+class _LazyFileHandler(logging.FileHandler):
+    """FileHandler that creates its parent dir/file only on first emit.
+
+    delay=True keeps the stream unopened at setup, so configuring
+    logging alone never touches the filesystem (read-only runs must
+    not create logs/); _open() runs on the first emitted record.
+    """
+
+    def __init__(self, filename, encoding=None):
+        super().__init__(filename, encoding=encoding, delay=True)
+
+    def _open(self):
+        Path(self.baseFilename).parent.mkdir(
+            parents=True, exist_ok=True)
+        return super()._open()
+
+
+def setup_logging(base_dir: Path, verbose: bool = False,
+                  read_only: bool = False) -> logging.Logger:
+    """Configure structured logging to file and console.
+
+    File handlers are lazy (logs/ appears only on first emit) and are
+    skipped entirely in read-only mode, which must not modify the
+    archive; the console handler is always installed.
+    """
     log_dir = base_dir / "logs"
-    log_dir.mkdir(exist_ok=True)
-    
+
     logger = logging.getLogger("lj_archiver")
     logger.setLevel(logging.DEBUG if verbose else logging.INFO)
     logger.handlers.clear()
-    
-    # File handler - all messages
-    fh = logging.FileHandler(log_dir / f"archiver_{time.strftime('%Y%m%d_%H%M%S')}.log", encoding="utf-8")
-    fh.setLevel(logging.DEBUG)
-    fh.setFormatter(logging.Formatter(
-        '%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-    ))
-    
-    # Error file handler
-    eh = logging.FileHandler(log_dir / "errors.log", encoding="utf-8")
-    eh.setLevel(logging.ERROR)
-    eh.setFormatter(logging.Formatter(
-        '%(asctime)s - %(levelname)s - %(message)s\n%(pathname)s:%(lineno)d\n'
-    ))
-    
+
+    if not read_only:
+        # File handler - all messages
+        fh = _LazyFileHandler(
+            log_dir / f"archiver_{time.strftime('%Y%m%d_%H%M%S')}.log",
+            encoding="utf-8")
+        fh.setLevel(logging.DEBUG)
+        fh.setFormatter(logging.Formatter(
+            '%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+        ))
+
+        # Error file handler
+        eh = _LazyFileHandler(log_dir / "errors.log", encoding="utf-8")
+        eh.setLevel(logging.ERROR)
+        eh.setFormatter(logging.Formatter(
+            '%(asctime)s - %(levelname)s - %(message)s\n'
+            '%(pathname)s:%(lineno)d\n'
+        ))
+
+        logger.addHandler(fh)
+        logger.addHandler(eh)
+
     # Console handler (tqdm-safe, stderr)
     ch = TqdmLoggingHandler()
     ch.setLevel(logging.INFO if not verbose else logging.DEBUG)
     ch.setFormatter(logging.Formatter('%(levelname)s: %(message)s'))
-    
-    logger.addHandler(fh)
-    logger.addHandler(eh)
+
     logger.addHandler(ch)
-    
+
     return logger
 
 # -------------------- Defaults --------------------
@@ -6197,7 +6224,8 @@ async def run(args):
     base_dir = Path(args.output).resolve()
     base_dir.mkdir(parents=True, exist_ok=True)
     
-    logger = setup_logging(base_dir, args.verbose)
+    logger = setup_logging(
+        base_dir, args.verbose, read_only=args.read_only)
     logger.info("=" * 60)
     logger.info("LiveJournal Archiver started")
     logger.info(f"Archive directory: {base_dir}")

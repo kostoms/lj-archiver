@@ -138,6 +138,14 @@ def test_run_readonly_missing_book_returns_1_nothing_modified(tmp_path, monkeypa
     assert _snapshot(tmp_path) == before
 
 
+def test_run_readonly_creates_no_logs_dir(tmp_path, monkeypatch):
+    args, _url = _run_level_setup(tmp_path, monkeypatch, with_book=True)
+    assert args.read_only is True
+    assert not (tmp_path / "logs").exists()
+    assert asyncio.run(lj_archiver.run(args)) == 0
+    assert not (tmp_path / "logs").exists()
+
+
 def test_run_readonly_never_saves_checkpoint_periodically(tmp_path, monkeypatch):
     from test_run import _make_args, _post, _setup_with_posts
 
