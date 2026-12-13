@@ -39,6 +39,7 @@ import argparse
 import asyncio
 import base64
 import calendar
+import copy
 import datetime
 import hashlib
 import html
@@ -61,6 +62,7 @@ import time
 import unicodedata
 import uuid
 import zipfile
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Optional
 from urllib.parse import urljoin, urlparse, urlunsplit
@@ -3693,6 +3695,7 @@ def add_unique(cp: dict, key: str, url: str) -> bool:
 
 def _record_failure(cp: dict, url: str, reason: str) -> None:
     """Record a failure for url, replacing any existing entry for that url."""
+    _tombstone_discard(cp, "failed", url)
     failed = cp.setdefault("failed", [])
     for idx, entry in enumerate(failed):
         if isinstance(entry, dict) and entry.get("url") == url:
@@ -3702,6 +3705,7 @@ def _record_failure(cp: dict, url: str, reason: str) -> None:
 
 def _clear_failed(cp: dict, url: str) -> None:
     """Remove all failed entries for url (e.g. after a successful run)."""
+    _tombstone_add(cp, "failed", url)
     if "failed" in cp:
         cp["failed"] = [
             entry for entry in cp["failed"]
@@ -3813,6 +3817,7 @@ def _remove_legacy_failed(checkpoint, url) -> None:
         else None
     if not isinstance(failed, list):
         return
+    _tombstone_add(checkpoint, "failed", url)
     checkpoint["failed"] = [
         entry for entry in failed
         if entry != url
@@ -3846,6 +3851,9 @@ def record_format_failure(checkpoint, post_id, url, fmt, error,
     url_str = str(url or "")
     pid = str(post_id) if post_id else post_identity_key(
         {"url": url_str})
+    _tombstone_discard(checkpoint, "post_failures", (pid, fmt))
+    if url_str:
+        _tombstone_discard(checkpoint, "failed", url_str)
     if kind is None:
         kind = classify_failure(fmt, status=status,
                                 exception=exception,
@@ -3919,7 +3927,9 @@ def clear_format_failure(checkpoint, post_id, fmt) -> None:
         return
     formats = rec.get("formats")
     if isinstance(formats, dict):
-        formats.pop(fmt, None)
+        if fmt in formats:
+            del formats[fmt]
+            _tombstone_add(checkpoint, "post_failures", (pid, fmt))
     else:
         formats = {}
     if not formats:
@@ -4019,38 +4029,640 @@ def _pending_failure_lines(checkpoint_or_failures) -> list:
     return lines
 
 
-def save_checkpoint(base_dir: Path, checkpoint: dict) -> None:
-    """Save checkpoint atomically: write temp file in same dir, then os.replace."""
-    path = base_dir / CHECKPOINT_FILE
-    tmp_path = path.with_name(f"{path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex}")
-    # Private in-memory keys (starting with "_") are never persisted.
-    to_save = {
-        k: v for k, v in checkpoint.items() if not k.startswith("_")
-    }
+# -------------------- Checkpoint lock + merge --------------------
+
+_DONE_LIST_KEYS = ("pdf_done", "md_done", "warc_done", "pdfa_done",
+                   "checked")
+_CHECKPOINT_LIST_KEYS = ("posts", "epub_data", "failed") \
+    + _DONE_LIST_KEYS
+_CHECKPOINT_DICT_KEYS = ("meta", "months", "post_failures",
+                         "artifacts", "pending_revisions")
+_CHECKPOINT_KNOWN_KEYS = frozenset(
+    ("schema",) + _CHECKPOINT_LIST_KEYS + _CHECKPOINT_DICT_KEYS)
+
+
+def _int_or_zero(value) -> int:
     try:
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            f.write(json.dumps(to_save, indent=2, ensure_ascii=False))
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp_path, path)
-        try:
-            dir_fd = os.open(base_dir, os.O_RDONLY)
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _tombstone_add(checkpoint, section, item) -> None:
+    """Record a deliberately cleared identity for merge exclusion.
+
+    Stored under the private ``_merge_tombstones`` checkpoint key
+    (never persisted by save_checkpoint; plain lists/strings so
+    the dict stays JSON-serializable): identities this process
+    removed from the failure/pending ledgers, so
+    ``merge_checkpoints`` does not resurrect them from the
+    on-disk copy this process last saved.
+    """
+    if not isinstance(checkpoint, dict):
+        return
+    root = checkpoint.get("_merge_tombstones")
+    if not isinstance(root, dict):
+        root = {}
+        checkpoint["_merge_tombstones"] = root
+    values = root.get(section)
+    if not isinstance(values, list):
+        values = list(values) if isinstance(values, (set, tuple)) \
+            else []
+        root[section] = values
+    if item not in values:
+        values.append(item)
+
+
+def _tombstone_discard(checkpoint, section, item) -> None:
+    """Drop a tombstone (identity recorded again). Never creates
+    the private key, so a checkpoint with nothing cleared stays
+    exactly as it was."""
+    if not isinstance(checkpoint, dict):
+        return
+    root = checkpoint.get("_merge_tombstones")
+    if not isinstance(root, dict):
+        return
+    values = root.get(section)
+    if isinstance(values, set):
+        values.discard(item)
+    elif isinstance(values, list):
+        candidates = [item]
+        if isinstance(item, tuple):
+            candidates.append(list(item))
+        for candidate in candidates:
             try:
-                os.fsync(dir_fd)
-            finally:
-                os.close(dir_fd)
-        except OSError:
-            pass
-        logger.debug("Checkpoint saved")
-    except Exception as e:
-        logger.error(f"Failed to save checkpoint: {e}", exc_info=True)
+                values.remove(candidate)
+                return
+            except ValueError:
+                continue
+
+
+def _read_tombstones(memory_cp) -> dict:
+    """Normalized tombstones from a memory checkpoint's private key."""
+    out = {"pending_revisions": set(), "failed": set(),
+           "post_failures": set()}
+    root = memory_cp.get("_merge_tombstones") \
+        if isinstance(memory_cp, dict) else None
+    if not isinstance(root, dict):
+        return out
+    for section in ("pending_revisions", "failed"):
+        values = root.get(section)
+        if isinstance(values, (set, list, tuple)):
+            out[section] = {str(v) for v in values}
+    values = root.get("post_failures")
+    if isinstance(values, (set, list, tuple)):
+        for item in values:
+            if isinstance(item, (list, tuple)) and len(item) == 2:
+                out["post_failures"].add((str(item[0]), str(item[1])))
+    return out
+
+
+def _ts_or_empty(value) -> str:
+    """ISO timestamp for string comparison; missing/non-str is ''."""
+    return value if isinstance(value, str) else ""
+
+
+@contextmanager
+def _checkpoint_lock(base_dir):
+    """Exclusive cross-process lock serialising checkpoint saves.
+
+    Opens ``<base_dir>/checkpoint.json.lock`` and holds an
+    exclusive advisory lock (``fcntl.flock`` on POSIX,
+    ``msvcrt.locking`` on Windows) until the block exits. The lock
+    file itself may outlive a crashed process; the OS releases the
+    lock when the fd closes. Best effort: opening the lock file
+    propagates OSError (the save would fail anyway), but a missing
+    or failing locking mechanism proceeds unlocked with a warning
+    instead of breaking checkpoint saves.
+    """
+    lock_path = Path(base_dir) / (CHECKPOINT_FILE + ".lock")
+    lock_file = open(lock_path, "a+")
+    flock_mod = None
+    msvcrt_mod = None
+    try:
         try:
-            tmp_path.unlink(missing_ok=True)
+            import fcntl as flock_mod
+            flock_mod.flock(lock_file.fileno(), flock_mod.LOCK_EX)
+        except ImportError:
+            flock_mod = None
+            try:
+                import msvcrt as msvcrt_mod
+                lock_file.seek(0)
+                msvcrt_mod.locking(lock_file.fileno(),
+                                   msvcrt_mod.LK_LOCK, 1)
+            except ImportError:
+                msvcrt_mod = None
+                logger.warning(
+                    "No checkpoint locking available; saving unlocked")
+            except OSError as e:
+                msvcrt_mod = None
+                logger.warning(
+                    f"Checkpoint lock failed ({e}); saving unlocked")
+        except OSError as e:
+            flock_mod = None
+            logger.warning(
+                f"Checkpoint lock failed ({e}); saving unlocked")
+        yield
+    finally:
+        try:
+            if flock_mod is not None:
+                flock_mod.flock(lock_file.fileno(), flock_mod.LOCK_UN)
+            elif msvcrt_mod is not None:
+                lock_file.seek(0)
+                msvcrt_mod.locking(lock_file.fileno(),
+                                   msvcrt_mod.LK_UNLCK, 1)
         except Exception:
             pass
-        # Propagate: callers must not report success when progress was
-        # not persisted (main() turns this into a non-zero exit).
-        raise
+        lock_file.close()
+
+
+def _copy_for_merge(cp) -> dict:
+    """Deep-copy a checkpoint for merging (private keys by ref)."""
+    if not isinstance(cp, dict):
+        return {}
+    out = {}
+    for key, value in cp.items():
+        if isinstance(key, str) and key.startswith("_"):
+            out[key] = value
+        else:
+            out[key] = copy.deepcopy(value)
+    return out
+
+
+def _normalized_for_merge(cp: dict) -> dict:
+    """Known keys of a checkpoint with load-style type defaults."""
+    out = {"schema": 2}
+    schema = cp.get("schema")
+    if isinstance(schema, int) and not isinstance(schema, bool):
+        out["schema"] = schema
+    for key in _CHECKPOINT_DICT_KEYS:
+        value = cp.get(key)
+        out[key] = value if isinstance(value, dict) else {}
+    for key in _CHECKPOINT_LIST_KEYS:
+        value = cp.get(key)
+        out[key] = value if isinstance(value, list) else []
+    return out
+
+
+def _union_values(disk_list, memory_list) -> list:
+    """Union preserving disk order, then memory-only extras."""
+    out = []
+    seen = set()
+    seen_unhashable = []
+    for item in list(disk_list) + list(memory_list):
+        try:
+            hash(item)
+        except TypeError:
+            if item not in seen_unhashable:
+                seen_unhashable.append(item)
+                out.append(item)
+            continue
+        if item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
+def _union_keyed_lists(disk_list, memory_list, key_fn) -> list:
+    """Union keyed lists; memory entries win duplicate keys."""
+    out = []
+    index = {}
+    for item in disk_list:
+        key = key_fn(item)
+        if key is not None and key in index:
+            continue
+        if key is not None:
+            index[key] = len(out)
+        out.append(item)
+    for item in memory_list:
+        key = key_fn(item)
+        if key is not None and key in index:
+            out[index[key]] = item
+        else:
+            if key is not None:
+                index[key] = len(out)
+            out.append(item)
+    return out
+
+
+def _entry_url_key(entry):
+    if isinstance(entry, dict):
+        url = entry.get("url")
+    elif isinstance(entry, str):
+        url = entry
+    else:
+        url = None
+    return ("url", url) if isinstance(url, str) and url else None
+
+
+def _epub_data_key(entry):
+    if not isinstance(entry, dict):
+        return None
+    if entry.get("id") is not None:
+        return ("id", str(entry["id"]))
+    return _entry_url_key(entry)
+
+
+def _merge_meta(disk_meta, memory_meta) -> dict:
+    meta = copy.deepcopy(disk_meta)
+    for key, value in memory_meta.items():
+        if key != "username" and value is not None:
+            meta[key] = copy.deepcopy(value)
+    disk_user = disk_meta.get("username")
+    memory_user = memory_meta.get("username")
+    if isinstance(disk_user, str) and disk_user.strip():
+        meta["username"] = disk_user
+    elif isinstance(memory_user, str) and memory_user.strip():
+        meta["username"] = memory_user
+    elif "username" in memory_meta:
+        meta["username"] = copy.deepcopy(memory_user)
+    elif "username" in disk_meta:
+        meta["username"] = copy.deepcopy(disk_user)
+    else:
+        meta.pop("username", None)
+    return meta
+
+
+def _merge_known_entry(disk_entry, memory_entry):
+    """Known-post merge: later last_seen wins; first_seen = earlier."""
+    if not isinstance(disk_entry, dict) \
+            or not isinstance(memory_entry, dict):
+        return copy.deepcopy(memory_entry)
+    if _ts_or_empty(memory_entry.get("last_seen")) >= \
+            _ts_or_empty(disk_entry.get("last_seen")):
+        winner = memory_entry
+    else:
+        winner = disk_entry
+    out = copy.deepcopy(winner)
+    first_seens = [fs for fs in (
+        _ts_or_empty(disk_entry.get("first_seen")),
+        _ts_or_empty(memory_entry.get("first_seen"))) if fs]
+    if first_seens:
+        out["first_seen"] = min(first_seens)
+    return out
+
+
+def _later_record(disk_rec, memory_rec, ts_key):
+    """Whole record with the later ``ts_key`` timestamp (tie: memory)."""
+    if isinstance(disk_rec, dict) and isinstance(memory_rec, dict):
+        if _ts_or_empty(memory_rec.get(ts_key)) >= \
+                _ts_or_empty(disk_rec.get(ts_key)):
+            return copy.deepcopy(memory_rec)
+        return copy.deepcopy(disk_rec)
+    if isinstance(memory_rec, dict):
+        return copy.deepcopy(memory_rec)
+    if isinstance(disk_rec, dict):
+        return copy.deepcopy(disk_rec)
+    return copy.deepcopy(memory_rec) if memory_rec is not None \
+        else copy.deepcopy(disk_rec)
+
+
+def _merge_month(disk_month, memory_month) -> dict:
+    disk_month = disk_month if isinstance(disk_month, dict) else {}
+    memory_month = memory_month if isinstance(memory_month, dict) else {}
+    disk_known = disk_month.get("known_posts")
+    disk_known = disk_known if isinstance(disk_known, dict) else {}
+    memory_known = memory_month.get("known_posts")
+    memory_known = memory_known if isinstance(memory_known, dict) else {}
+    known = {}
+    for pid, entry in disk_known.items():
+        known[pid] = copy.deepcopy(entry)
+    for pid, entry in memory_known.items():
+        if pid in known:
+            known[pid] = _merge_known_entry(disk_known[pid], entry)
+        else:
+            known[pid] = copy.deepcopy(entry)
+    merged = {"known_posts": known}
+    merged["last_success"] = _later_record(
+        disk_month.get("last_success"),
+        memory_month.get("last_success"), "fetched_at")
+    # last_attempt: later last_try wins; attempts = max of both.
+    disk_attempt = disk_month.get("last_attempt")
+    memory_attempt = memory_month.get("last_attempt")
+    attempt = _later_record(disk_attempt, memory_attempt, "last_try")
+    if isinstance(attempt, dict):
+        values = [_int_or_zero(rec.get("attempts"))
+                  for rec in (disk_attempt, memory_attempt)
+                  if isinstance(rec, dict) and "attempts" in rec]
+        if values:
+            attempt["attempts"] = max(values)
+    merged["last_attempt"] = attempt
+    for source in (disk_month, memory_month):
+        for key, value in source.items():
+            if key not in ("known_posts", "last_success", "last_attempt"):
+                merged[key] = copy.deepcopy(value)
+    return merged
+
+
+def _merge_per_post_dicts(disk_dict, memory_dict, merge_fn) -> dict:
+    """Union per-post dicts; merge_fn resolves duplicate post keys."""
+    merged = {}
+    for pid, rec in disk_dict.items():
+        merged[pid] = copy.deepcopy(rec)
+    for pid, rec in memory_dict.items():
+        if pid in merged:
+            merged[pid] = merge_fn(disk_dict[pid], rec)
+        else:
+            merged[pid] = copy.deepcopy(rec)
+    return merged
+
+
+def _format_failure_winner(disk_rec, memory_rec):
+    """More attempts wins; tie -> later last_try -> memory."""
+    if isinstance(disk_rec, dict) and isinstance(memory_rec, dict):
+        disk_att = _int_or_zero(disk_rec.get("attempts"))
+        memory_att = _int_or_zero(memory_rec.get("attempts"))
+        if memory_att > disk_att:
+            return copy.deepcopy(memory_rec)
+        if disk_att > memory_att:
+            return copy.deepcopy(disk_rec)
+        if _ts_or_empty(memory_rec.get("last_try")) >= \
+                _ts_or_empty(disk_rec.get("last_try")):
+            return copy.deepcopy(memory_rec)
+        return copy.deepcopy(disk_rec)
+    if isinstance(memory_rec, dict):
+        return copy.deepcopy(memory_rec)
+    if isinstance(disk_rec, dict):
+        return copy.deepcopy(disk_rec)
+    return copy.deepcopy(memory_rec)
+
+
+def _failure_score(rec):
+    formats = rec.get("formats") if isinstance(rec, dict) else None
+    if not isinstance(formats, dict):
+        return (0, "")
+    attempts = 0
+    last_try = ""
+    for frec in formats.values():
+        if isinstance(frec, dict):
+            attempts = max(attempts, _int_or_zero(frec.get("attempts")))
+            last_try = max(last_try, _ts_or_empty(frec.get("last_try")))
+    return (attempts, last_try)
+
+
+def _merge_post_failure(disk_rec, memory_rec, cleared_fmts=()):
+    """Per-format winner takes each format; non-format keys (url,
+    first_failed, ...) come from the overall winner record (more
+    attempts, then later last_try, then memory), falling back to
+    the other side when the winner lacks the key. Disk formats in
+    ``cleared_fmts`` (tombstoned by this process) are excluded."""
+    if not isinstance(disk_rec, dict) \
+            or not isinstance(memory_rec, dict):
+        return copy.deepcopy(memory_rec)
+    disk_formats = disk_rec.get("formats")
+    disk_formats = disk_formats if isinstance(disk_formats, dict) else {}
+    cleared = {str(fmt) for fmt in cleared_fmts}
+    disk_formats = {fmt: frec for fmt, frec in disk_formats.items()
+                    if str(fmt) not in cleared}
+    memory_formats = memory_rec.get("formats")
+    memory_formats = memory_formats \
+        if isinstance(memory_formats, dict) else {}
+    merged_formats = {}
+    for fmt, frec in disk_formats.items():
+        merged_formats[fmt] = copy.deepcopy(frec)
+    for fmt, frec in memory_formats.items():
+        if fmt in merged_formats:
+            merged_formats[fmt] = _format_failure_winner(
+                disk_formats[fmt], frec)
+        else:
+            merged_formats[fmt] = copy.deepcopy(frec)
+    disk_view = dict(disk_rec, formats=disk_formats)
+    if _failure_score(memory_rec) >= _failure_score(disk_view):
+        winner, loser = memory_rec, disk_view
+    else:
+        winner, loser = disk_view, memory_rec
+    merged = {}
+    for source in (loser, winner):
+        for key, value in source.items():
+            if key != "formats":
+                merged[key] = copy.deepcopy(value)
+    merged["formats"] = merged_formats
+    return merged
+
+
+def _merge_post_failures(disk_pf, memory_pf, cleared) -> dict:
+    """Union per-post failure ledgers honouring format tombstones."""
+    merged = {}
+    for pid, disk_rec in disk_pf.items():
+        cleared_fmts = {fmt for (owner, fmt) in cleared
+                        if owner == str(pid)}
+        if pid in memory_pf:
+            merged[pid] = _merge_post_failure(
+                disk_rec, memory_pf[pid], cleared_fmts)
+            continue
+        if cleared_fmts:
+            if not isinstance(disk_rec, dict):
+                continue
+            formats = disk_rec.get("formats")
+            formats = formats if isinstance(formats, dict) else {}
+            remaining = {fmt: copy.deepcopy(frec)
+                         for fmt, frec in formats.items()
+                         if str(fmt) not in cleared_fmts}
+            if not remaining:
+                # Every format deliberately cleared: post is gone.
+                continue
+            merged[pid] = dict(disk_rec, formats=remaining)
+        else:
+            merged[pid] = copy.deepcopy(disk_rec)
+    for pid, memory_rec in memory_pf.items():
+        if pid not in merged:
+            merged[pid] = copy.deepcopy(memory_rec)
+    return merged
+
+
+def _merge_artifact_entry(disk_entry, memory_entry):
+    """Record with the later generated_at wins (tie: memory)."""
+    if isinstance(disk_entry, dict) and isinstance(memory_entry, dict):
+        if _ts_or_empty(memory_entry.get("generated_at")) >= \
+                _ts_or_empty(disk_entry.get("generated_at")):
+            return copy.deepcopy(memory_entry)
+        return copy.deepcopy(disk_entry)
+    if isinstance(memory_entry, dict):
+        return copy.deepcopy(memory_entry)
+    if isinstance(disk_entry, dict):
+        return copy.deepcopy(disk_entry)
+    return copy.deepcopy(memory_entry)
+
+
+def _merge_artifacts_for_post(disk_per, memory_per):
+    if not isinstance(disk_per, dict) \
+            or not isinstance(memory_per, dict):
+        return copy.deepcopy(memory_per)
+    merged = {}
+    for source in (disk_per, memory_per):
+        for key, value in source.items():
+            if not isinstance(value, dict):
+                merged[key] = copy.deepcopy(value)
+    for fmt, entry in disk_per.items():
+        if isinstance(entry, dict):
+            merged[fmt] = copy.deepcopy(entry)
+    for fmt, entry in memory_per.items():
+        if fmt in merged and isinstance(entry, dict):
+            merged[fmt] = _merge_artifact_entry(disk_per[fmt], entry)
+        elif isinstance(entry, dict):
+            merged[fmt] = copy.deepcopy(entry)
+    return merged
+
+
+def merge_checkpoints(disk: dict, memory: dict) -> dict:
+    """Merge two checkpoint dicts into one (pure function).
+
+    ``disk`` is the on-disk state re-read under the checkpoint
+    lock; ``memory`` is the calling process's in-memory state.
+    Union-style rules keep concurrent processes from losing each
+    other's progress: done-lists union in disk order; legacy
+    ``posts``/``failed``/``epub_data`` union by url (epub_data by
+    id when present) with memory winning duplicates; ``months``
+    merge per month (known_posts union, later last_seen wins,
+    first_seen = earlier, last_success = later fetched_at,
+    last_attempt = later last_try with attempts = max);
+    ``post_failures`` keep per-format winners (more attempts,
+    then later last_try); ``artifacts`` keep later generated_at
+    per format; ``pending_revisions`` union with memory winning
+    conflicts. Deliberately cleared state (memory's private
+    ``_merge_tombstones``: cleared pending identities, failed
+    urls, and post_failures post+format pairs) is subtracted
+    from the disk side so this process's clears are not
+    resurrected by its own save; a stale peer that never saw the
+    clear can still resurrect an entry (acceptable: promotion
+    and recovery re-validate against authoritative state).
+    ``meta`` keeps the
+    disk username when non-empty (both processes guard ownership
+    at load) and memory's other fields when set; ``schema`` is
+    the max. Private "_" keys are session-local: memory's are
+    kept, disk's dropped. Unknown top-level keys: memory if
+    present, else disk. Neither input is mutated.
+    """
+    disk_cp = _copy_for_merge(disk)
+    memory_cp = _copy_for_merge(memory)
+    d = _normalized_for_merge(disk_cp)
+    m = _normalized_for_merge(memory_cp)
+    tomb = _read_tombstones(memory_cp)
+    cleared_failed_keys = {("url", url)
+                           for url in tomb["failed"]}
+    disk_failed = [entry for entry in d["failed"]
+                   if _entry_url_key(entry) not in cleared_failed_keys]
+    disk_pending = {pid: rec for pid, rec in
+                    d["pending_revisions"].items()
+                    if str(pid) not in tomb["pending_revisions"]}
+    merged = {
+        "schema": max(d["schema"], m["schema"]),
+        "meta": _merge_meta(d["meta"], m["meta"]),
+        "months": _merge_per_post_dicts(
+            d["months"], m["months"], _merge_month),
+        "posts": _union_keyed_lists(d["posts"], m["posts"],
+                                    _entry_url_key),
+        "pdf_done": _union_values(d["pdf_done"], m["pdf_done"]),
+        "md_done": _union_values(d["md_done"], m["md_done"]),
+        "epub_data": _union_keyed_lists(d["epub_data"], m["epub_data"],
+                                        _epub_data_key),
+        "warc_done": _union_values(d["warc_done"], m["warc_done"]),
+        "pdfa_done": _union_values(d["pdfa_done"], m["pdfa_done"]),
+        "checked": _union_values(d["checked"], m["checked"]),
+        "failed": _union_keyed_lists(disk_failed, m["failed"],
+                                     _entry_url_key),
+        "post_failures": _merge_post_failures(
+            d["post_failures"], m["post_failures"],
+            tomb["post_failures"]),
+        "artifacts": _merge_per_post_dicts(
+            d["artifacts"], m["artifacts"], _merge_artifacts_for_post),
+        # Union by identity; memory wins conflicts (see docstring
+        # for the tombstone/stale-peer resurrection rules).
+        "pending_revisions": _merge_per_post_dicts(
+            disk_pending, m["pending_revisions"],
+            lambda _disk_rec, mem_rec: copy.deepcopy(mem_rec)),
+    }
+    for source in (disk_cp, memory_cp):
+        for key, value in source.items():
+            if key not in _CHECKPOINT_KNOWN_KEYS \
+                    and not (isinstance(key, str)
+                             and key.startswith("_")):
+                merged[key] = value
+    for key, value in memory_cp.items():
+        if isinstance(key, str) and key.startswith("_"):
+            merged[key] = value
+    return merged
+
+
+def _converge_checkpoint(checkpoint: dict, merged: dict) -> None:
+    """Replace ``checkpoint`` contents with ``merged``, in place.
+
+    Equivalent to ``checkpoint.clear(); checkpoint.update(merged)``
+    but preserves the identity of nested dicts present on both
+    sides, so references held by callers stay attached to the
+    live checkpoint instead of pointing at a detached copy.
+    """
+    for key in list(checkpoint.keys()):
+        if key not in merged:
+            del checkpoint[key]
+    for key, value in merged.items():
+        current = checkpoint.get(key)
+        if isinstance(current, dict) and isinstance(value, dict):
+            _converge_checkpoint(current, value)
+        else:
+            checkpoint[key] = value
+
+
+def _read_raw_checkpoint(path: Path) -> dict:
+    """Raw on-disk checkpoint JSON (no migration/normalization).
+
+    Missing, corrupt, or non-object content yields {} so the
+    in-memory state wins the merge. Never calls save_checkpoint.
+    """
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_checkpoint(base_dir: Path, checkpoint: dict) -> None:
+    """Save checkpoint atomically, merging with the on-disk state.
+
+    Under an exclusive cross-process lock: re-read the raw
+    on-disk checkpoint, merge it with ``checkpoint``
+    (``merge_checkpoints``), write the result via a unique temp
+    file in the same dir + fsync + os.replace, then converge
+    ``checkpoint`` to the merged state. On write failure the
+    exception propagates (callers must not report success when
+    progress was not persisted) and ``checkpoint`` is left
+    unmodified.
+    """
+    path = base_dir / CHECKPOINT_FILE
+    with _checkpoint_lock(base_dir):
+        merged = merge_checkpoints(_read_raw_checkpoint(path),
+                                   checkpoint)
+        # Private in-memory keys (starting with "_") never persist.
+        to_save = {
+            k: v for k, v in merged.items() if not k.startswith("_")
+        }
+        tmp_path = path.with_name(
+            f"{path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex}")
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                f.write(json.dumps(to_save, indent=2,
+                                   ensure_ascii=False))
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, path)
+            try:
+                dir_fd = os.open(base_dir, os.O_RDONLY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+            except OSError:
+                pass
+        except Exception as e:
+            logger.error(f"Failed to save checkpoint: {e}",
+                         exc_info=True)
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+            raise
+        _converge_checkpoint(checkpoint, merged)
+        logger.debug("Checkpoint saved")
 
 # -------------------- Month ledger (schema v2) --------------------
 
@@ -6310,8 +6922,9 @@ async def archive_post(
         # H5: checkpoint pending_revisions are persisted the
         # moment they change (store/replace/clear), not only at
         # run()'s periodic saves, so a kill loses nothing held
-        # solely in memory. save_checkpoint never mutates the
-        # dict, so a failure cannot corrupt in-memory state.
+        # solely in memory. save_checkpoint converges the dict
+        # only after a successful write, so a failure cannot
+        # corrupt in-memory state.
         if not read_only:
             save_checkpoint(base_dir, checkpoint)
 
@@ -6320,9 +6933,11 @@ async def archive_post(
         if ckpt_pending is None:
             return
         _fp = ckpt_pending_fp
+        _identity = post_identity_key(post_info)
+        _tombstone_add(checkpoint, "pending_revisions", _identity)
         pendings = checkpoint.get("pending_revisions")
         if isinstance(pendings, dict):
-            pendings.pop(post_identity_key(post_info), None)
+            pendings.pop(_identity, None)
         ckpt_pending = None
         ckpt_pending_fp = None
         if pending_fp == _fp:
@@ -7117,6 +7732,8 @@ async def archive_post(
                           "captured_at": _utc_now_iso(), "url": url}
                 checkpoint.setdefault("pending_revisions", {})[
                     post_identity_key(post_info)] = _entry
+                _tombstone_discard(checkpoint, "pending_revisions",
+                                   post_identity_key(post_info))
                 ckpt_pending = dict(_entry)
                 ckpt_pending_fp = capture_fingerprint
                 pending_fp = capture_fingerprint
@@ -8377,6 +8994,8 @@ async def _run_recovery(args, base_dir, checkpoint):
                 final_assess.get(f) for f in check_fmts)
             if complete:
                 pendings_now = checkpoint.get("pending_revisions")
+                _tombstone_add(checkpoint, "pending_revisions",
+                               identity)
                 if isinstance(pendings_now, dict):
                     pendings_now.pop(identity, None)
                 for _f in list(failure_fmts):
