@@ -437,6 +437,7 @@ class _FakePinnedResp:
         self.status = status
         self.headers = headers or {}
         self._chunks = list(chunks)
+        self.closed = False
 
     def stream(self, amt=65536, decode_content=None):
         yield from self._chunks
@@ -447,7 +448,7 @@ class _FakePinnedResp:
         return data
 
     def close(self):
-        pass
+        self.closed = True
 
 
 class _FakePoolBase:
@@ -722,3 +723,58 @@ def test_run_builds_db_only_year(tmp_path, monkeypatch, capsys):
     code = asyncio.run(lj_archiver.run(args))
     assert code == 0
     assert built == [2024, 2025]
+
+
+# --- Group F: review5 pass (resp.close, proxy_ssl_context) ------------------
+
+def test_pinned_resp_closed_on_success_error_and_oversize(tmp_path, monkeypatch):
+    made = []
+
+    def handler_maker(resp):
+        def handler(m, u, h):
+            made.append(resp)
+            return resp
+        return handler
+
+    # success path
+    _install_fake_pools(monkeypatch, handler_maker(
+        _FakePinnedResp(200, {}, (b"IMG",))))
+    soup, md_dir = _embed_one(tmp_path)
+    downloaded, _r = _embed(soup, md_dir)
+    assert downloaded == 1
+    assert made[-1].closed is True
+
+    # non-200: body never read, resp still closed
+    _install_fake_pools(monkeypatch, handler_maker(
+        _FakePinnedResp(404, {}, (b"nope",))))
+    soup, md_dir = _embed_one(tmp_path)
+    downloaded, records = _embed(soup, md_dir)
+    assert downloaded == 0
+    assert made[-1].closed is True
+
+    # oversize: exception mid-stream, resp still closed
+    monkeypatch.setattr(lj_archiver, "MAX_IMAGE_BYTES", 10)
+    _install_fake_pools(monkeypatch, handler_maker(
+        _FakePinnedResp(200, {}, (b"0123456789ABCDEF",))))
+    soup, md_dir = _embed_one(tmp_path)
+    downloaded, records = _embed(soup, md_dir)
+    assert downloaded == 0
+    assert "too large" in records[0]["error"]
+    assert made[-1].closed is True
+
+
+def test_pinned_https_proxy_passes_proxy_ssl_context(tmp_path, monkeypatch):
+    import ssl as _ssl
+    monkeypatch.setenv("HTTPS_PROXY", "https://127.0.0.1:8888")
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+    _install_fake_pools(
+        monkeypatch,
+        lambda m, u, h: _FakePinnedResp(200, {}, (b"IMG",)))
+    soup, md_dir = _embed_one(tmp_path)
+    downloaded, _r = _embed(soup, md_dir)
+    assert downloaded == 1
+    (manager,) = _FakeProxyManager.instances
+    assert manager.args[0] == "https://127.0.0.1:8888"
+    ctx = manager.kwargs.get("proxy_ssl_context")
+    assert isinstance(ctx, _ssl.SSLContext)

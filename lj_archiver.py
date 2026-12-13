@@ -50,6 +50,7 @@ import mimetypes
 import os
 import re
 import socket
+import ssl
 import sqlite3
 import subprocess
 import sys
@@ -547,9 +548,15 @@ def _pinned_fetch_once(url: str, ips: list[str], proxy_url):
         ip_url = urlunsplit((scheme, f"{netloc_ip}:{port}", path, "", ""))
         pool = None
         manager = None
+        resp = None
         try:
             if proxy_url:
                 manager_kwargs = {"timeout": timeout, "retries": retries}
+                if urlparse(proxy_url).scheme == "https":
+                    # HTTPS proxy itself: verify it with a default
+                    # CA context (not the origin's hostname checks).
+                    manager_kwargs["proxy_ssl_context"] = (
+                        ssl.create_default_context())
                 if scheme == "https":
                     manager_kwargs.update({
                         "server_hostname": hostname,
@@ -601,6 +608,14 @@ def _pinned_fetch_once(url: str, ips: list[str], proxy_url):
             last_exc = e
             continue
         finally:
+            # With preload_content=False the response owns the
+            # connection until closed/released; close it first,
+            # then the pool/manager (connections are not reused).
+            if resp is not None:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
             if pool is not None:
                 try:
                     pool.close()

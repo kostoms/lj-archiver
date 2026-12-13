@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed (external review pass)
+- Pinned image responses are now explicitly closed (`resp.close()` before pool/manager teardown) on success, error-status, oversize, and stream-error paths; `urllib3` is bounded to `>=2.8.0,<3.0.0`; HTTPS proxies get an explicit default `proxy_ssl_context`. Real loopback TLS/CONNECT integration tests added (pinned direct + pinned-IP CONNECT proxy, wrong-hostname refusal)
 - Yearly EPUB builds now include every valid stored post of the year (union of the checkpoint post list and the yearly DB), so previously archived posts survive a recollection that no longer lists them; an expected post that is missing/corrupt still fails that year's build
 - Image dedup by SHA-256 is canonical by content: the stored filename extension comes from the bytes' magic numbers (or the existing images row), so the same bytes served as .jpg and .png resolve to one media file in every chapter; a same-size corrupt media file is now detected by hash and rewritten
 - Image downloads are hardened: streaming with a 32MB cap, non-public (private/reserved/loopback/link-local/CGNAT and any non-global) resolved addresses refused, manual redirect following (<=5 hops, each hop validated), http/https only
