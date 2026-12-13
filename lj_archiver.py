@@ -609,6 +609,7 @@ def write_warc(path: Path, url: str, html: str, date_iso: str) -> None:
 EPUB_YEAR_DIRNAME = "epub"
 EPUB_DB_FILENAME = "index.sqlite3"
 EPUB_SCHEMA_VERSION = "1"
+EPUB_SUPPORTED_SCHEMA_VERSIONS = frozenset({"1"})
 
 _YEAR_SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -674,6 +675,26 @@ def _image_ext(local_name: str, mime_type: str) -> str:
     return ".bin"
 
 
+def _sniff_image_ext(data: bytes) -> str | None:
+    """Canonical extension from magic bytes (None if unknown).
+
+    Dedup is by SHA-256 of the actual bytes, so the stored media
+    filename must not depend on the (possibly wrong) URL extension:
+    the same bytes served as .jpg and as .png are one image.
+    """
+    if data[:3] == b"\xff\xd8\xff":
+        return ".jpg"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return ".png"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return ".gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return ".webp"
+    if data[:2] == b"BM":
+        return ".bmp"
+    return None
+
+
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_name(
@@ -717,19 +738,51 @@ class YearEpubStore:
             # Default (DELETE) journal mode: read-only opens must
             # create no -wal/-shm sidecar files.
             self._conn.executescript(_YEAR_SCHEMA)
-            self._conn.execute(
-                "INSERT OR IGNORE INTO meta(key, value) VALUES"
-                " ('schema_version', ?)",
-                (EPUB_SCHEMA_VERSION,),
-            )
-            self._conn.commit()
+            version = self._read_schema_version()
+            if version is None:
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO meta(key, value) VALUES"
+                    " ('schema_version', ?)",
+                    (EPUB_SCHEMA_VERSION,),
+                )
+                self._conn.commit()
+            elif version not in EPUB_SUPPORTED_SCHEMA_VERSIONS:
+                self.close()
+                raise RuntimeError(
+                    f"EPUB database {self.db_path} has schema "
+                    f"version {version!r}; this version supports "
+                    f"{sorted(EPUB_SUPPORTED_SCHEMA_VERSIONS)}. "
+                    "Upgrade lj-archiver or rebuild the epub/ "
+                    "directory from scratch."
+                )
         elif self.db_path.exists():
             uri = f"file:{self.db_path.as_posix()}?mode=ro"
             self._conn = sqlite3.connect(uri, uri=True)
             self._conn.row_factory = sqlite3.Row
             self._conn.execute("PRAGMA foreign_keys=ON")
+            try:
+                version = self._read_schema_version()
+            except sqlite3.Error as e:
+                logger.error(
+                    f"EPUB database {self.db_path} unreadable ({e}); "
+                    "treating as missing")
+                self.close()
+                version = "unreadable"
+            if version not in EPUB_SUPPORTED_SCHEMA_VERSIONS:
+                if version != "unreadable":
+                    logger.error(
+                        f"EPUB database {self.db_path} has unsupported "
+                        f"schema version {version!r}; treating as missing")
+                self.close()
+                self.missing = True
         else:
             self.missing = True
+
+    def _read_schema_version(self) -> str | None:
+        row = self._conn.execute(
+            "SELECT value FROM meta WHERE key = 'schema_version'"
+        ).fetchone()
+        return row[0] if row else None
 
     def close(self):
         if self._conn is not None:
@@ -749,17 +802,45 @@ class YearEpubStore:
         """Store binary image bytes deduplicated by SHA-256.
 
         Returns {"sha256", "relative_path", "mime_type", "size_bytes"}.
-        The file is written atomically; an existing file with the
-        same hash is verified by size and left untouched.
+        One SHA-256 has exactly one stored filename: an existing
+        images row's relative_path wins; otherwise the extension is
+        canonicalized from the bytes' magic numbers. An existing
+        file is re-hashed and atomically rewritten when its content
+        does not match (same-size corruption must be recoverable).
         """
         sha = hashlib.sha256(data).hexdigest()
         basis = local_name or source_url
         mime = mimetypes.guess_type(basis)[0] or "application/octet-stream"
-        ext = _image_ext(basis, mime)
-        relative_path = f"images/{sha}{ext}"
-        target = self.media_dir / f"{sha}{ext}"
-        if not (target.exists()
-                and target.stat().st_size == len(data)):
+        existing = None
+        if self._conn is not None:
+            try:
+                existing = self._conn.execute(
+                    "SELECT relative_path, mime_type FROM images"
+                    " WHERE sha256 = ?", (sha,),
+                ).fetchone()
+            except sqlite3.Error:
+                existing = None
+        if existing is not None and existing["relative_path"]:
+            relative_path = existing["relative_path"]
+            mime = existing["mime_type"] or mime
+        else:
+            sniffed = _sniff_image_ext(data)
+            if sniffed:
+                ext = sniffed
+                mime = (mimetypes.guess_type("x" + ext)[0]
+                        or mime)
+            else:
+                ext = _image_ext(basis, mime)
+            relative_path = f"images/{sha}{ext}"
+        target = self.media_dir / Path(relative_path).name
+        intact = False
+        try:
+            intact = (target.is_file()
+                      and hashlib.sha256(target.read_bytes()).hexdigest()
+                      == sha)
+        except OSError:
+            intact = False
+        if not intact:
             _atomic_write_bytes(target, data)
         return {"sha256": sha, "relative_path": relative_path,
                 "mime_type": mime, "size_bytes": len(data)}
@@ -1223,6 +1304,45 @@ async def retry_pending_epub_images(base_dir, checkpoint) -> dict:
 
 
 # -------------------- Yearly EPUB book building --------------------
+def _validate_epub_book(path, expected_post_ids=()) -> tuple[bool, str]:
+    """Structural EPUB validation shared by build and read-only.
+
+    Checks: readable zip with intact entries, epub mimetype,
+    container.xml, an .opf package file, a nav document, and a
+    chapter file for every expected post id.
+    """
+    path = Path(path)
+    if not path.is_file():
+        return False, f"book file missing: {path}"
+    try:
+        zf = zipfile.ZipFile(path)
+    except (OSError, zipfile.BadZipFile) as e:
+        return False, f"not a readable zip: {e}"
+    with zf:
+        bad = zf.testzip()
+        if bad is not None:
+            return False, f"corrupt zip entry: {bad}"
+        names = zf.namelist()
+        if "mimetype" not in names:
+            return False, "missing mimetype"
+        try:
+            mimetype = zf.read("mimetype").strip()
+        except (OSError, KeyError, zipfile.BadZipFile) as e:
+            return False, f"unreadable mimetype: {e}"
+        if mimetype != b"application/epub+zip":
+            return False, f"wrong mimetype: {mimetype!r}"
+        if not any(n.endswith("container.xml") for n in names):
+            return False, "missing container.xml"
+        if not any(n.endswith(".opf") for n in names):
+            return False, "missing .opf"
+        if not any(n.endswith("nav.xhtml") for n in names):
+            return False, "missing nav"
+        for pid in expected_post_ids or ():
+            if not any(n.endswith(f"{pid}.xhtml") for n in names):
+                return False, f"missing chapter for {pid}"
+    return True, "ok"
+
+
 def build_year_epub(base_dir, username, year, expected_post_ids) -> dict:
     """Build epub/<year>/<UserName>.<year>.epub atomically from the DB.
 
@@ -1246,8 +1366,7 @@ def build_year_epub(base_dir, username, year, expected_post_ids) -> dict:
 
     if not EPUB_AVAILABLE:
         return fail("EbookLib not installed. Install: pip install ebooklib")
-    if not expected_post_ids:
-        return fail("no posts for this year")
+    expected_post_ids = list(expected_post_ids or [])
 
     try:
         store = YearEpubStore(base_dir, year, create=False)
@@ -1262,6 +1381,11 @@ def build_year_epub(base_dir, username, year, expected_post_ids) -> dict:
     try:
         posts = []
         with store:
+            # Expected posts are strict: missing/corrupt fails the
+            # year. The book also includes every other valid stored
+            # post of this year (union), so previously archived
+            # posts survive a recollection that no longer lists
+            # them; corrupt extras are skipped with a warning.
             for pid in expected_post_ids:
                 try:
                     ok, reason = store.verify_post(pid)
@@ -1270,6 +1394,25 @@ def build_year_epub(base_dir, username, year, expected_post_ids) -> dict:
                 if not ok:
                     return fail(f"post {pid} incomplete: {reason}")
                 posts.append(store.get_post(pid))
+            try:
+                stored_ids = [p["id"] for p in store.list_posts()]
+            except sqlite3.Error as e:
+                return fail(f"database error: {e}")
+            for pid in stored_ids:
+                if pid in expected_post_ids:
+                    continue
+                try:
+                    ok, reason = store.verify_post(pid)
+                except sqlite3.Error:
+                    ok, reason = False, "database error"
+                if ok:
+                    posts.append(store.get_post(pid))
+                else:
+                    logger.warning(
+                        f"EPUB {year}: stored post {pid} not included "
+                        f"in book (incomplete: {reason})")
+            if not posts:
+                return fail("no posts for this year")
             posts.sort(key=lambda p: (p.get("date") or "",
                                       p.get("title") or ""))
 
@@ -1299,12 +1442,16 @@ def build_year_epub(base_dir, username, year, expected_post_ids) -> dict:
                         file_name=f"{post['id']}.xhtml",
                         lang=language,
                     )
-                    available_names = set()
+                    # stem (sha256) -> canonical stored filename:
+                    # html written under a different URL extension
+                    # still resolves to the one deduped media file.
+                    available_by_stem = {}
                     for img in post.get("images") or []:
                         if (img.get("status") == "downloaded"
                                 and img.get("relative_path")):
                             stored = Path(img["relative_path"]).name
-                            available_names.add(stored)
+                            stem = stored.rsplit(".", 1)[0]
+                            available_by_stem[stem] = stored
                             book_name = f"images/{stored}"
                             if book_name not in added_images:
                                 item = epub.EpubImage()
@@ -1316,10 +1463,13 @@ def build_year_epub(base_dir, username, year, expected_post_ids) -> dict:
                         else:
                             unavailable += 1
 
-                    def _rewrite(match, _avail=available_names):
+                    def _rewrite(match, _avail=available_by_stem):
                         quote, name = match.group(1), match.group(2)
-                        if Path(name).name in _avail:
-                            return f'src={quote}images/{Path(name).name}{quote}'
+                        base = Path(name).name
+                        stem = base.rsplit(".", 1)[0] if "." in base else base
+                        canonical = _avail.get(stem)
+                        if canonical is not None:
+                            return f'src={quote}images/{canonical}{quote}'
                         return match.group(0)
 
                     post_html = re.sub(
@@ -1356,22 +1506,10 @@ def build_year_epub(base_dir, username, year, expected_post_ids) -> dict:
             epub.write_epub(str(tmp_path), book)
 
         # Validate the tmp book before replacing the previous one.
-        with zipfile.ZipFile(tmp_path) as zf:
-            bad = zf.testzip()
-            if bad is not None:
-                raise ValueError(f"corrupt zip entry: {bad}")
-            names = zf.namelist()
-            if "mimetype" not in names:
-                raise ValueError("missing mimetype")
-            if not any(n.endswith("META-INF/container.xml") or n.endswith("container.xml") for n in names):
-                raise ValueError("missing container.xml")
-            if not any(n.endswith(".opf") for n in names):
-                raise ValueError("missing .opf")
-            if not any(n.endswith("nav.xhtml") for n in names):
-                raise ValueError("missing nav")
-            for post in posts:
-                if not any(n.endswith(f"{post['id']}.xhtml") for n in names):
-                    raise ValueError(f"missing chapter for {post['id']}")
+        valid, reason = _validate_epub_book(
+            tmp_path, [p["id"] for p in posts])
+        if not valid:
+            raise ValueError(reason)
         os.replace(tmp_path, target)
         tmp_path = None
     except Exception as e:
@@ -2667,7 +2805,8 @@ async def run(args):
                                            create=False) as store:
                             counters = store.image_counters()
                     except sqlite3.Error:
-                        counters = totals
+                        counters = {"downloaded": 0, "unavailable": 0,
+                                    "retryable_failed": 0}
                     for key in totals:
                         totals[key] += counters.get(key, 0)
                 stats.epub_image_stats = totals

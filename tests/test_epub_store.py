@@ -187,7 +187,8 @@ def test_corrupt_db_verify_returns_false_not_raise(tmp_path):
     db.write_bytes(b"not a sqlite file at all")
     try:
         store = lj_archiver.YearEpubStore(tmp_path, 2024, create=False)
-        store._conn.execute("PRAGMA foreign_keys=ON")
+        # Unreadable DB -> missing-state (schema check at open).
+        assert store.missing is True
         ok, _reason = store.verify_post("x")
         assert ok is False
         store.close()
