@@ -318,7 +318,7 @@ Note that comments are part of the fingerprint: newly added or edited comments c
 Failures are tracked per post and per format in `checkpoint.json` (`post_failures`), each record holding `kind`, `attempts`, `last_error`, `last_try`, and `next_retry_at`. Kinds:
 
 - **transient** — e.g. HTTP 408/425/429/5xx, timeouts, OS/disk errors. Retried (in recovery) once due.
-- **permanent** — HTTP 404/410 (source or image gone). Never retried automatically; see `--retry-permanent`.
+- **permanent** — HTTP 404/410 (source or image gone). Not retried automatically; in normal runs such posts are skipped (reported as `Permanent gaps`). See `--retry-permanent`.
 - **blocked** — HTTP 401/403, login walls, captchas, adult-confirmation pages. Reported, not retried by recovery.
 - **suspect** — missing entry container / unexpected page layout (possible error or interstitial page instead of the post). Retried like transient.
 
@@ -495,11 +495,11 @@ Add to crontab (`crontab -e`):
 
 ```bash
 # Daily discovery: fetch due months (default --refresh-months 2) and archive new posts
-0 2 * * * cd /path/to/lj-archiver && LJ_REFRESH_MONTHS=2 /path/to/lj-archiver/venv/bin/python /path/to/lj-archiver/lj_archiver.py >> logs/cron.log 2>&1
+0 2 * * * cd /path/to/lj-archiver && mkdir -p logs && LJ_REFRESH_MONTHS=2 /path/to/lj-archiver/venv/bin/python /path/to/lj-archiver/lj_archiver.py >> logs/cron.log 2>&1
 # Weekly content refresh of posts published in the last 90 days (opt-in; off unless requested)
-0 3 * * 1 cd /path/to/lj-archiver && /path/to/lj-archiver/venv/bin/python /path/to/lj-archiver/lj_archiver.py --refresh-posts-days 90 >> logs/cron-refresh.log 2>&1
+0 3 * * 1 cd /path/to/lj-archiver && mkdir -p logs && /path/to/lj-archiver/venv/bin/python /path/to/lj-archiver/lj_archiver.py --refresh-posts-days 90 >> logs/cron-refresh.log 2>&1
 # Periodic failure-only recovery (archive-wide, no calendar fetching)
-0 4 * * * cd /path/to/lj-archiver && /path/to/lj-archiver/venv/bin/python /path/to/lj-archiver/lj_archiver.py --retry-failed-only >> logs/cron-recovery.log 2>&1
+0 4 * * * cd /path/to/lj-archiver && mkdir -p logs && /path/to/lj-archiver/venv/bin/python /path/to/lj-archiver/lj_archiver.py --retry-failed-only >> logs/cron-recovery.log 2>&1
 ```
 
 Credentials must be available to the cron environment: put `LJ_USERNAME`/`LJ_PASSWORD` in a `.env` file in the project directory (see `.env.example`) or in the crontab environment. The exit code is non-zero if any post or the EPUB file failed to archive, so cron mail/logs will surface failures. (A recovery run whose only remaining failures are not yet due, blocked, or permanent stays exit 0; see "Failure Ledger and Recovery" above.)
@@ -519,7 +519,8 @@ Credentials must be available to the cron environment: put `LJ_USERNAME`/`LJ_PAS
 - **Credentials**: Never commit passwords to version control. Use environment variables.
 - **Storage state**: A `--storage-state`/`LJ_STORAGE_STATE` file contains session cookies — treat it like a password: never commit it (add it to `.gitignore`), never share or log it; the tool chmods it `0600` best-effort on Unix.
 - **Logs**: Log files contain URLs but not passwords. They're stored locally only.
-- **Network**: The tool only connects to LiveJournal servers.
+- **Network**: Connects to LiveJournal for pages/login/calendar and to image
+  hosts for post images (SSRF protections: IP validation, redirect/size limits).
 - **Data**: All archived data is stored locally on your machine.
 - **Browser**: Playwright downloads Chromium to `~/.cache/ms-playwright/` (Linux/macOS) or `%USERPROFILE%\AppData\Local\ms-playwright\` (Windows)
 
@@ -551,7 +552,7 @@ This tool is for personal use to archive your own LiveJournal content. Respect L
 
 ## Support
 
-- **Issues**: report problems through your local copy's issue tracker (this project is currently distributed as a local checkout without a public remote)
+- **Issues**: report problems through your local copy's issue tracker
 - **Documentation**: This README and inline code comments
 - **Logs**: Check `archive/logs/` for detailed operation logs
 

@@ -319,7 +319,7 @@ python lj_archiver.py --username мойлогин
 Ошибки отслеживаются по каждому посту и формату в `checkpoint.json` (`post_failures`); каждая запись хранит `kind`, `attempts`, `last_error`, `last_try` и `next_retry_at`. Виды ошибок:
 
 - **transient** — например HTTP 408/425/429/5xx, таймауты, ошибки ОС/диска. Повторяются (при восстановлении) когда наступает срок.
-- **permanent** — HTTP 404/410 (источник или изображение исчезли). Автоматически не повторяются; см. `--retry-permanent`.
+- **permanent** — HTTP 404/410 (источник или изображение исчезли). Автоматически не повторяются; в обычных запусках такие посты пропускаются (сообщаются как `Permanent gaps`). См. `--retry-permanent`.
 - **blocked** — HTTP 401/403, стены входа, капчи, страницы подтверждения возраста. Сообщаются, но восстановлением не повторяются.
 - **suspect** — отсутствует контейнер записи / неожиданная вёрстка страницы (возможна страница ошибки или промежуточная вместо поста). Повторяется как transient.
 
@@ -496,11 +496,11 @@ python lj_archiver.py --username мойлогин
 
 ```bash
 # Ежедневное обнаружение: извлекать due-месяцы (по умолчанию --refresh-months 2) и архивировать новые посты
-0 2 * * * cd /path/to/lj-archiver && LJ_REFRESH_MONTHS=2 /path/to/lj-archiver/venv/bin/python /path/to/lj-archiver/lj_archiver.py >> logs/cron.log 2>&1
+0 2 * * * cd /path/to/lj-archiver && mkdir -p logs && LJ_REFRESH_MONTHS=2 /path/to/lj-archiver/venv/bin/python /path/to/lj-archiver/lj_archiver.py >> logs/cron.log 2>&1
 # Еженедельное обновление содержимого постов, опубликованных за последние 90 дней (опционально; без запроса выключено)
-0 3 * * 1 cd /path/to/lj-archiver && /path/to/lj-archiver/venv/bin/python /path/to/lj-archiver/lj_archiver.py --refresh-posts-days 90 >> logs/cron-refresh.log 2>&1
+0 3 * * 1 cd /path/to/lj-archiver && mkdir -p logs && /path/to/lj-archiver/venv/bin/python /path/to/lj-archiver/lj_archiver.py --refresh-posts-days 90 >> logs/cron-refresh.log 2>&1
 # Периодическое восстановление только ошибок (по всему архиву, без извлечения календаря)
-0 4 * * * cd /path/to/lj-archiver && /path/to/lj-archiver/venv/bin/python /path/to/lj-archiver/lj_archiver.py --retry-failed-only >> logs/cron-recovery.log 2>&1
+0 4 * * * cd /path/to/lj-archiver && mkdir -p logs && /path/to/lj-archiver/venv/bin/python /path/to/lj-archiver/lj_archiver.py --retry-failed-only >> logs/cron-recovery.log 2>&1
 ```
 
 Учётные данные должны быть доступны окружению cron: поместите `LJ_USERNAME`/`LJ_PASSWORD` в файл `.env` в директории проекта (см. `.env.example`) или в окружение crontab. Код выхода ненулевой, если какой-либо пост или EPUB-файл не удалось заархивировать, поэтому сбои будут видны в логах cron. (Запуск восстановления, у которого остались только не-due, blocked или permanent ошибки, завершается с кодом 0; см. «Журнал ошибок и восстановление» выше.)
@@ -520,7 +520,9 @@ python lj_archiver.py --username мойлогин
 - **Учетные данные**: Никогда не размещайте пароли в системе контроля версий. Используйте переменные окружения.
 - **Storage state**: Файл `--storage-state`/`LJ_STORAGE_STATE` содержит session cookies — относитесь к нему как к паролю: никогда не коммитьте его (добавьте в `.gitignore`), не делитесь им и не логируйте его; инструмент best-effort выставляет ему `chmod 600` в Unix.
 - **Логи**: Лог-файлы содержат URL, но не пароли. Они хранятся только локально.
-- **Сеть**: Инструмент подключается только к серверам LiveJournal.
+- **Сеть**: Подключается к LiveJournal для страниц/входа/календаря и к
+  хостам изображений для картинок постов (защита от SSRF: проверка IP,
+  лимиты перенаправлений и размера).
 - **Данные**: Все архивированные данные хранятся локально на вашей машине.
 - **Браузер**: Playwright загружает Chromium в `~/.cache/ms-playwright/` (Linux/macOS) или `%USERPROFILE%\AppData\Local\ms-playwright\` (Windows)
 
@@ -552,7 +554,7 @@ GNU Affero General Public License v3.0 (или новее) - см. файл LICE
 
 ## Поддержка
 
-- **Проблемы**: сообщайте через трекер проблем вашей локальной копии (проект сейчас распространяется как локальная копия без публичного remote)
+- **Проблемы**: сообщайте через трекер проблем вашей локальной копии
 - **Документация**: Этот README и встроенные комментарии в коде
 - **Логи**: Проверьте `archive/logs/` для подробных логов операций
 

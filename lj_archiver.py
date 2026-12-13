@@ -5571,8 +5571,6 @@ def assess_post_outputs(base_dir, post_info, checkpoint, *, pdf, md, epub,
         return _manifest_matches(manifest, fmt, candidates)
 
     base_dir = Path(base_dir)
-    url = str(post_info.get("url") or "")
-    title = str(post_info.get("title") or "")
     paths = _post_paths(base_dir, post_info, checkpoint)
     result = {}
     if pdf:
@@ -8312,7 +8310,6 @@ async def run(args):
     else:
         processed = await _process_posts(context)
 
-    success_count = processed["success_count"]
     failed_count = processed["failed_count"]
     stats = processed["stats"]
     strict_abort = processed["strict_abort"]

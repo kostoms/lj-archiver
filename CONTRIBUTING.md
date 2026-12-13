@@ -54,6 +54,9 @@ pip install -r requirements.txt
 playwright install
 ```
 
+For reproducible installs, use `pip install -r requirements.lock.txt` instead
+(regenerate via `uv pip compile requirements.txt --universal --python-version 3.9 --output-file requirements.lock.txt`); `requirements.txt` stays the minimum-version source of truth.
+
 ### 2. Configuration
 
 ```bash
@@ -68,6 +71,7 @@ Tests are local/offline — no network, Chromium, or LiveJournal access required
 ```bash
 pip install -r requirements-dev.txt
 venv/bin/python -m pytest -q
+venv/bin/python -m pyflakes lj_archiver.py
 ```
 
 ## Coding Standards
