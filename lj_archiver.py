@@ -4193,19 +4193,81 @@ def _tag_classes(tag) -> list:
     return [str(c) for c in classes]
 
 
-# Comment-node heuristic (matches the synthetic LJ-style fixtures):
-# an element is one comment node when its class tokens include
-# "b-comment"/"lj-comment" or its id starts with "ljc_".
+# Comment-node detection is heuristic (issue #9 item 2): real LJ
+# markup variants may still differ from every rule below. What this
+# now guarantees is honesty instead of silence — a recognized
+# comments container holding text but zero recognized comment nodes
+# is flagged 'unrecognized'/'partial' (see
+# extract_comments_structured) rather than silently 'complete'.
+#
+# "Strong" legacy matches keep their historical semantics: a class
+# token exactly "b-comment"/"lj-comment" or an id starting "ljc_"
+# is one comment node wherever it appears, including nested reply
+# comments inside another comment (the comments_nested fixture
+# pins count == 3). "Weak" broadened matches — any class token or
+# id containing "comment" (case-insensitive), e.g. comment-item,
+# comment-reply, user-comment — are counted only outermost-first:
+# a weak match with an already-counted ancestor is a sub-element
+# of that comment (comment-text, comment-reply, comment-author)
+# and must not double-count it.
 _COMMENT_NODE_CLASSES = {"b-comment", "lj-comment"}
+
+# Substrings (in any class token or the id, case-insensitive) that
+# mark chrome rather than a comment node: reply forms/counts/links
+# and add-comment controls, the legitimate no-comments empty
+# markers, and container/list wrappers whose descendant items are
+# the actual comment nodes.
+_COMMENT_EXCLUDED_SUBSTRINGS = (
+    "comment-form", "add-comment", "comments-count", "comment-count",
+    "comment-link", "make-comment", "no-comment",
+    "comments-wrapper", "comments-content", "comments-list",
+    "comment-list", "comments-thread", "comment-thread",
+    "comments-container", "comment-container",
+)
+
+# Form controls themselves are never comment nodes.
+_COMMENT_CONTROL_TAGS = {"form", "textarea", "button"}
+
+
+def _comment_node_kind(tag):
+    """'strong', 'weak', or None for a potential comment node tag."""
+    if (tag.name or "").lower() in _COMMENT_CONTROL_TAGS:
+        return None
+    tokens = [t.lower() for t in _tag_classes(tag)]
+    tag_id = str(tag.get("id") or "").lower()
+    haystacks = tokens + [tag_id]
+    if any(s in h for s in _COMMENT_EXCLUDED_SUBSTRINGS
+           for h in haystacks):
+        return None
+    if set(tokens) & _COMMENT_NODE_CLASSES or tag_id.startswith("ljc_"):
+        return "strong"
+    if any("comment" in h for h in haystacks):
+        return "weak"
+    return None
 
 
 def _comment_nodes(container) -> list:
     nodes = []
+    counted = set()
     for tag in container.find_all(True):
-        tag_id = str(tag.get("id") or "")
-        if (set(_tag_classes(tag)) & _COMMENT_NODE_CLASSES) \
-                or tag_id.startswith("ljc_"):
-            nodes.append(tag)
+        kind = _comment_node_kind(tag)
+        if kind is None:
+            continue
+        if kind == "weak":
+            # Outermost only: skip when a counted ancestor already
+            # represents this comment (nested replies, author/text
+            # sub-elements).
+            ancestor = tag.parent
+            nested = False
+            while ancestor is not None and ancestor is not container:
+                if id(ancestor) in counted:
+                    nested = True
+                    break
+                ancestor = ancestor.parent
+            if nested:
+                continue
+        nodes.append(tag)
+        counted.add(id(tag))
     return nodes
 
 
@@ -4229,32 +4291,71 @@ def _soup_expander_count(container) -> int:
     return count
 
 
+def _container_has_unrecognized_text(container) -> bool:
+    """True when the container carries real text we cannot attribute
+    to recognized comment nodes: non-empty collapsed text outside
+    no-comment markers, script/style, buttons and expander chrome.
+    A no-comment marker anywhere makes the container a legitimate
+    empty state (mirroring has_comments), never unrecognized.
+    """
+    parts = []
+    for string in container.find_all(string=True):
+        ancestor = string.parent
+        skip = False
+        while ancestor is not None and ancestor is not container:
+            name = (ancestor.name or "").lower()
+            tokens = [t.lower() for t in _tag_classes(ancestor)]
+            if name in ("script", "style", "button") \
+                    or any("no-comment" in t for t in tokens):
+                skip = True
+                break
+            if any("expand" in t for t in tokens):
+                skip = True
+                break
+            ancestor = ancestor.parent
+        if not skip:
+            parts.append(str(string))
+    return bool(" ".join(" ".join(parts).split()))
+
+
 def extract_comments_structured(soup) -> dict:
     """Extract the comments subtree independently of the entry div.
 
     Returns {'comments_html', 'count', 'expanders_found',
-    'expanders_clicked', 'expanders_failed', 'complete'}. ``count``
-    is the number of comment nodes (see _COMMENT_NODE_CLASSES /
-    ``ljc_`` ids), ``complete`` is True when no expander failed and
-    no lazy-load markers remain in the container. Clicking is the
-    live page's job (expand_comments); this pure-soup extractor
-    therefore reports clicked/failed as 0 and callers merge the
-    live expand stats in.
+    'expanders_clicked', 'expanders_failed', 'complete',
+    'unrecognized'}. ``count`` is the number of comment nodes
+    (legacy strong classes/ids wherever they appear, plus
+    broadened 'comment'-substring matches counted outermost-only;
+    see _comment_node_kind). ``complete`` is True when no expander
+    failed, no lazy-load markers remain, and the container is not
+    'unrecognized': a container with non-trivial text but zero
+    recognized nodes sets ``unrecognized=True`` and
+    ``complete=False`` so derive_comments_status reports
+    'partial' instead of silently claiming completeness for
+    markup this heuristic does not understand. An empty or
+    no-comment-marked container with zero nodes stays complete
+    (legitimately no comments). Clicking is the live page's job
+    (expand_comments); this pure-soup extractor therefore reports
+    clicked/failed as 0 and callers merge the live expand stats in.
     """
     container = _find_comments_container(soup)
     if container is None:
         return {"comments_html": "", "count": 0,
                 "expanders_found": 0, "expanders_clicked": 0,
-                "expanders_failed": 0, "complete": True}
+                "expanders_failed": 0, "complete": True,
+                "unrecognized": False}
     nodes = _comment_nodes(container)
     lazy = _has_lazy_marker(container)
+    unrecognized = not nodes \
+        and _container_has_unrecognized_text(container)
     return {
         "comments_html": str(container) if nodes else "",
         "count": len(nodes),
         "expanders_found": _soup_expander_count(container),
         "expanders_clicked": 0,
         "expanders_failed": 0,
-        "complete": not lazy,
+        "complete": not lazy and not unrecognized,
+        "unrecognized": unrecognized,
     }
 
 
@@ -4264,20 +4365,25 @@ def derive_comments_status(comments_info) -> str:
     'partial' when the extraction is incomplete (``complete`` is
     False: lazy markers remain, or live expanders failed — callers
     merging expand stats also set ``complete=False`` then, and a
-    nonzero ``expanders_failed`` is honored here too); 'complete'
-    when comments were extracted and nothing failed; 'none' when
-    there are no comments. Presence is count>0 or non-empty
+    nonzero ``expanders_failed`` is honored here too; or the
+    container was 'unrecognized': text present but zero recognized
+    comment nodes, T2); 'complete' when comments were extracted
+    and nothing failed; 'none' when there are no comments and no
+    incompleteness. Presence is count>0 or non-empty
     comments_html (the extractor has no container-present key; a
     container with zero comment nodes and no incompleteness is
-    'none'). A False ``complete`` only arises with a container
-    present, so it outweighs the presence heuristic.
+    'none'). A False ``complete`` (or ``unrecognized``) only arises
+    with a container present, so it outweighs the presence
+    heuristic — which is what lets --strict-comments catch
+    unrecognized markup. No container at all stays 'none'.
     """
     info = comments_info if isinstance(comments_info, dict) else {}
     try:
         failed = int(info.get("expanders_failed") or 0)
     except (TypeError, ValueError):
         failed = 0
-    if failed or info.get("complete") is False:
+    if failed or info.get("complete") is False \
+            or info.get("unrecognized"):
         return "partial"
     if info.get("count") or info.get("comments_html"):
         return "complete"

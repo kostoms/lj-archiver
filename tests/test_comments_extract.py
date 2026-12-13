@@ -71,6 +71,124 @@ def test_extract_no_container_zero():
     assert info["comments_html"] == ""
 
 
+# ---------------- unfamiliar markup (T2 / issue #9 item 2) ----------------
+
+def test_extract_unknown_markup_counts_top_level_only():
+    info = lj_archiver.extract_comments_structured(
+        _soup("comments_unknown_markup.html"))
+    # Two top-level comment-item nodes; the nested comment-reply and
+    # the author/text sub-elements inside them must not double-count,
+    # and chrome (comments-count, comment-link, comment-toggle
+    # button, comment-form/make-comment controls) must not count.
+    assert info["count"] == 2
+    assert "First unknown comment" in info["comments_html"]
+    assert "Nested reply comment" in info["comments_html"]
+    assert "Second unknown comment" in info["comments_html"]
+    assert "Entry body unknown markup" not in info["comments_html"]
+    assert info["expanders_found"] == 1
+    assert info["complete"] is True
+    assert info.get("unrecognized") is not True
+    assert lj_archiver.derive_comments_status(info) == "complete"
+
+
+def test_extract_unknown_markup_archive_post_includes_comments(
+        tmp_path, monkeypatch):
+    monkeypatch.setattr(lj_archiver, "embed_images_and_save",
+                        _embed_stub)
+    cp = lj_archiver._empty_checkpoint()
+    html = _load("comments_unknown_markup.html")
+    ctx = FakeContextPost(lambda: FakePagePost(html=html))
+    result = _run_archive(ctx, cp, tmp_path, md=True, epub=True)
+    assert lj_archiver._post_fully_archived(result)
+
+    md_text = list(tmp_path.rglob("*.md"))[0].read_text(
+        encoding="utf-8")
+    assert "First unknown comment" in md_text
+    assert "Second unknown comment" in md_text
+    assert "comment_count: 2" in md_text
+
+    with lj_archiver.YearEpubStore(tmp_path, 2020) as store:
+        loaded = store.get_post(URL)
+    assert loaded["comment_count"] == 2
+    assert loaded["comments_status"] == "complete"
+    assert "First unknown comment" in loaded["html"]
+
+
+def test_extract_opaque_markup_unrecognized_partial():
+    info = lj_archiver.extract_comments_structured(
+        _soup("comments_opaque_markup.html"))
+    assert info["count"] == 0
+    assert info["comments_html"] == ""
+    assert info["complete"] is False
+    assert info.get("unrecognized") is True
+    assert lj_archiver.derive_comments_status(info) == "partial"
+
+
+def test_extract_empty_container_legitimately_none():
+    soup = BeautifulSoup(
+        '<div class="comments-wrapper">  \n </div>', "html.parser")
+    info = lj_archiver.extract_comments_structured(soup)
+    assert info["count"] == 0
+    assert info["complete"] is True
+    assert info.get("unrecognized") is not True
+    assert lj_archiver.derive_comments_status(info) == "none"
+
+
+def test_extract_none_fixture_not_unrecognized():
+    # The no-comments marker is a legitimate empty state, not an
+    # unrecognized container, even though it carries text.
+    info = lj_archiver.extract_comments_structured(
+        _soup("comments_none.html"))
+    assert info["count"] == 0
+    assert info["complete"] is True
+    assert info.get("unrecognized") is not True
+    assert lj_archiver.derive_comments_status(info) == "none"
+
+
+def test_derive_comments_status_unrecognized_is_partial():
+    base = {"count": 0, "comments_html": "", "complete": True,
+            "expanders_failed": 0}
+    assert lj_archiver.derive_comments_status(
+        {**base, "unrecognized": True}) == "partial"
+    assert lj_archiver.derive_comments_status(
+        {**base, "unrecognized": False}) == "none"
+
+
+def _seed_opaque_partial_readonly(tmp_path, monkeypatch):
+    # G4 strict-comments scaffolding, with the stored status derived
+    # from the opaque fixture instead of hard-coded.
+    from test_run import _make_args, _post, _setup_with_posts
+
+    info = lj_archiver.extract_comments_structured(
+        _soup("comments_opaque_markup.html"))
+    assert lj_archiver.derive_comments_status(info) == "partial"
+    url = "https://alice.livejournal.com/2020/01/01/1.html"
+    real_build = lj_archiver.build_year_epub
+    _setup_with_posts(tmp_path, monkeypatch, [_post(url)],
+                      {url: {"epub": "reused"}})
+    with lj_archiver.YearEpubStore(tmp_path, 2020) as store:
+        pid = store.upsert_post(
+            {"url": url, "title": "t", "date": "2020-01-01 10:00",
+             "html": "<p>hi</p>"}, [],
+            comments_status=lj_archiver.derive_comments_status(info))
+    assert real_build(tmp_path, "alice", 2020, [pid])["status"] == "SUCCESS"
+    args = _make_args(tmp_path)
+    args.read_only = True
+    return args
+
+
+def test_opaque_partial_strict_comments_exit1(tmp_path, monkeypatch):
+    args = _seed_opaque_partial_readonly(tmp_path, monkeypatch)
+    args.strict_comments = True
+    assert asyncio.run(lj_archiver.run(args)) == 1
+
+
+def test_opaque_partial_default_exit0(tmp_path, monkeypatch):
+    args = _seed_opaque_partial_readonly(tmp_path, monkeypatch)
+    args.strict_comments = False
+    assert asyncio.run(lj_archiver.run(args)) == 0
+
+
 # ---------------- sanitize_xhtml ----------------
 
 def test_sanitize_xhtml_strips_dangerous_keeps_text_img():
