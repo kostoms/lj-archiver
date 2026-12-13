@@ -130,12 +130,15 @@ archive/
 ├── warc/        # WARC files when --warc is enabled
 │   └── 2005/
 │       └── 2005-03-15_14-30.My_First_Post.123456789.warc
-├── your_username_lj_archive.epub
+├── epub/            # only when --epub is enabled
+│   └── 2025/
+│       ├── your_username.2025.epub
+│       └── epub-data/
+│           ├── index.sqlite3
+│           └── images/
 ├── logs/
 │   ├── archiver_20250104_143022.log
 │   └── errors.log
-├── epub-data/     # only when --epub is enabled
-│   └── <id>.json  # one file per post: HTML + base64 images
 └── checkpoint.json
 ```
 
@@ -143,9 +146,9 @@ archive/
 - **pdfa/**: PDF/A conversions organized by year (only with `--pdfa`)
 - **md/**: Markdown files with companion directories for images
 - **warc/**: WARC 1.0 files organized by year (only with `--warc`)
-- **\*.epub**: EPUB book containing all posts (if --epub enabled; language auto-detected: `ru` if Cyrillic, else `en`)
+- **EPUB books**: one per year under `epub/<year>/` (see above); language auto-detected per year (`ru` if Cyrillic, else `en`); TOC grouped by month
 - **logs/**: Detailed operation logs and error tracking
-- **epub-data/**: Per-post EPUB entry files (HTML + base64 images), one JSON file per post (only with `--epub`); `checkpoint.json` stores only small refs (`id`, `url`, `title`, `date`) to these files, so the checkpoint stays small and saves are fast
+- **epub/**: Per-year EPUB storage and books (only with `--epub`): `epub/<year>/epub-data/index.sqlite3` holds post HTML/metadata per calendar year, `epub/<year>/epub-data/images/` holds binary images deduplicated by SHA-256 (identical images are stored once), and `epub/<year>/<username>.<year>.epub` is that year's book, built atomically from the local DB. There is no single all-years book and no per-post JSON files; `checkpoint.json` no longer stores EPUB content
 - **checkpoint.json**: Resume state (automatically managed); records the owner username — the program exits with an error if `--username` does not match it (use a separate output directory per journal)
 
 ## Command Line Options
@@ -323,7 +326,7 @@ The checkpoint records the username and year range it was made for. Re-running w
 
 ### Images That Fail to Download
 
-If an image cannot be downloaded after retries, the post is still archived without that image and marked done — this partial copy is accepted by design, and reruns will not retry the missing image automatically. To retry manually, delete the post's `.md` file (and its companion `images/` directory): the next run detects the missing file despite the checkpoint entry and downloads again. Alternatively, remove the post URL from `md_done` or its ref from `epub_data` in `checkpoint.json` (back it up first).
+Images are retried within a run for temporary failures (connection errors, timeouts, HTTP 408/425/429/5xx, honoring `Retry-After`); other HTTP errors (e.g. 404/410) are not retried repeatedly in the same run. A temporarily failed image is recorded in the year's EPUB database and retried automatically — locally, without revisiting the post — on the next run. The post is still archived in the meantime (the failed image keeps its original reference and is counted separately in the summary statistics as unavailable/retryable). Permanent failures are never silently shown as downloaded. To force Markdown regeneration, delete the post's `.md` file (and its companion `images/` directory) as before.
 
 ### Known Trade-offs
 
@@ -331,8 +334,8 @@ If an image cannot be downloaded after retries, the post is still archived witho
 2. One output directory belongs to one journal. If `checkpoint.json` records a different username than the `--username` given, the program exits with an error (code 1) and an explanation, without launching the browser or modifying anything — use a separate `--output` per journal. A legacy checkpoint without a recorded username is adopted by the current user instead. (The guard trusts `checkpoint.json`; deleting it defeats the check, which is why starting over should use an empty directory.)
 3. Markdown counts as finished only if both the `.md` file and its `images/` folder exist. If the `images/` folder is missing, the Markdown file is created again and the images are downloaded again. This is extra work, but it prevents Markdown files that link to missing images.
 4. If `checkpoint.json` cannot be written, the program stops and exits with a non-zero code. Posts after the last successful save are not processed in that run. After the disk problem is fixed, the next run performs that work.
-5. `checkpoint.json` is saved periodically during a run (every 10 posts) and once more at the end, instead of after every post. If the program is interrupted between two saves, up to 9 already-processed posts are not recorded and will be redone on the next run; per-post EPUB entry files in `epub-data/` are written immediately and are not lost.
-6. A legacy `checkpoint.json` with inline EPUB data (full HTML/base64 images) is migrated automatically on first load: entries are moved to `epub-data/<id>.json` files and replaced by refs. Downgrade compatibility is not provided: an older version reading a migrated checkpoint would not find the inline HTML and would build an incomplete EPUB — keep a backup of the legacy checkpoint if you need to roll back.
+5. `checkpoint.json` is saved periodically during a run (every 10 posts) and once more at the end, instead of after every post. If the program is interrupted between two saves, up to 9 already-processed posts are not recorded and will be redone on the next run; EPUB sources are written to the yearly SQLite databases immediately and are not lost.
+6. Legacy EPUB data (root `epub-data/<id>.json` files and/or inline checkpoint entries from older versions) is migrated automatically on the first normal (non-read-only) run into the per-year SQLite stores; the legacy files and any old all-years `<username>_lj_archive.epub` book are left in place untouched but are no longer regenerated. Migration is idempotent and safe to repeat after interruption; missing/corrupt legacy entries are reported and remain recoverable online. Downgrade compatibility is not provided: an older version reading a migrated checkpoint would not find the EPUB content in it — keep a backup if you need to roll back.
 7. Existing archives are migrated to the ID-suffixed filenames automatically on the next normal run: files are renamed in place (including Markdown `images/` folders, with links inside the `.md` files fixed), nothing is re-downloaded if the checkpoint already marks posts done. If two posts collided under the old naming, one file was already overwritten in the past and cannot be recovered by renaming — after migration, delete a suspect file (and for Markdown its `images/` folder) and re-run; it will be regenerated because a format counts as done only when its file exists.
 
 ### Corrupted Checkpoint
