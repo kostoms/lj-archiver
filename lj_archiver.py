@@ -6344,6 +6344,145 @@ async def run(args):
                 f"{base_dir}; collecting without saving the "
                 "checkpoint (browser read-only mode).")
 
+    async def _process_posts(browser_context):
+        """Archive every collected post, then final-save.
+
+        Runs on the browser path while the Playwright driver
+        is still alive (context is live); on the local-only
+        read-only path it runs with context=None and no
+        browser. Returns the counters run() needs for its
+        EPUB stage, summary, and exit code.
+        """
+        refresh_checked = refresh_unchanged = refresh_changed = 0
+        refresh_failed = refresh_unavailable = 0
+        strict_abort = False
+
+        # Process posts with a dedicated bar, closed before EPUB building.
+        total = len(checkpoint["posts"])
+        success_count = 0
+        failed_count = 0
+        stats = FormatStats()
+        stats.posts_total = total
+        enabled_formats = _requested_formats(
+            args.pdf, args.md, args.epub, args.warc, args.pdfa
+        )
+        for fmt in enabled_formats:
+            stats.set_total(fmt, total)
+
+        with tqdm(total=total, desc="Archiving posts",
+                  unit="post") as pbar:
+            for idx, post_info in enumerate(checkpoint["posts"], 1):
+                is_refresh_candidate = False
+                if refresh_enabled:
+                    if refresh_posts_all:
+                        is_refresh_candidate = True
+                    elif refresh_posts_days > 0:
+                        try:
+                            post_day = datetime.date.fromisoformat(
+                                str(post_info.get("date") or "")[:10])
+                        except (TypeError, ValueError):
+                            post_day = None
+                        is_refresh_candidate = (
+                            post_day is not None
+                            and (refresh_today - post_day).days
+                            <= refresh_posts_days)
+                if is_refresh_candidate:
+                    refresh_checked += 1
+                stale_disabled_before = False
+                if is_refresh_candidate:
+                    stale_disabled_before = _had_disabled_format_output(
+                        base_dir, post_info, checkpoint,
+                        [f for f in FormatStats.FORMATS
+                         if f not in enabled_formats])
+                result = await archive_post(
+                    browser_context, post_info, base_dir, checkpoint,
+                    pdf=args.pdf, md=args.md, epub=args.epub, warc=args.warc,
+                    pdfa=args.pdfa, read_only=args.read_only, pbar=pbar,
+                    refresh_post=is_refresh_candidate,
+                )
+
+                stats.record_result(result, enabled_formats)
+                if _post_fully_archived(result):
+                    success_count += 1
+                    stats.fully_archived += 1
+                else:
+                    failed_count += 1
+                    stats.partially_archived += 1
+
+                # Refresh counters. A failed probe (fetch/capture) keeps
+                # the post's pre-existing completeness above; it is only
+                # counted here, plus as a changed-post failure when
+                # regeneration of a changed post stayed incomplete.
+                refresh_outcome = result.get("_refresh") \
+                    if isinstance(result, dict) else None
+                refresh_post_failed = False
+                if is_refresh_candidate:
+                    if refresh_outcome == "unchanged":
+                        refresh_unchanged += 1
+                    elif refresh_outcome == "changed":
+                        refresh_changed += 1
+                        if stale_disabled_before:
+                            stale_not_requested_posts.add(
+                                post_identity_key(post_info))
+                        if not _post_fully_archived(result):
+                            refresh_failed += 1
+                            refresh_post_failed = True
+                    elif refresh_outcome in ("failed", "unavailable"):
+                        refresh_failed += 1
+                        refresh_post_failed = True
+                        if refresh_outcome == "unavailable":
+                            refresh_unavailable += 1
+                    elif not _post_fully_archived(result):
+                        # No _refresh reported (legacy fakes): fall back
+                        # to the pre-existing completeness verdict.
+                        refresh_failed += 1
+                        refresh_post_failed = True
+
+                pbar.update(1)
+                if strict and is_refresh_candidate and refresh_post_failed:
+                    logger.error(
+                        "Stopping after first refresh failure (--strict)")
+                    strict_abort = True
+                    break
+                if strict and not _post_fully_archived(result):
+                    logger.error(
+                        "Stopping after first failure (--strict)")
+                    strict_abort = True
+                    break
+                # Periodic saves: EPUB sources live in the yearly
+                # SQLite stores (durable per post), so serializing
+                # the checkpoint after every post is wasted work. A
+                # crash loses at most CHECKPOINT_SAVE_EVERY - 1
+                # done-list updates; those posts redo idempotently.
+                if not args.read_only and idx % CHECKPOINT_SAVE_EVERY == 0:
+                    save_checkpoint(base_dir, checkpoint)
+
+                # Rate limiting (skipped when nothing was fetched:
+                # every requested format was already reused)
+                all_reused = isinstance(result, dict) and bool(result) and all(
+                    v == "reused" for k, v in result.items()
+                    if k in FormatStats.FORMATS
+                )
+                if idx < total and not all_reused:
+                    await asyncio.sleep(DEFAULT_RATE_LIMIT)
+
+        # Final save so a completed run persists all progress
+        # (read-only runs never modify the checkpoint).
+        if not args.read_only:
+            save_checkpoint(base_dir, checkpoint)
+        return {
+            "success_count": success_count,
+            "failed_count": failed_count,
+            "stats": stats,
+            "strict_abort": strict_abort,
+            "refresh_checked": refresh_checked,
+            "refresh_unchanged": refresh_unchanged,
+            "refresh_changed": refresh_changed,
+            "refresh_failed": refresh_failed,
+            "refresh_unavailable": refresh_unavailable,
+        }
+
+    processed = None
     context = None
     browser = None
     if not local_only:
@@ -6411,124 +6550,21 @@ async def run(args):
             checkpoint["posts"] = posts
 
             await page.close()
+            processed = await _process_posts(context)
+            await browser.close()
+            browser = None
+    else:
+        processed = await _process_posts(context)
 
-    # Process posts with a dedicated bar, closed before EPUB building.
-    total = len(checkpoint["posts"])
-    success_count = 0
-    failed_count = 0
-    stats = FormatStats()
-    stats.posts_total = total
-    enabled_formats = _requested_formats(
-        args.pdf, args.md, args.epub, args.warc, args.pdfa
-    )
-    for fmt in enabled_formats:
-        stats.set_total(fmt, total)
-
-    with tqdm(total=total, desc="Archiving posts",
-              unit="post") as pbar:
-        for idx, post_info in enumerate(checkpoint["posts"], 1):
-            is_refresh_candidate = False
-            if refresh_enabled:
-                if refresh_posts_all:
-                    is_refresh_candidate = True
-                elif refresh_posts_days > 0:
-                    try:
-                        post_day = datetime.date.fromisoformat(
-                            str(post_info.get("date") or "")[:10])
-                    except (TypeError, ValueError):
-                        post_day = None
-                    is_refresh_candidate = (
-                        post_day is not None
-                        and (refresh_today - post_day).days
-                        <= refresh_posts_days)
-            if is_refresh_candidate:
-                refresh_checked += 1
-            stale_disabled_before = False
-            if is_refresh_candidate:
-                stale_disabled_before = _had_disabled_format_output(
-                    base_dir, post_info, checkpoint,
-                    [f for f in FormatStats.FORMATS
-                     if f not in enabled_formats])
-            result = await archive_post(
-                context, post_info, base_dir, checkpoint,
-                pdf=args.pdf, md=args.md, epub=args.epub, warc=args.warc,
-                pdfa=args.pdfa, read_only=args.read_only, pbar=pbar,
-                refresh_post=is_refresh_candidate,
-            )
-
-            stats.record_result(result, enabled_formats)
-            if _post_fully_archived(result):
-                success_count += 1
-                stats.fully_archived += 1
-            else:
-                failed_count += 1
-                stats.partially_archived += 1
-
-            # Refresh counters. A failed probe (fetch/capture) keeps
-            # the post's pre-existing completeness above; it is only
-            # counted here, plus as a changed-post failure when
-            # regeneration of a changed post stayed incomplete.
-            refresh_outcome = result.get("_refresh") \
-                if isinstance(result, dict) else None
-            refresh_post_failed = False
-            if is_refresh_candidate:
-                if refresh_outcome == "unchanged":
-                    refresh_unchanged += 1
-                elif refresh_outcome == "changed":
-                    refresh_changed += 1
-                    if stale_disabled_before:
-                        stale_not_requested_posts.add(
-                            post_identity_key(post_info))
-                    if not _post_fully_archived(result):
-                        refresh_failed += 1
-                        refresh_post_failed = True
-                elif refresh_outcome in ("failed", "unavailable"):
-                    refresh_failed += 1
-                    refresh_post_failed = True
-                    if refresh_outcome == "unavailable":
-                        refresh_unavailable += 1
-                elif not _post_fully_archived(result):
-                    # No _refresh reported (legacy fakes): fall back
-                    # to the pre-existing completeness verdict.
-                    refresh_failed += 1
-                    refresh_post_failed = True
-
-            pbar.update(1)
-            if strict and is_refresh_candidate and refresh_post_failed:
-                logger.error(
-                    "Stopping after first refresh failure (--strict)")
-                strict_abort = True
-                break
-            if strict and not _post_fully_archived(result):
-                logger.error(
-                    "Stopping after first failure (--strict)")
-                strict_abort = True
-                break
-            # Periodic saves: EPUB sources live in the yearly
-            # SQLite stores (durable per post), so serializing
-            # the checkpoint after every post is wasted work. A
-            # crash loses at most CHECKPOINT_SAVE_EVERY - 1
-            # done-list updates; those posts redo idempotently.
-            if not args.read_only and idx % CHECKPOINT_SAVE_EVERY == 0:
-                save_checkpoint(base_dir, checkpoint)
-
-            # Rate limiting (skipped when nothing was fetched:
-            # every requested format was already reused)
-            all_reused = isinstance(result, dict) and bool(result) and all(
-                v == "reused" for k, v in result.items()
-                if k in FormatStats.FORMATS
-            )
-            if idx < total and not all_reused:
-                await asyncio.sleep(DEFAULT_RATE_LIMIT)
-
-    # Final save so a completed run persists all progress
-    # (read-only runs never modify the checkpoint).
-    if not args.read_only:
-        save_checkpoint(base_dir, checkpoint)
-
-    if browser is not None:
-        await browser.close()
-        browser = None
+    success_count = processed["success_count"]
+    failed_count = processed["failed_count"]
+    stats = processed["stats"]
+    strict_abort = processed["strict_abort"]
+    refresh_checked = processed["refresh_checked"]
+    refresh_unchanged = processed["refresh_unchanged"]
+    refresh_changed = processed["refresh_changed"]
+    refresh_failed = processed["refresh_failed"]
+    refresh_unavailable = processed["refresh_unavailable"]
 
     # Yearly EPUB stage (normal mode): locally retry pending
     # images first, then build each requested year's book from
