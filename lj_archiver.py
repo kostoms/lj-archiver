@@ -54,6 +54,7 @@ import sys
 import time
 import unicodedata
 import uuid
+import zipfile
 from pathlib import Path
 from typing import Optional
 from urllib.parse import urljoin, urlparse
@@ -599,101 +600,6 @@ def write_warc(path: Path, url: str, html: str, date_iso: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(warcinfo_record + response_record)
 
-
-def create_epub(posts_data: list[dict], username: str, output_path: Path) -> bool:
-    """Create EPUB book from posts data.
-    
-    Args:
-        posts_data: List of dicts with keys: title, date, html, images
-        username: LJ username
-        output_path: Path to save EPUB file
-    
-    Returns:
-        True if successful
-    """
-    if not EPUB_AVAILABLE:
-        logger.error("EbookLib not installed. EPUB creation skipped. Install: pip install ebooklib")
-        return False
-    
-    try:
-        book = epub.EpubBook()
-
-        # Language: Russian if any post title/html contains Cyrillic, else English
-        cyrillic_re = re.compile(r"[\u0400-\u04FF]")
-        has_cyrillic = any(
-            cyrillic_re.search(post.get('title') or '')
-            or cyrillic_re.search(post.get('html') or '')
-            for post in posts_data
-        )
-        language = 'ru' if has_cyrillic else 'en'
-
-        # Metadata
-        book.set_identifier(f'lj-archive-{username}-{int(time.time())}')
-        book.set_title(f'{username} - LiveJournal Archive')
-        book.set_language(language)
-        book.add_author(username)
-        
-        chapters = []
-        
-        for idx, post in enumerate(posts_data):
-            # Create chapter
-            chapter = epub.EpubHtml(
-                title=post['title'],
-                file_name=f'post_{idx:04d}.xhtml',
-                lang=language
-            )
-
-            # Add images to book (prefixed with post index to avoid collisions)
-            image_map = {}
-            for img_name, img_b64 in post.get('images', []):
-                stored_name = f'images/{idx:04d}_{img_name}'
-                image_map[Path(img_name).name] = stored_name
-                img_item = epub.EpubImage()
-                img_item.file_name = stored_name
-                img_item.content = base64.b64decode(img_b64)
-                book.add_item(img_item)
-
-            # Rewrite local image srcs to the stored (prefixed) EPUB paths
-            def _rewrite_src(match):
-                quote, name = match.group(1), match.group(2)
-                stored = image_map.get(Path(name).name)
-                if stored is None:
-                    return match.group(0)
-                return f'src={quote}{stored}{quote}'
-
-            post_html = re.sub(
-                r'''src\s*=\s*(["'])(?:\./)?images/([^"\']+)\1''',
-                _rewrite_src, post.get('html') or ''
-            )
-
-            # Set chapter content (title/date escaped; post html is trusted markup)
-            chapter.content = f'''
-                <h1>{html.escape(post['title'])}</h1>
-                <p><em>{html.escape(post['date'])}</em></p>
-                {post_html}
-            '''
-            
-            book.add_item(chapter)
-            chapters.append(chapter)
-        
-        # Table of contents
-        book.toc = tuple(chapters)
-        
-        # Navigation files
-        book.add_item(epub.EpubNcx())
-        book.add_item(epub.EpubNav())
-        
-        # Spine
-        book.spine = ['nav'] + chapters
-        
-        # Write EPUB
-        epub.write_epub(str(output_path), book)
-        logger.info(f"Created EPUB: {output_path.name} with {len(chapters)} posts")
-        return True
-        
-    except Exception as e:
-        logger.error(f"Failed to create EPUB: {e}", exc_info=True)
-        return False
 
 # -------------------- Yearly EPUB SQLite Store --------------------
 # Layout (assignment §7), per calendar year of post publication:
@@ -1316,6 +1222,178 @@ async def retry_pending_epub_images(base_dir, checkpoint) -> dict:
 
 
 
+# -------------------- Yearly EPUB book building --------------------
+def build_year_epub(base_dir, username, year, expected_post_ids) -> dict:
+    """Build epub/<year>/<UserName>.<year>.epub atomically from the DB.
+
+    Returns a report dict {"year", "status", "chapters",
+    "images_embedded", "images_unavailable", "path", "error"}.
+    Any expected post missing/corrupt, a missing database, or a
+    failed validation yields FAILED and preserves any previous
+    valid book (written to a unique tmp file, zip-validated with
+    all expected chapters present, then os.replace). No empty
+    books: an empty expected list fails without writing anything.
+    """
+    year = int(year)
+    report = {"year": year, "status": "FAILED", "chapters": 0,
+              "images_embedded": 0, "images_unavailable": 0,
+              "path": None, "error": None}
+
+    def fail(message):
+        report["error"] = message
+        logger.error(f"EPUB build for {year} failed: {message}")
+        return report
+
+    if not EPUB_AVAILABLE:
+        return fail("EbookLib not installed. Install: pip install ebooklib")
+    if not expected_post_ids:
+        return fail("no posts for this year")
+
+    try:
+        store = YearEpubStore(base_dir, year, create=False)
+    except sqlite3.Error as e:
+        return fail(f"database error: {e}")
+    if store.missing:
+        store.close()
+        return fail("year database missing")
+
+    target = epub_book_path(base_dir, username, year)
+    tmp_path = None
+    try:
+        posts = []
+        with store:
+            for pid in expected_post_ids:
+                try:
+                    ok, reason = store.verify_post(pid)
+                except sqlite3.Error as e:
+                    return fail(f"database error: {e}")
+                if not ok:
+                    return fail(f"post {pid} incomplete: {reason}")
+                posts.append(store.get_post(pid))
+            posts.sort(key=lambda p: (p.get("date") or "",
+                                      p.get("title") or ""))
+
+            cyrillic_re = re.compile(r"[\u0400-\u04FF]")
+            has_cyrillic = any(
+                cyrillic_re.search(p.get("title") or "")
+                or cyrillic_re.search(p.get("html") or "")
+                for p in posts
+            )
+            language = "ru" if has_cyrillic else "en"
+
+            book = epub.EpubBook()
+            book.set_identifier(f"lj-archive-{username}-{year}")
+            book.set_title(f"{username} — LiveJournal Archive {year}")
+            book.set_language(language)
+            book.add_author(str(username))
+
+            chapters = []
+            by_month: dict[int, list] = {}
+            added_images: set[str] = set()
+            unavailable = 0
+            with tqdm(total=len(posts), desc=f"Building EPUB {year}",
+                      unit="post") as bar:
+                for post in posts:
+                    chapter = epub.EpubHtml(
+                        title=post.get("title") or "",
+                        file_name=f"{post['id']}.xhtml",
+                        lang=language,
+                    )
+                    available_names = set()
+                    for img in post.get("images") or []:
+                        if (img.get("status") == "downloaded"
+                                and img.get("relative_path")):
+                            stored = Path(img["relative_path"]).name
+                            available_names.add(stored)
+                            book_name = f"images/{stored}"
+                            if book_name not in added_images:
+                                item = epub.EpubImage()
+                                item.file_name = book_name
+                                item.content = (
+                                    store.media_dir / stored).read_bytes()
+                                book.add_item(item)
+                                added_images.add(book_name)
+                        else:
+                            unavailable += 1
+
+                    def _rewrite(match, _avail=available_names):
+                        quote, name = match.group(1), match.group(2)
+                        if Path(name).name in _avail:
+                            return f'src={quote}images/{Path(name).name}{quote}'
+                        return match.group(0)
+
+                    post_html = re.sub(
+                        r'''src\s*=\s*(["'])(?:\./)?images/([^"\']+)\1''',
+                        _rewrite, post.get("html") or "",
+                    )
+                    chapter.content = f"""
+                        <h1>{html.escape(post.get('title') or '')}</h1>
+                        <p><em>{html.escape(post.get('date') or '')}</em></p>
+                        {post_html}
+                    """
+                    book.add_item(chapter)
+                    chapters.append(chapter)
+                    try:
+                        month = int(str(post.get("date") or "")[5:7])
+                    except (TypeError, ValueError):
+                        month = 0
+                    by_month.setdefault(month, []).append(chapter)
+                    bar.update(1)
+
+            toc = []
+            for month in sorted(by_month):
+                month_name = calendar.month_name[month] if 1 <= month <= 12 else "Unknown"
+                toc.append((epub.Section(
+                    f"{year}-{month:02d} {month_name}"), by_month[month]))
+            book.toc = tuple(toc)
+            book.add_item(epub.EpubNcx())
+            book.add_item(epub.EpubNav())
+            book.spine = ["nav"] + chapters
+
+            target.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = target.with_name(
+                f".{target.name}.tmp.{os.getpid()}.{uuid.uuid4().hex}")
+            epub.write_epub(str(tmp_path), book)
+
+        # Validate the tmp book before replacing the previous one.
+        with zipfile.ZipFile(tmp_path) as zf:
+            bad = zf.testzip()
+            if bad is not None:
+                raise ValueError(f"corrupt zip entry: {bad}")
+            names = zf.namelist()
+            if "mimetype" not in names:
+                raise ValueError("missing mimetype")
+            if not any(n.endswith("META-INF/container.xml") or n.endswith("container.xml") for n in names):
+                raise ValueError("missing container.xml")
+            if not any(n.endswith(".opf") for n in names):
+                raise ValueError("missing .opf")
+            if not any(n.endswith("nav.xhtml") for n in names):
+                raise ValueError("missing nav")
+            for post in posts:
+                if not any(n.endswith(f"{post['id']}.xhtml") for n in names):
+                    raise ValueError(f"missing chapter for {post['id']}")
+        os.replace(tmp_path, target)
+        tmp_path = None
+    except Exception as e:
+        if tmp_path is not None:
+            try:
+                Path(tmp_path).unlink(missing_ok=True)
+            except Exception:
+                pass
+        return fail(str(e))
+
+    report.update({
+        "status": "SUCCESS", "chapters": len(posts),
+        "images_embedded": len(added_images),
+        "images_unavailable": unavailable,
+        "path": target, "error": None,
+    })
+    logger.info(
+        f"Created EPUB {year}: {target} with {len(posts)} posts")
+    return report
+
+
+
 # -------------------- Checkpoint --------------------
 def epub_entry_id(url: str, title: str = "", date: str = "") -> str:
     """Deterministic short id for an EPUB entry (reprocessing overwrites)."""
@@ -1325,48 +1403,6 @@ def epub_entry_id(url: str, title: str = "", date: str = "") -> str:
 
 def _epub_entry_path(base_dir: Path, entry_id: str) -> Path:
     return Path(base_dir) / EPUB_DATA_DIRNAME / f"{entry_id}.json"
-
-
-def write_epub_entry(base_dir: Path, entry: dict) -> dict:
-    """Store one EPUB entry in epub-data/<id>.json; return its small ref.
-
-    The ref (id/url/title/date) is what lives in checkpoint.json;
-    html and base64 images stay in the entry file so checkpoint
-    serialization stays proportional to the number of posts, not to
-    the size of the whole book. Written atomically (tmp + replace).
-    """
-    payload = {
-        "url": entry.get("url", "") or "",
-        "title": entry.get("title", "") or "",
-        "date": entry.get("date", "") or "",
-        "html": entry.get("html", "") or "",
-        "images": entry.get("images", []) or [],
-    }
-    entry_id = epub_entry_id(payload["url"], payload["title"],
-                             payload["date"])
-    path = _epub_entry_path(base_dir, entry_id)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_name(
-        f"{path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex}"
-    )
-    try:
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            f.write(json.dumps(payload, ensure_ascii=False))
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp_path, path)
-    except Exception:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except Exception:
-            pass
-        raise
-    return {
-        "id": entry_id,
-        "url": payload["url"],
-        "title": payload["title"],
-        "date": payload["date"],
-    }
 
 
 def load_epub_entry(base_dir: Path, ref: dict) -> dict | None:
@@ -2110,7 +2146,6 @@ async def archive_post(
     context: BrowserContext, post_info: dict, base_dir: Path,
     checkpoint: dict, pdf: bool, md: bool, epub: bool, warc: bool,
     pdfa: bool, read_only: bool, pbar: tqdm,
-    epub_path: Path | None = None,
 ) -> dict:
     """Archive a single LiveJournal post in multiple formats.
     
@@ -2146,8 +2181,6 @@ async def archive_post(
         pdfa: Whether to convert PDFs to archival PDF/A format
         read_only: If True, only checks status without downloading
         pbar: tqdm progress bar for visual feedback
-        epub_path: Path of the EPUB book file built by run() (read-only
-            EPUB checks also require this file to exist on disk)
     
     Returns:
         dict: Per-format outcomes for every requested format
@@ -2253,13 +2286,9 @@ async def archive_post(
         missing = [f for f, ok in assessment.items() if not ok]
 
         if read_only:
-            # Interim: read-only EPUB also required the built book
-            # file when the caller supplies its path (Task 8 replaces
-            # this with per-year book verification).
-            if (epub and epub_path is not None
-                    and not epub_path.exists()
-                    and "epub" in assessment and "epub" not in missing):
-                missing.append("epub")
+            # Per-post EPUB completeness is the verified yearly-DB
+            # entry; the yearly book file itself is checked by run()
+            # per year (there is no single global book any more).
             if missing:
                 logger.warning(
                     f"Read-only check: archive incomplete for {filename_base}, "
@@ -2483,6 +2512,24 @@ async def run(args):
         )
         return 1
 
+    # Legacy EPUB migration (normal mode only): move checkpoint
+    # refs/inline entries into the yearly SQLite stores before the
+    # browser opens. Legacy files are never deleted.
+    if args.epub and not args.read_only:
+        mig = migrate_legacy_epub(base_dir, checkpoint)
+        if mig["migrated"] or mig["already"]:
+            logger.info(
+                f"Legacy EPUB migration: {mig['migrated']} migrated, "
+                f"{mig['already']} already present, "
+                f"{len(mig['failed'])} failed"
+            )
+            save_checkpoint(base_dir, checkpoint)
+        for failure in mig["failed"]:
+            logger.error(
+                f"Legacy EPUB migration failed for {failure['url']}: "
+                f"{failure['error']}"
+            )
+
     async with async_playwright() as pw:
         browser = await pw.chromium.launch(headless=args.headless)
         context = await browser.new_context(
@@ -2532,7 +2579,6 @@ async def run(args):
         total = len(checkpoint["posts"])
         success_count = 0
         failed_count = 0
-        epub_path = base_dir / f"{args.username}_lj_archive.epub"
         stats = FormatStats()
         stats.posts_total = total
         enabled_formats = _requested_formats(
@@ -2547,8 +2593,7 @@ async def run(args):
                 result = await archive_post(
                     context, post_info, base_dir, checkpoint,
                     pdf=args.pdf, md=args.md, epub=args.epub, warc=args.warc,
-                    pdfa=args.pdfa, read_only=args.read_only, pbar=pbar,
-                    epub_path=epub_path
+                    pdfa=args.pdfa, read_only=args.read_only, pbar=pbar
                 )
 
                 stats.record_result(result, enabled_formats)
@@ -2560,11 +2605,11 @@ async def run(args):
                     stats.partially_archived += 1
 
                 pbar.update(1)
-                # Periodic saves: EPUB entry files are durable per
-                # post and refs are tiny, so checkpoint serialization
-                # every post is wasted work. A crash loses at most
-                # CHECKPOINT_SAVE_EVERY - 1 ref registrations; those
-                # posts simply redo idempotently on the next run.
+                # Periodic saves: EPUB sources live in the yearly
+                # SQLite stores (durable per post), so serializing
+                # the checkpoint after every post is wasted work. A
+                # crash loses at most CHECKPOINT_SAVE_EVERY - 1
+                # done-list updates; those posts redo idempotently.
                 if idx % CHECKPOINT_SAVE_EVERY == 0:
                     save_checkpoint(base_dir, checkpoint)
 
@@ -2580,89 +2625,97 @@ async def run(args):
         # Final save so a completed run persists all progress.
         save_checkpoint(base_dir, checkpoint)
 
-        # With no posts, archive_post never runs: still verify the
-        # EPUB book file itself in read-only mode.
-        if args.read_only and args.epub and total == 0 and not epub_path.exists():
-            logger.error(f"Read-only check: EPUB file missing: {epub_path}")
-            failed_count += 1
-
         await browser.close()
 
-        # Create EPUB if requested, restricted to the requested
-        # year range (same-user range changes retain epub_data in
-        # the checkpoint, which may hold out-of-range entries).
-        # This stage owns its progress (build_year_epub tasks/tests
-        # show per-year bars); the processing bar above is closed.
-        if args.epub and not args.read_only:
-            if not checkpoint.get("epub_data"):
-                # No entries at all: a book left over from a
-                # previous run must not remain and look current.
-                if epub_path.exists():
-                    logger.error(
-                        "EPUB data is empty; removing stale "
-                        f"EPUB file: {epub_path}"
+        # Yearly EPUB stage (normal mode): locally retry pending
+        # images first, then build each requested year's book from
+        # its SQLite store. A failed year build fails the run but
+        # never counts as per-post failures (stats stay per-post).
+        # Read-only mode: verify each year's book file exists.
+        epub_year_reports = []
+        book_failed = False
+        if args.epub:
+            years_posts: dict[int, list[dict]] = {}
+            for post_info in checkpoint.get("posts") or []:
+                try:
+                    post_year = int(str(post_info.get("date") or "")[:4])
+                except (TypeError, ValueError):
+                    continue
+                if not (args.start_year <= post_year <= args.end_year):
+                    continue
+                years_posts.setdefault(post_year, []).append(post_info)
+
+            if not args.read_only:
+                retry_counts = await retry_pending_epub_images(
+                    base_dir, checkpoint)
+                if retry_counts["retried"]:
+                    logger.info(
+                        "EPUB image retry pass: "
+                        f"{retry_counts['recovered']} recovered, "
+                        f"{retry_counts['still_failed']} still failed "
+                        f"(of {retry_counts['retried']} retried)"
                     )
-                    epub_path.unlink(missing_ok=True)
-                    failed_count += 1
-            else:
-                # Refs carry url/title/date, so range filtering
-                # needs no file I/O; only in-range entries load.
-                epub_refs = [
-                    e for e in checkpoint["epub_data"]
-                    if _entry_in_range(
-                        e, args.start_year, args.end_year
-                    )
-                ]
-                excluded = (
-                    len(checkpoint["epub_data"]) - len(epub_refs)
-                )
-                if excluded:
-                    logger.warning(
-                        f"Excluded {excluded} EPUB entries outside "
-                        f"{args.start_year}-{args.end_year}"
-                    )
-                epub_entries = []
-                for ref in epub_refs:
-                    if isinstance(ref, dict) and "html" in ref:
-                        # Inline legacy entry kept by a failed
-                        # migration; usable as-is.
-                        epub_entries.append(ref)
-                        continue
-                    entry = load_epub_entry(base_dir, ref)
-                    if entry is None:
-                        logger.error(
-                            "EPUB entry file missing/corrupt for "
-                            f"{ref.get('url') or ref.get('id')}; "
-                            "skipping it in the book"
+                # Aggregate image counters for the summary.
+                totals = {"downloaded": 0, "unavailable": 0,
+                          "retryable_failed": 0}
+                for post_year in sorted(years_posts):
+                    try:
+                        with YearEpubStore(base_dir, post_year,
+                                           create=False) as store:
+                            counters = store.image_counters()
+                    except sqlite3.Error:
+                        counters = totals
+                    for key in totals:
+                        totals[key] += counters.get(key, 0)
+                stats.epub_image_stats = totals
+
+                for post_year in sorted(years_posts):
+                    expected_ids = [
+                        epub_entry_id(
+                            str(p.get("url") or ""),
+                            str(p.get("title") or ""),
+                            f"{p.get('date') or ''} {p.get('time') or '00:00'}",
                         )
-                        failed_count += 1
-                        continue
-                    epub_entries.append(entry)
-                if not epub_entries:
-                    # A book from a previous run must not remain
-                    # and look like the book for this empty range.
-                    logger.error(
-                        "No EPUB entries in the requested year "
-                        f"range; removing stale EPUB: {epub_path}"
-                    )
-                    epub_path.unlink(missing_ok=True)
-                    if not epub_refs:
-                        failed_count += 1
-                else:
-                    if not create_epub(
-                        epub_entries, args.username, epub_path
-                    ):
-                        logger.error("EPUB creation failed")
-                        failed_count += 1
+                        for p in years_posts[post_year]
+                    ]
+                    report = build_year_epub(
+                        base_dir, args.username, post_year, expected_ids)
+                    epub_year_reports.append(report)
+                    if report["status"] != "SUCCESS":
+                        book_failed = True
+            else:
+                for post_year in sorted(years_posts):
+                    book_path = epub_book_path(
+                        base_dir, args.username, post_year)
+                    if book_path.exists():
+                        epub_year_reports.append({
+                            "year": post_year, "status": "SUCCESS",
+                            "chapters": len(years_posts[post_year]),
+                            "images_embedded": 0,
+                            "images_unavailable": 0,
+                            "path": book_path, "error": None,
+                        })
+                    else:
+                        logger.error(
+                            f"Read-only check: EPUB book missing: {book_path}")
+                        book_failed = True
+                        epub_year_reports.append({
+                            "year": post_year, "status": "FAILED",
+                            "chapters": 0, "images_embedded": 0,
+                            "images_unavailable": 0, "path": None,
+                            "error": f"book file missing: {book_path}",
+                        })
+
 
     # Final summary (per-format statistics, §5)
     logger.info("=" * 60)
     logger.info("Archiving completed")
-    for line in format_summary(stats, [], base_dir, args):
+    for line in format_summary(stats, epub_year_reports, base_dir, args):
         logger.info(line)
     logger.info("=" * 60)
 
-    return 0 if stats.exit_ok() and failed_count == 0 else 1
+    return 0 if (stats.exit_ok() and failed_count == 0
+                 and not book_failed) else 1
 
 # -------------------- CLI --------------------
 def build_parser() -> argparse.ArgumentParser:

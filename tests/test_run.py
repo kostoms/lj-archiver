@@ -92,18 +92,38 @@ def _setup(tmp_path, monkeypatch, create_epub_result):
     monkeypatch.setattr(lj_archiver, "async_playwright", _fake_async_playwright)
     monkeypatch.setattr(lj_archiver, "login", _fake_login)
     monkeypatch.setattr(
-        lj_archiver, "create_epub", lambda data, user, path: create_epub_result
+        lj_archiver, "build_year_epub",
+        lambda base_dir, username, year, expected: {
+            "year": year,
+            "status": "SUCCESS" if create_epub_result else "FAILED",
+            "chapters": len(expected), "images_embedded": 0,
+            "images_unavailable": 0, "path": None,
+            "error": None if create_epub_result else "stub failure",
+        },
     )
     monkeypatch.setattr(lj_archiver, "DEFAULT_RATE_LIMIT", 0)
 
 
-def test_run_epub_creation_failure_returns_1(tmp_path, monkeypatch):
-    _setup(tmp_path, monkeypatch, False)
+def _year_report(year, status="SUCCESS", error=None):
+    return {"year": year, "status": status, "chapters": 1,
+            "images_embedded": 0, "images_unavailable": 0,
+            "path": None, "error": error}
+
+
+def test_run_epub_build_failure_returns_1(tmp_path, monkeypatch):
+    url = "https://alice.livejournal.com/2020/01/01/1.html"
+    _setup_with_posts(tmp_path, monkeypatch, [_post(url)],
+                      {url: {"epub": "reused"}})
+    monkeypatch.setattr(
+        lj_archiver, "build_year_epub",
+        lambda *a, **k: _year_report(2020, "FAILED", "boom"))
     assert asyncio.run(lj_archiver.run(_make_args(tmp_path))) == 1
 
 
-def test_run_epub_creation_success_returns_0(tmp_path, monkeypatch):
-    _setup(tmp_path, monkeypatch, True)
+def test_run_epub_build_success_returns_0(tmp_path, monkeypatch):
+    url = "https://alice.livejournal.com/2020/01/01/1.html"
+    _setup_with_posts(tmp_path, monkeypatch, [_post(url)],
+                      {url: {"epub": "created"}})
     assert asyncio.run(lj_archiver.run(_make_args(tmp_path))) == 0
 
 
@@ -125,7 +145,14 @@ def _setup_with_posts(tmp_path, monkeypatch, posts, results):
     )
     monkeypatch.setattr(lj_archiver, "async_playwright", _fake_async_playwright)
     monkeypatch.setattr(lj_archiver, "login", _fake_login)
-    monkeypatch.setattr(lj_archiver, "create_epub", lambda data, user, path: True)
+    monkeypatch.setattr(
+        lj_archiver, "build_year_epub",
+        lambda base_dir, username, year, expected: {
+            "year": year, "status": "SUCCESS", "chapters": len(expected),
+            "images_embedded": 0, "images_unavailable": 0,
+            "path": None, "error": None,
+        },
+    )
     monkeypatch.setattr(lj_archiver, "DEFAULT_RATE_LIMIT", 0)
     calls = []
 
@@ -201,118 +228,63 @@ def test_run_creates_nested_output_dir(tmp_path, monkeypatch):
     assert nested.is_dir()
 
 
-def test_run_epub_data_filtered_to_requested_year_range(tmp_path, monkeypatch):
-    url = "https://alice.livejournal.com/2020/01/01/1.html"
-    _setup_with_posts(tmp_path, monkeypatch, [_post(url)], {url: True})
-    entry_2019 = {
-        "url": "https://x/old.html", "title": "old",
-        "date": "2019-05-01 10:00",
-        "html": "<p>old</p>", "images": [],
-    }
-    entry_2020 = {
-        "url": "https://x/new.html", "title": "new",
-        "date": "2020-05-01 10:00",
-        "html": "<p>new</p>", "images": [],
-    }
-    entry_bad_date = {"url": "https://x/bad.html", "title": "bad", "date": "n/a",
-                      "html": "<p>bad</p>", "images": []}
-    cp = lj_archiver._empty_checkpoint()
-    cp["meta"] = {"username": "alice", "start_year": 2020, "end_year": 2020}
-    cp["posts"] = [_post(url)]
-    cp["epub_data"] = [entry_2019, entry_2020, entry_bad_date]
-    (tmp_path / lj_archiver.CHECKPOINT_FILE).write_text(
-        json.dumps(cp), encoding="utf-8"
+def test_run_epub_builds_only_requested_years(tmp_path, monkeypatch):
+    url20 = "https://alice.livejournal.com/2020/01/01/1.html"
+    post19 = {"url": "https://alice.livejournal.com/2019/05/01/9.html",
+              "date": "2019-05-01", "time": "10:00", "title": "old"}
+    _setup_with_posts(
+        tmp_path, monkeypatch, [_post(url20), post19],
+        {url20: {"epub": "reused"}, post19["url"]: {"epub": "reused"}},
     )
-    captured = {}
+    built = []
 
-    def fake_create_epub(data, user, path):
-        captured["data"] = data
-        return True
+    def fake_build(base_dir, username, year, expected):
+        built.append(year)
+        return _year_report(year)
 
-    monkeypatch.setattr(lj_archiver, "create_epub", fake_create_epub)
+    monkeypatch.setattr(lj_archiver, "build_year_epub", fake_build)
     assert asyncio.run(lj_archiver.run(_make_args(tmp_path))) == 0
-    assert captured["data"] == [entry_2020]
+    assert built == [2020]  # 2019 post is outside the requested range
 
 
-def test_run_epub_filter_empty_removes_stale_book_and_returns_1(tmp_path, monkeypatch):
+def test_run_failed_year_build_preserves_previous_book(tmp_path, monkeypatch):
     url = "https://alice.livejournal.com/2020/01/01/1.html"
-    _setup_with_posts(tmp_path, monkeypatch, [_post(url)], {url: True})
-    entry_2019 = {
-        "url": "https://x/old.html", "title": "old",
-        "date": "2019-05-01 10:00",
-        "html": "<p>old</p>", "images": [],
-    }
-    cp = lj_archiver._empty_checkpoint()
-    cp["meta"] = {"username": "alice", "start_year": 2020, "end_year": 2020}
-    cp["posts"] = [_post(url)]
-    cp["epub_data"] = [entry_2019]
-    (tmp_path / lj_archiver.CHECKPOINT_FILE).write_text(
-        json.dumps(cp), encoding="utf-8"
-    )
-    epub_path = tmp_path / "alice_lj_archive.epub"
-    epub_path.write_bytes(b"STALE-EPUB")
-    called = {}
-
-    def fake_create_epub(data, user, path):
-        called["data"] = data
-        return True
-
-    monkeypatch.setattr(lj_archiver, "create_epub", fake_create_epub)
+    _setup_with_posts(tmp_path, monkeypatch, [_post(url)],
+                      {url: {"epub": "reused"}})
+    book = lj_archiver.epub_book_path(tmp_path, "alice", 2020)
+    book.parent.mkdir(parents=True, exist_ok=True)
+    book.write_bytes(b"PREVIOUS-GOOD-BOOK")
+    monkeypatch.setattr(
+        lj_archiver, "build_year_epub",
+        lambda *a, **k: _year_report(2020, "FAILED", "boom"))
     assert asyncio.run(lj_archiver.run(_make_args(tmp_path))) == 1
-    assert "data" not in called
-    assert not epub_path.exists()
+    assert book.read_bytes() == b"PREVIOUS-GOOD-BOOK"
 
 
-def test_run_empty_epub_data_removes_stale_book_and_returns_1(
-    tmp_path, monkeypatch
-):
+def test_run_no_posts_no_epub_build_no_bar(tmp_path, monkeypatch):
+    _setup_with_posts(tmp_path, monkeypatch, [], {})
+    called = []
+    monkeypatch.setattr(
+        lj_archiver, "build_year_epub",
+        lambda *a, **k: called.append(a) or _year_report(2020))
+    assert asyncio.run(lj_archiver.run(_make_args(tmp_path))) == 0
+    assert called == []
+
+
+def test_run_missing_db_entry_fails_year_build_returns_1(tmp_path, monkeypatch):
+    # archive_post claims epub reused, but no DB entry exists: the
+    # real build_year_epub must fail (never silently skip).
     url = "https://alice.livejournal.com/2020/01/01/1.html"
-    _setup_with_posts(tmp_path, monkeypatch, [_post(url)], {url: True})
-    epub_path = tmp_path / "alice_lj_archive.epub"
-    epub_path.write_bytes(b"STALE-EPUB")
-    called = {}
-
-    def fake_create_epub(data, user, path):
-        called["data"] = data
-        return True
-
-    monkeypatch.setattr(lj_archiver, "create_epub", fake_create_epub)
+    _setup_with_posts(tmp_path, monkeypatch, [_post(url)],
+                      {url: {"epub": "reused"}})
+    # Undo the helper's SUCCESS stub: restore the real builder.
+    monkeypatch.setattr(lj_archiver, "build_year_epub",
+                        _ORIGINAL_BUILD_YEAR_EPUB)
     assert asyncio.run(lj_archiver.run(_make_args(tmp_path))) == 1
-    assert "data" not in called
-    assert not epub_path.exists()
 
 
-def test_run_missing_epub_entry_file_returns_1_and_builds_rest(
-    tmp_path, monkeypatch
-):
-    url = "https://alice.livejournal.com/2020/01/01/1.html"
-    _setup_with_posts(tmp_path, monkeypatch, [_post(url)], {url: True})
-    good_entry = {
-        "url": "https://x/good.html", "title": "good",
-        "date": "2020-06-01 10:00", "html": "<p>good</p>", "images": [],
-    }
-    good_ref = lj_archiver.write_epub_entry(tmp_path, good_entry)
-    missing_ref = {
-        "id": lj_archiver.epub_entry_id("https://x/gone.html"),
-        "url": "https://x/gone.html", "title": "gone",
-        "date": "2020-07-01 10:00",
-    }
-    cp = lj_archiver._empty_checkpoint()
-    cp["meta"] = {"username": "alice", "start_year": 2020, "end_year": 2020}
-    cp["posts"] = [_post(url)]
-    cp["epub_data"] = [missing_ref, good_ref]
-    (tmp_path / lj_archiver.CHECKPOINT_FILE).write_text(
-        json.dumps(cp), encoding="utf-8"
-    )
-    captured = {}
+_ORIGINAL_BUILD_YEAR_EPUB = lj_archiver.build_year_epub
 
-    def fake_create_epub(data, user, path):
-        captured["data"] = data
-        return True
-
-    monkeypatch.setattr(lj_archiver, "create_epub", fake_create_epub)
-    assert asyncio.run(lj_archiver.run(_make_args(tmp_path))) == 1
-    assert captured["data"] == [good_entry]
 
 
 def test_run_saves_checkpoint_periodically(tmp_path, monkeypatch):
@@ -445,16 +417,18 @@ class _RecordingBar:
 def test_run_processing_bar_closed_before_epub(tmp_path, monkeypatch):
     _RecordingBar.instances = []
     monkeypatch.setattr(lj_archiver, "tqdm", _RecordingBar)
-    _setup(tmp_path, monkeypatch, True)
+    url = "https://alice.livejournal.com/2020/01/01/1.html"
+    _setup_with_posts(tmp_path, monkeypatch, [_post(url)],
+                      {url: {"epub": "reused"}})
     closed_at_epub = {}
 
-    def fake_create(data, user, path):
+    def fake_build(base_dir, username, year, expected):
         closed_at_epub["all_closed"] = all(
             b.closed for b in _RecordingBar.instances
         )
-        return True
+        return _year_report(year)
 
-    monkeypatch.setattr(lj_archiver, "create_epub", fake_create)
+    monkeypatch.setattr(lj_archiver, "build_year_epub", fake_build)
     assert asyncio.run(lj_archiver.run(_make_args(tmp_path))) == 0
     assert closed_at_epub["all_closed"] is True
     processing = [b for b in _RecordingBar.instances
@@ -468,8 +442,6 @@ def test_run_collect_bar_is_separate_and_closed(tmp_path, monkeypatch):
     monkeypatch.setattr(lj_archiver, "async_playwright",
                         _fake_async_playwright)
     monkeypatch.setattr(lj_archiver, "login", _fake_login)
-    monkeypatch.setattr(lj_archiver, "create_epub",
-                        lambda data, user, path: True)
     monkeypatch.setattr(lj_archiver, "DEFAULT_RATE_LIMIT", 0)
     seen = {}
 
@@ -490,8 +462,6 @@ def test_run_collect_bar_is_separate_and_closed(tmp_path, monkeypatch):
 def test_run_legacy_checkpoint_without_meta_adopts_username(tmp_path, monkeypatch):
     monkeypatch.setattr(lj_archiver, "async_playwright", _fake_async_playwright)
     monkeypatch.setattr(lj_archiver, "login", _fake_login)
-    monkeypatch.setattr(lj_archiver, "create_epub", lambda data, user, path: True)
-    monkeypatch.setattr(lj_archiver, "DEFAULT_RATE_LIMIT", 0)
     cp_path = tmp_path / lj_archiver.CHECKPOINT_FILE
     cp_path.write_text(json.dumps({"posts": [], "epub_data": []}),
                        encoding="utf-8")
