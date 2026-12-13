@@ -3267,21 +3267,59 @@ def record_month_failure(checkpoint, month_key_str, error,
             prev_attempts = int(prev_attempt.get("attempts") or 0)
         except (TypeError, ValueError):
             prev_attempts = 0
+    attempts = prev_attempts + 1
+    base = _parse_iso_datetime(attempted_at)
+    if base is None:
+        next_retry_at = None
+    else:
+        nxt = base + datetime.timedelta(
+            seconds=failure_backoff_seconds(attempts))
+        next_retry_at = nxt.strftime("%Y-%m-%dT%H:%M:%SZ")
     month["last_attempt"] = {
         "status": "failed",
-        "attempts": prev_attempts + 1,
+        "attempts": attempts,
         "last_try": attempted_at,
         "error": str(error),
+        "next_retry_at": next_retry_at,
     }
 
 
+def _due_reference_now(today, now=None):
+    """Reference instant for month backoff comparisons.
+
+    ``now`` wins when given; otherwise it is derived from ``today``
+    (a datetime is used as-is, a plain date means midnight UTC at
+    the start of that day — the convention existing tests use).
+    Returns None when neither parses, which callers treat as due.
+    """
+    if now is not None:
+        parsed = _parse_iso_datetime(now)
+        if parsed is not None:
+            return parsed
+        if isinstance(now, datetime.date):
+            return datetime.datetime(
+                now.year, now.month, now.day,
+                tzinfo=datetime.timezone.utc)
+    if isinstance(today, datetime.datetime):
+        return _parse_iso_datetime(today)
+    if isinstance(today, datetime.date):
+        return datetime.datetime(
+            today.year, today.month, today.day,
+            tzinfo=datetime.timezone.utc)
+    return _parse_iso_datetime(today)
+
+
 def month_keys_due(checkpoint, start_year, end_year, today,
-                   refresh_months=2, rescan=None) -> list:
+                   refresh_months=2, rescan=None, now=None) -> list:
     """Month keys in range due for (re)fetch, newest first.
 
     Months after today's month are clamped out. A month is due if
     rescan covers it, it has no ``last_success``, or it is within
-    the refresh window ending at today's month.
+    the refresh window ending at today's month — unless its last
+    attempt failed and its ``next_retry_at`` backoff is still in
+    the future (compared against ``now``, else derived from
+    ``today``). Rescan coverage overrides the backoff gate; a
+    missing/unparseable ``next_retry_at`` is treated as due.
     """
     try:
         refresh = max(0, int(refresh_months))
@@ -3296,6 +3334,7 @@ def month_keys_due(checkpoint, start_year, end_year, today,
     if not isinstance(months, dict):
         months = {}
     rescan_str = str(rescan) if rescan is not None else None
+    reference_now = _due_reference_now(today, now)
     due = []
     for year in range(int(end_year), int(start_year) - 1, -1):
         for month_num in range(12, 0, -1):
@@ -3305,12 +3344,24 @@ def month_keys_due(checkpoint, start_year, end_year, today,
             month = months.get(key)
             has_success = isinstance(month, dict) and bool(
                 month.get("last_success"))
-            if (rescan_str == "all"
-                    or (rescan_str is not None
-                        and rescan_str == str(year))
-                    or not has_success
+            rescan_covers = (
+                rescan_str == "all"
+                or (rescan_str is not None
+                    and rescan_str == str(year)))
+            if not (rescan_covers or not has_success
                     or key >= threshold):
-                due.append(key)
+                continue
+            if not rescan_covers and reference_now is not None \
+                    and isinstance(month, dict):
+                attempt = month.get("last_attempt")
+                if isinstance(attempt, dict) \
+                        and attempt.get("status") == "failed":
+                    retry_at = _parse_iso_datetime(
+                        attempt.get("next_retry_at"))
+                    if retry_at is not None \
+                            and retry_at > reference_now:
+                        continue
+            due.append(key)
     return due
 
 
@@ -3332,7 +3383,8 @@ def known_posts_in_range(checkpoint, start_year, end_year) -> list:
         checkpoint, dict) else None
     candidates = []
     if isinstance(months, dict) and months:
-        for month in months.values():
+        for month_key_str in sorted(months):
+            month = months[month_key_str]
             if not isinstance(month, dict):
                 continue
             known = month.get("known_posts")
@@ -3347,7 +3399,19 @@ def known_posts_in_range(checkpoint, start_year, end_year) -> list:
             checkpoint, dict) else None
         if isinstance(legacy, list):
             candidates = [p for p in legacy if isinstance(p, dict)]
-    result = [p for p in candidates
+    # Dedup by post identity: the same post can be known to two
+    # months (e.g. after a date correction). Keep the entry with
+    # the latest ``last_seen`` (ISO string compare; missing sorts
+    # lowest); on a tie the later entry wins, which — months being
+    # iterated in sorted order above — is the later month.
+    deduped = {}
+    for post in candidates:
+        identity = post_identity_key(post)
+        prev = deduped.get(identity)
+        if prev is None or str(post.get("last_seen") or "") >= str(
+                prev.get("last_seen") or ""):
+            deduped[identity] = post
+    result = [p for p in deduped.values()
               if _post_year_in_range(p, start_year, end_year)]
     result.sort(key=lambda p: (str(p.get("date") or ""),
                                str(p.get("time") or ""),
@@ -4109,8 +4173,9 @@ async def collect_due_months(
     union in range, and — when ``save`` — the checkpoint is persisted,
     so a crash mid-collection loses at most one month. A failed month
     never raises and never discards previously known posts; it is
-    recorded via ``record_month_failure`` and stays due next run
-    (no ``last_success``). ``checkpoint_path`` may be the archive
+    recorded via ``record_month_failure`` and becomes due again
+    once its retry backoff expires (rescan overrides it).
+    ``checkpoint_path`` may be the archive
     directory or the checkpoint file path itself. Returns the known
     posts in range (legacy list fallback when the ledger is empty).
     Failed month keys for this call are also recorded in the
@@ -4119,9 +4184,16 @@ async def collect_due_months(
     """
     checkpoint["_failed_months"] = []
     effective_today = today or datetime.date.today()
+    # Production (today=None): compare month backoff against the
+    # real clock so recovery is timely (backoff caps at 3600s).
+    # An explicit ``today`` (tests) stays deterministic: the
+    # reference instant is derived from it inside month_keys_due.
+    due_now = None
+    if today is None:
+        due_now = datetime.datetime.now(datetime.timezone.utc)
     due = month_keys_due(
         checkpoint, start_year, end_year, effective_today,
-        refresh_months, rescan,
+        refresh_months, rescan, now=due_now,
     )
     lj_user = str(username).replace("_", "-")
     base = str(base_url).rstrip("/")
@@ -6709,6 +6781,27 @@ async def run(args):
             "checkpoint.json may leave files that collide or look "
             "current."
         )
+        return 1
+
+    # Empty format selection must not vacuously succeed: with
+    # every format disabled, all() over zero formats is True, so
+    # posts would count fully archived and exit 0 having done
+    # nothing. Applies to normal and read-only modes. Recovery
+    # (--retry-failed-only) is excluded: it derives its formats
+    # from the recorded failures/pending work and must work even
+    # when every CLI format flag is off.
+    if not getattr(args, "retry_failed_only", False) \
+            and not _requested_formats(
+                getattr(args, "pdf", False),
+                getattr(args, "md", False),
+                getattr(args, "epub", False),
+                getattr(args, "warc", False),
+                getattr(args, "pdfa", False)):
+        logger.error(
+            "No output formats requested: PDF, MD, EPUB, WARC and "
+            "PDF/A are all disabled, so there is nothing to "
+            "archive. Re-run with at least one format enabled "
+            "(e.g. --pdf, --md, --epub, --warc or --pdfa).")
         return 1
 
     # Archive-wide failure recovery: no month collection, selected

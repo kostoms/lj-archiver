@@ -152,7 +152,7 @@ def test_run_readonly_never_saves_checkpoint_periodically(tmp_path, monkeypatch)
     posts = [_post(f"https://alice.livejournal.com/2020/01/{i:02d}/{i}.html")
              for i in range(1, 26)]
     _setup_with_posts(tmp_path, monkeypatch, posts,
-                      {p["url"]: {"epub": "reused"} for p in posts})
+                      {p["url"]: {"md": "reused"} for p in posts})
     saves = {"n": 0}
     real_save = lj_archiver.save_checkpoint
 
@@ -164,6 +164,7 @@ def test_run_readonly_never_saves_checkpoint_periodically(tmp_path, monkeypatch)
     args = _make_args(tmp_path)
     args.read_only = True
     args.epub = False
+    args.md = True  # one format must stay enabled (empty selection rejected)
     assert asyncio.run(lj_archiver.run(args)) == 0
     assert saves["n"] == 0
     # checkpoint file still parses and matches the fixture posts

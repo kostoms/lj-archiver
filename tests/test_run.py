@@ -236,6 +236,7 @@ def test_run_creates_nested_output_dir(tmp_path, monkeypatch):
     args = _make_args(tmp_path)
     args.output = str(nested)
     args.epub = False
+    args.md = True  # one format must stay enabled (empty selection rejected)
     monkeypatch.setattr(lj_archiver, "async_playwright", _fake_async_playwright)
     monkeypatch.setattr(lj_archiver, "login", _fake_login)
     monkeypatch.setattr(lj_archiver, "DEFAULT_RATE_LIMIT", 0)

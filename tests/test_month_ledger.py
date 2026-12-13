@@ -154,7 +154,9 @@ def test_record_month_failure_increments_and_keeps_known_and_success():
     assert month["last_success"] == success_before
     assert month["last_attempt"] == {
         "status": "failed", "attempts": 1,
-        "last_try": "2024-03-01T00:00:00", "error": "boom"}
+        "last_try": "2024-03-01T00:00:00", "error": "boom",
+        # Attempt 1 backoff: RETRY_DELAY (5.0s, pinned in conftest).
+        "next_retry_at": "2024-03-01T00:00:05Z"}
     record_month_failure(cp, "2024-01", ValueError("again"),
                          "2024-03-02T00:00:00")
     assert month["last_attempt"]["attempts"] == 2
