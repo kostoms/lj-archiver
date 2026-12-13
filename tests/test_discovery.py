@@ -78,9 +78,11 @@ def test_t2_failed_month_keeps_100_known_and_others_merge(
         for i in range(1, 101)
     ]
     merge_month_posts(cp, "2024-01", known, "2024-02-01T00:00:00+00:00")
+    # LJ post IDs are unique per journal: Feb/Mar posts must not reuse
+    # January's IDs 1..100 (renumbered to 101/102).
     html = {
-        (2024, 2): _one_post_html(2024, 2),
-        (2024, 3): _one_post_html(2024, 3),
+        (2024, 2): _one_post_html(2024, 2).replace("/1.html", "/101.html"),
+        (2024, 3): _one_post_html(2024, 3).replace("/1.html", "/102.html"),
     }
     page = RoutingPage(html, failing_months={(2024, 1)})
     posts = asyncio.run(collect_due_months(
@@ -96,8 +98,8 @@ def test_t2_failed_month_keeps_100_known_and_others_merge(
     jan_calls = [u for u in page.goto_calls if "/2024/01/" in u]
     assert len(jan_calls) == lj_archiver.MAX_RETRIES
     # Other due months were still collected and merged.
-    assert "https://example.livejournal.com/2024/02/15/1.html" in urls
-    assert "https://example.livejournal.com/2024/03/15/1.html" in urls
+    assert "https://example.livejournal.com/2024/02/15/101.html" in urls
+    assert "https://example.livejournal.com/2024/03/15/102.html" in urls
 
 
 def test_t3_checkpoint_saved_after_every_due_month(tmp_path, monkeypatch):

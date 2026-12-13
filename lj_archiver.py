@@ -3527,14 +3527,26 @@ def month_key(year, month) -> str:
 
 
 def post_identity_key(post) -> str:
-    """Stable identity for a post dict: post_id if truthy, else URL."""
+    """Stable identity for a post dict, canonical across key forms.
+
+    A non-empty ``post_id`` wins; otherwise the numeric ID extracted
+    from the URL; otherwise the normalized URL. A legacy ``post_id``
+    holding the URL itself (pre-ID merge/migration convention) is
+    reduced to its extracted ID so legacy and new entries converge.
+    """
     if isinstance(post, dict):
         pid = post.get("post_id")
-        if pid:
-            return str(pid)
         url = post.get("url", "") or ""
     else:
+        pid = None
         url = ""
+    if pid:
+        pid_str = str(pid)
+        extracted = extract_post_id(pid_str)
+        return extracted if extracted is not None else pid_str
+    extracted = extract_post_id(str(url))
+    if extracted:
+        return extracted
     return normalize_url(str(url))
 
 
@@ -3578,12 +3590,28 @@ def merge_month_posts(checkpoint, month_key_str, observed_posts,
         prev = known.get(pid)
         if not isinstance(prev, dict):
             prev = None
+        # Rekey consolidation: a legacy entry stored under a different
+        # key (e.g. its URL) whose dict computes to this identity is
+        # the same post — adopt it (keeping its first_seen) and drop
+        # the old storage key so no duplicate remains.
+        legacy_prev = None
+        for stored_key, stored in list(known.items()):
+            if stored_key == pid or not isinstance(stored, dict):
+                continue
+            if post_identity_key(stored) == pid:
+                if legacy_prev is None:
+                    legacy_prev = stored
+                del known[stored_key]
+        if prev is None:
+            prev = legacy_prev
         is_new = prev is None
+        first_seen = (prev or {}).get("first_seen") \
+            or (legacy_prev or {}).get("first_seen") or fetched_at
         merged = {
             **(prev or {}),
             **post,
             "post_id": post.get("post_id") or pid,
-            "first_seen": (prev or {}).get("first_seen") or fetched_at,
+            "first_seen": first_seen,
             "last_seen": fetched_at,
         }
         known[pid] = merged
@@ -3660,12 +3688,15 @@ def month_keys_due(checkpoint, start_year, end_year, today,
     """Month keys in range due for (re)fetch, newest first.
 
     Months after today's month are clamped out. A month is due if
-    rescan covers it, it has no ``last_success``, or it is within
-    the refresh window ending at today's month — unless its last
-    attempt failed and its ``next_retry_at`` backoff is still in
-    the future (compared against ``now``, else derived from
-    ``today``). Rescan coverage overrides the backoff gate; a
-    missing/unparseable ``next_retry_at`` is treated as due.
+    rescan covers it, its failed attempt's ``next_retry_at`` backoff
+    has elapsed (compared against ``now``, else derived from
+    ``today``) and that failure came after its ``last_success``,
+    it has no ``last_success``, or it is within the refresh window
+    ending at today's month. A failed month still inside a future
+    backoff is not due (even in the window / without success)
+    unless rescan covers it. A missing/unparseable
+    ``next_retry_at`` on a failed attempt is treated as retry-due
+    (legacy rows), subject to the after-success check.
     """
     try:
         refresh = max(0, int(refresh_months))
@@ -3688,26 +3719,46 @@ def month_keys_due(checkpoint, start_year, end_year, today,
             if key > current:
                 continue
             month = months.get(key)
-            has_success = isinstance(month, dict) and bool(
-                month.get("last_success"))
+            last_success = month.get("last_success") \
+                if isinstance(month, dict) else None
+            has_success = bool(last_success)
             rescan_covers = (
                 rescan_str == "all"
                 or (rescan_str is not None
                     and rescan_str == str(year)))
-            if not (rescan_covers or not has_success
-                    or key >= threshold):
+            if rescan_covers:
+                due.append(key)
                 continue
-            if not rescan_covers and reference_now is not None \
-                    and isinstance(month, dict):
-                attempt = month.get("last_attempt")
-                if isinstance(attempt, dict) \
-                        and attempt.get("status") == "failed":
-                    retry_at = _parse_iso_datetime(
-                        attempt.get("next_retry_at"))
-                    if retry_at is not None \
-                            and retry_at > reference_now:
-                        continue
-            due.append(key)
+            attempt = month.get("last_attempt") \
+                if isinstance(month, dict) else None
+            failed = isinstance(attempt, dict) \
+                and attempt.get("status") == "failed"
+            retry_at = _parse_iso_datetime(
+                attempt.get("next_retry_at")) if failed else None
+            in_backoff = (
+                failed and retry_at is not None
+                and reference_now is not None
+                and retry_at > reference_now)
+            if not failed or not has_success:
+                failed_after_success = failed
+            else:
+                success_at = _parse_iso_datetime(
+                    last_success.get("fetched_at")) \
+                    if isinstance(last_success, dict) else None
+                attempt_at = _parse_iso_datetime(
+                    attempt.get("last_try"))
+                # Unparseable timestamps: order unknown, so treat the
+                # failure as after the success (legacy rows).
+                failed_after_success = (
+                    success_at is None or attempt_at is None
+                    or attempt_at >= success_at)
+            retry_due = (
+                failed and failed_after_success and not in_backoff
+                and (retry_at is None or reference_now is None
+                     or retry_at <= reference_now))
+            if retry_due or (not in_backoff and not has_success) \
+                    or (not in_backoff and key >= threshold):
+                due.append(key)
     return due
 
 
@@ -4331,8 +4382,9 @@ def parse_month_page(html: str, year: int, month: int) -> list[dict]:
     """Parse one LJ month/calendar page into post metadata.
 
     Returns:
-        List of dicts with keys: url, date, time, title, deduplicated
-        by URL within the page, in order of appearance.
+        List of dicts with keys: url, date, time, title, post_id
+        ('' when the URL has no numeric ID), deduplicated by URL
+        within the page, in order of appearance.
     """
     soup = BeautifulSoup(html, 'html.parser')
     posts = []
@@ -4392,7 +4444,8 @@ def parse_month_page(html: str, year: int, month: int) -> list[dict]:
                     "url": url,
                     "date": date,
                     "time": post_time,
-                    "title": title
+                    "title": title,
+                    "post_id": extract_post_id(url) or "",
                 })
 
     return posts

@@ -70,10 +70,13 @@ def test_post_identity_key_prefers_post_id():
 
 
 def test_post_identity_key_falls_back_to_normalized_url():
+    # Numeric-ID URLs extract the ID (canonical across key forms);
+    # id-less URLs fall back to the normalized URL.
     assert post_identity_key({"post_id": "", "url": "https://e.com/a/1.html/"}) \
-        == "https://e.com/a/1.html"
-    assert post_identity_key({"url": "https://e.com/a/1.html"}) \
-        == "https://e.com/a/1.html"
+        == "1"
+    assert post_identity_key({"url": "https://e.com/a/1.html"}) == "1"
+    assert post_identity_key({"url": "https://e.com/about/"}) \
+        == "https://e.com/about"
 
 
 # --- merge_month_posts ---------------------------------------------------------
@@ -109,16 +112,12 @@ def test_merge_subset_keeps_absent_post_and_preserves_first_seen():
                               "2024-03-01T00:00:00")
     assert added == 0
     known = cp["months"]["2024-01"]["known_posts"]
-    assert set(known) == {
-        "https://e.com/1.html", "https://e.com/2.html"}
-    assert known["https://e.com/1.html"]["title"] == "one-updated"
-    assert known["https://e.com/1.html"]["first_seen"] \
-        == "2024-02-01T00:00:00"
-    assert known["https://e.com/1.html"]["last_seen"] \
-        == "2024-03-01T00:00:00"
+    assert set(known) == {"1", "2"}
+    assert known["1"]["title"] == "one-updated"
+    assert known["1"]["first_seen"] == "2024-02-01T00:00:00"
+    assert known["1"]["last_seen"] == "2024-03-01T00:00:00"
     # Absent post untouched (T7: merge subset must never delete).
-    assert known["https://e.com/2.html"]["last_seen"] \
-        == "2024-02-01T00:00:00"
+    assert known["2"]["last_seen"] == "2024-02-01T00:00:00"
 
 
 def test_merge_empty_observed_still_sets_last_success():
@@ -314,9 +313,8 @@ def test_migrate_v2_groups_posts_backup_and_preserves_done_lists(tmp_path):
 
     assert migrated["schema"] == 2
     assert set(migrated["months"]) == {"2024-01", "2024-02", "2025-01"}
-    known1 = migrated["months"]["2024-01"]["known_posts"][
-        "https://e.com/1.html"]
-    assert known1["post_id"] == "https://e.com/1.html"
+    known1 = migrated["months"]["2024-01"]["known_posts"]["1"]
+    assert known1["post_id"] == "1"
     assert known1["first_seen"] == ""
     assert known1["last_seen"] == ""
     # Ungroupable posts stay in the legacy list, untouched.

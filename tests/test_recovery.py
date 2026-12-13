@@ -336,9 +336,11 @@ def test_md_only_archive_post_records_image_ledger(tmp_path, monkeypatch):
 def test_recovery_across_years_ignores_range(tmp_path, monkeypatch):
     holder = _install_browser(monkeypatch, _Holder())
     posts, failures = [], []
-    for year in (2024, 2025):
+    # Distinct numeric IDs per year: LJ IDs are unique per journal, so
+    # the second year's post must not reuse ID 1.
+    for idx, year in enumerate((2024, 2025)):
         info = _post(
-            f"https://alice.livejournal.com/{year}/06/01/1.html",
+            f"https://alice.livejournal.com/{year}/06/01/{idx + 1}.html",
             f"{year}-06-01")
         posts.append(info)
         failures.append((info, "pdf", "pdf blew up", "transient"))
