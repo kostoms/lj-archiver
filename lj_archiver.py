@@ -2005,6 +2005,7 @@ class YearEpubStore:
     """
 
     def __init__(self, base_dir, year, *, create=True):
+        self._create_mode = bool(create)
         self.base_dir = Path(base_dir)
         self.year = int(year)
         self.db_path = epub_db_path(base_dir, year)
@@ -2109,6 +2110,73 @@ class YearEpubStore:
             "SELECT value FROM meta WHERE key = 'schema_version'"
         ).fetchone()
         return row[0] if row else None
+
+    # -- source/published generations (M2) --------------------------
+    # meta['source_generation'] is bumped by +1 in the SAME
+    # transaction as every mutation that changes the published
+    # (main) book content. meta['published_generation'] records the
+    # generation the current book file was built from; it is set
+    # only after a successful os.replace, under the publish lock.
+    # Missing/unparseable values read as 0 (pre-M2 databases).
+    @staticmethod
+    def _bump_source_generation(conn) -> None:
+        conn.execute(
+            "INSERT INTO meta(key, value)"
+            " VALUES ('source_generation', '1')"
+            " ON CONFLICT(key) DO UPDATE SET value ="
+            " CAST(CAST(value AS INTEGER) + 1 AS TEXT)")
+
+    @staticmethod
+    def _set_published_generation(conn, gen) -> None:
+        conn.execute(
+            "INSERT INTO meta(key, value)"
+            " VALUES ('published_generation', ?)"
+            " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (str(int(gen)),))
+
+    @staticmethod
+    def _read_generation(conn, key) -> int:
+        if conn is None:
+            return 0
+        try:
+            row = conn.execute(
+                "SELECT value FROM meta WHERE key = ?", (key,)
+            ).fetchone()
+        except sqlite3.Error:
+            return 0
+        if row is None:
+            return 0
+        try:
+            return int(row[0])
+        except (TypeError, ValueError):
+            return 0
+
+    def _generation_present(self, key) -> bool:
+        if self._conn is None:
+            return False
+        try:
+            row = self._conn.execute(
+                "SELECT 1 FROM meta WHERE key = ?", (key,)
+            ).fetchone()
+        except sqlite3.Error:
+            return False
+        return row is not None
+
+    def source_generation(self) -> int:
+        return self._read_generation(self._conn, "source_generation")
+
+    def published_generation(self) -> int:
+        return self._read_generation(
+            self._conn, "published_generation")
+
+    def mark_published(self, gen) -> None:
+        """Record that the book on disk was built from generation
+        ``gen``. Writable stores only; raises on read-only stores."""
+        if not self._create_mode or self._conn is None:
+            raise RuntimeError(
+                "mark_published requires a writable EPUB store")
+        with self._conn:
+            self._set_published_generation(self._conn, gen)
 
     def _table_columns(self, table) -> set:
         rows = self._conn.execute(f"PRAGMA table_info({table})").fetchall()
@@ -2486,6 +2554,8 @@ class YearEpubStore:
                 if has_table and cur.rowcount > 0:
                     self._swap_pending_images(
                         self._conn, post_id, captured=captured_flag)
+                if cur.rowcount > 0:
+                    self._bump_source_generation(self._conn)
         except sqlite3.Error:
             return False
         return cur.rowcount > 0
@@ -2764,6 +2834,7 @@ class YearEpubStore:
                      row["error"] or None, row["alt_text"],
                      row["consumers"], row["next_retry_at"], row["kind"]),
                 )
+            self._bump_source_generation(conn)
         return post_id
 
     def get_post(self, post_id_or_url) -> dict | None:
@@ -2803,6 +2874,11 @@ class YearEpubStore:
             post = self.get_post(post_id)
         except sqlite3.Error as e:
             return False, f"database error: {e}"
+        return self._verify_post_dict(post)
+
+    def _verify_post_dict(self, post) -> tuple[bool, str]:
+        """verify_post checks against an already-fetched post dict
+        (e.g. one entry of a snapshot_posts() read)."""
         if post is None:
             return False, "post missing"
         if not (post.get("title") or "").strip():
@@ -2837,6 +2913,30 @@ class YearEpubStore:
             " ORDER BY date, title"
         ).fetchall()
         return [dict(r) for r in rows]
+
+    def snapshot_posts(self) -> tuple[int, list[dict]]:
+        """Consistent snapshot: (source_generation, [full posts]).
+
+        All reads (generation + every post with its image rows)
+        run inside ONE read transaction (explicit BEGIN … COMMIT),
+        so a concurrent writer cannot tear the snapshot. Entries
+        have the get_post() shape, ordered by (date, title). A
+        missing store yields (0, [])."""
+        if self._conn is None:
+            return 0, []
+        conn = self._conn
+        conn.execute("BEGIN")
+        try:
+            gen = self._read_generation(conn, "source_generation")
+            rows = conn.execute(
+                "SELECT id FROM posts ORDER BY date, title"
+            ).fetchall()
+            posts = [self.get_post(r[0]) for r in rows]
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        return gen, [p for p in posts if p is not None]
 
     def pending_image_retries(self, post_id=None, *,
                               include_permanent=False, now=None):
@@ -2912,6 +3012,14 @@ class YearEpubStore:
         if self._conn is None:
             return
         with self._conn:
+            # M2: bump source_generation only when book-visible
+            # state changes (status or media sha). A still-failed
+            # retry (attempts/error/kind only) leaves the book
+            # byte-identical and must not force a rebuild.
+            old_row = self._conn.execute(
+                "SELECT status, image_sha256 FROM post_images"
+                " WHERE post_id = ? AND ordinal = ?",
+                (post_id, ordinal)).fetchone()
             if sha256_or_None and relative_path:
                 self._conn.execute(
                     """
@@ -2948,11 +3056,16 @@ class YearEpubStore:
                 sets.append("consumers = ?")
                 params.append(consumers)
             params.extend([post_id, ordinal])
-            self._conn.execute(
+            cur = self._conn.execute(
                 f"UPDATE post_images SET {', '.join(sets)}"
                 " WHERE post_id = ? AND ordinal = ?",
                 params,
             )
+            if cur.rowcount > 0 and old_row is not None and (
+                    (status is not None
+                     and status != old_row["status"])
+                    or sha256_or_None != old_row["image_sha256"]):
+                self._bump_source_generation(self._conn)
 
     def rewrite_post_image_src(self, post_id, source_url,
                                relative_path):
@@ -2982,6 +3095,7 @@ class YearEpubStore:
                 " WHERE id = ?",
                 (new_html, digest, post_id),
             )
+            self._bump_source_generation(self._conn)
 
     def image_counters(self, post_id=None) -> dict:
         counters = {"downloaded": 0, "unavailable": 0,
@@ -3338,22 +3452,64 @@ def sanitize_xhtml(html_str) -> str:
     return str(soup)
 
 
+EPUB_PUBLISH_LOCK_NAME = ".epub-publish.lock"
+
+
+def _epub_publish_lock_path(base_dir, year) -> Path:
+    return epub_year_dir(base_dir, year) / EPUB_PUBLISH_LOCK_NAME
+
+
+@contextmanager
+def _epub_publish_lock(base_dir, year):
+    """Per-year EPUB publish lock (blocking exclusive flock).
+
+    Held only around the generation re-check + os.replace +
+    mark_published sequence in build_year_epub, so a slow builder
+    can never overwrite a newer book with a stale snapshot. The
+    lock file is stable (never deleted). Only used on the build
+    path, never in read-only mode."""
+    path = _epub_publish_lock_path(base_dir, year)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(path, "a+", encoding="utf-8")
+    try:
+        _lock_file(fh)
+        yield
+    finally:
+        try:
+            _unlock_file(fh)
+        except Exception:
+            pass
+        fh.close()
+
+
 def build_year_epub(base_dir, username, year, expected_post_ids) -> dict:
     """Build epub/<year>/<UserName>.<year>.epub atomically from the DB.
 
     Returns a report dict {"year", "status", "chapters",
-    "images_embedded", "images_unavailable", "path", "error"}.
+    "images_embedded", "images_unavailable", "path", "error",
+    "source_generation", "published_generation"}.
     Any expected post missing/corrupt, a missing database, or a
     failed validation yields FAILED and preserves any previous
     valid book (written to a unique tmp file, zip-validated with
     all expected chapters present, then os.replace). No empty
     books: an empty union of expected+stored posts fails without
     writing anything.
+
+    M2 consistency: the build reads one snapshot (generation +
+    posts) inside a single read transaction, builds the tmp book
+    outside any lock, then publishes under the per-year publish
+    lock: the current source_generation is re-read and the book
+    is replaced (and published_generation marked) only if it is
+    still the snapshot generation. If the source moved, the tmp
+    book is discarded and the build restarts from a fresh
+    snapshot (at most 3 restarts; a source that keeps changing
+    fails the year rather than publishing a stale book).
     """
     year = int(year)
     report = {"year": year, "status": "FAILED", "chapters": 0,
               "images_embedded": 0, "images_unavailable": 0,
-              "path": None, "error": None}
+              "path": None, "error": None,
+              "source_generation": 0, "published_generation": 0}
 
     def fail(message):
         report["error"] = message
@@ -3365,206 +3521,238 @@ def build_year_epub(base_dir, username, year, expected_post_ids) -> dict:
     expected_post_ids = list(expected_post_ids or [])
     expected_set = set(expected_post_ids)
 
-    try:
-        store = YearEpubStore(base_dir, year, create=False)
-    except sqlite3.Error as e:
-        return fail(f"database error: {e}")
-    if store.missing:
-        store.close()
-        return fail("year database missing")
-
     target = epub_book_path(base_dir, username, year)
     tmp_path = None
+    posts = []
+    added_images: set[str] = set()
+    unavailable = 0
     try:
-        posts = []
-        with store:
-            # Expected posts are strict: missing/corrupt fails the
-            # year. The book also includes every other valid stored
-            # post of this year (union), so previously archived
-            # posts survive a recollection that no longer lists
-            # them; corrupt extras are skipped with a warning.
-            for pid in expected_post_ids:
-                try:
-                    ok, reason = store.verify_post(pid)
-                except sqlite3.Error as e:
-                    return fail(f"database error: {e}")
-                if not ok:
-                    return fail(f"post {pid} incomplete: {reason}")
-                posts.append(store.get_post(pid))
-            try:
-                stored_ids = [p["id"] for p in store.list_posts()]
-            except sqlite3.Error as e:
-                return fail(f"database error: {e}")
-            for pid in stored_ids:
-                if pid in expected_set:
-                    continue
-                try:
-                    ok, reason = store.verify_post(pid)
-                except sqlite3.Error:
-                    ok, reason = False, "database error"
-                if ok:
-                    posts.append(store.get_post(pid))
-                else:
-                    logger.warning(
-                        f"EPUB {year}: stored post {pid} not included "
-                        f"in book (incomplete: {reason})")
-            if not posts:
-                return fail("no posts for this year")
-            posts.sort(key=lambda p: (p.get("date") or "",
-                                      p.get("title") or ""))
+        if not epub_db_path(base_dir, year).is_file():
+            return fail("year database missing")
+        with YearEpubStore(base_dir, year, create=True) as store:
+            restarts = 0
+            while True:
+                gen0, all_posts = store.snapshot_posts()
+                report["source_generation"] = gen0
+                by_id = {p["id"]: p for p in all_posts}
+                by_url = {p.get("url"): p for p in all_posts
+                          if p.get("url")}
+                # Expected posts are strict: missing/corrupt fails
+                # the year. The book also includes every other
+                # valid stored post of this year (union), so
+                # previously archived posts survive a recollection
+                # that no longer lists them; corrupt extras are
+                # skipped with a warning.
+                posts = []
+                for pid in expected_post_ids:
+                    post = by_id.get(pid) or by_url.get(pid)
+                    if post is None:
+                        return fail(
+                            f"post {pid} incomplete: post missing")
+                    ok, reason = store._verify_post_dict(post)
+                    if not ok:
+                        return fail(f"post {pid} incomplete: {reason}")
+                    posts.append(post)
+                for post in all_posts:
+                    if post["id"] in expected_set \
+                            or post.get("url") in expected_set:
+                        continue
+                    ok, reason = store._verify_post_dict(post)
+                    if ok:
+                        posts.append(post)
+                    else:
+                        logger.warning(
+                            f"EPUB {year}: stored post {post['id']} "
+                            f"not included in book "
+                            f"(incomplete: {reason})")
+                if not posts:
+                    return fail("no posts for this year")
+                posts.sort(key=lambda p: (p.get("date") or "",
+                                          p.get("title") or ""))
 
-            cyrillic_re = re.compile(r"[\u0400-\u04FF]")
-            has_cyrillic = any(
-                cyrillic_re.search(p.get("title") or "")
-                or cyrillic_re.search(p.get("html") or "")
-                for p in posts
-            )
-            language = "ru" if has_cyrillic else "en"
+                cyrillic_re = re.compile(r"[\u0400-\u04FF]")
+                has_cyrillic = any(
+                    cyrillic_re.search(p.get("title") or "")
+                    or cyrillic_re.search(p.get("html") or "")
+                    for p in posts
+                )
+                language = "ru" if has_cyrillic else "en"
 
-            book = epub.EpubBook()
-            book.set_identifier(f"lj-archive-{username}-{year}")
-            book.set_title(f"{username} — LiveJournal Archive {year}")
-            book.set_language(language)
-            book.add_author(str(username))
+                book = epub.EpubBook()
+                book.set_identifier(f"lj-archive-{username}-{year}")
+                book.set_title(f"{username} — LiveJournal Archive {year}")
+                book.set_language(language)
+                book.add_author(str(username))
 
-            chapters = []
-            by_month: dict[int, list] = {}
-            added_images: set[str] = set()
-            unavailable = 0
-            placeholder_added = False
-            with tqdm(total=len(posts), desc=f"Building EPUB {year}",
-                      unit="post") as bar:
-                for post in posts:
-                    chapter = epub.EpubHtml(
-                        title=post.get("title") or "",
-                        file_name=f"{post['id']}.xhtml",
-                        lang=language,
-                    )
-                    # stem (sha256) -> canonical stored filename:
-                    # html written under a different URL extension
-                    # still resolves to the one deduped media file.
-                    available_by_stem = {}
-                    failed_refs = []
-                    for img in post.get("images") or []:
-                        if (img.get("status") == "downloaded"
-                                and img.get("relative_path")):
-                            stored = Path(img["relative_path"]).name
-                            stem = stored.rsplit(".", 1)[0]
-                            available_by_stem[stem] = stored
-                            book_name = f"images/{stored}"
-                            if book_name not in added_images:
+                chapters = []
+                by_month: dict[int, list] = {}
+                added_images = set()
+                unavailable = 0
+                placeholder_added = False
+                with tqdm(total=len(posts), desc=f"Building EPUB {year}",
+                          unit="post") as bar:
+                    for post in posts:
+                        chapter = epub.EpubHtml(
+                            title=post.get("title") or "",
+                            file_name=f"{post['id']}.xhtml",
+                            lang=language,
+                        )
+                        # stem (sha256) -> canonical stored filename:
+                        # html written under a different URL extension
+                        # still resolves to the one deduped media file.
+                        available_by_stem = {}
+                        failed_refs = []
+                        for img in post.get("images") or []:
+                            if (img.get("status") == "downloaded"
+                                    and img.get("relative_path")):
+                                stored = Path(img["relative_path"]).name
+                                stem = stored.rsplit(".", 1)[0]
+                                available_by_stem[stem] = stored
+                                book_name = f"images/{stored}"
+                                if book_name not in added_images:
+                                    item = epub.EpubImage()
+                                    item.file_name = book_name
+                                    item.content = (
+                                        store.media_dir / stored
+                                    ).read_bytes()
+                                    book.add_item(item)
+                                    added_images.add(book_name)
+                            else:
+                                unavailable += 1
+                                if img.get("source_url"):
+                                    failed_refs.append(img["source_url"])
+
+                        def _rewrite(match, _avail=available_by_stem):
+                            quote, name = match.group(1), match.group(2)
+                            base = Path(name).name
+                            stem = (base.rsplit(".", 1)[0]
+                                    if "." in base else base)
+                            canonical = _avail.get(stem)
+                            if canonical is not None:
+                                return (f'src={quote}images/{canonical}'
+                                        f'{quote}')
+                            return match.group(0)
+
+                        # Failed candidates may have arrived via srcset
+                        # only: collect the carrying <img> srcs from the
+                        # pre-sanitize html so they placeholder too.
+                        failed_set = set(failed_refs)
+                        if failed_refs:
+                            _orig = BeautifulSoup(
+                                post.get("html") or "", "html.parser")
+                            for _tag in _orig.find_all("img"):
+                                if failed_set.intersection(
+                                        _img_candidate_values(_tag)) \
+                                        and _tag.get("src"):
+                                    failed_set.add(_tag.get("src"))
+                        post_html = re.sub(
+                            r'''src\s*=\s*(["'])(?:\./)?images/([^"\']+)\1''',
+                            _rewrite,
+                            sanitize_xhtml(post.get("html") or ""),
+                        )
+                        # Unavailable images: point at the in-book
+                        # placeholder instead of an external remote src.
+                        # DOM-based: serialized html contains &amp; for
+                        # '&' in attribute values, so string-replacing
+                        # the raw URL would silently miss query URLs.
+                        # Any remaining remote <img>/<source> src goes
+                        # too (placeholder / attribute removal), so no
+                        # remote reference survives into the chapter.
+                        dom = BeautifulSoup(post_html, "html.parser")
+
+                        def _remote(value):
+                            return str(value or "").startswith(
+                                ("http://", "https://"))
+
+                        _fix_imgs = [
+                            t for t in dom.find_all("img")
+                            if t.get("src") in failed_set
+                            or _remote(t.get("src"))]
+                        _fix_sources = [
+                            t for t in dom.find_all("source")
+                            if _remote(t.get("src")) or t.get("srcset")]
+                        if _fix_imgs or _fix_sources or failed_refs:
+                            if _fix_imgs and not placeholder_added:
                                 item = epub.EpubImage()
-                                item.file_name = book_name
-                                item.content = (
-                                    store.media_dir / stored).read_bytes()
+                                item.file_name = (
+                                    f"images/{PLACEHOLDER_IMAGE_NAME}")
+                                item.content = base64.b64decode(
+                                    _PLACEHOLDER_PNG_B64)
                                 book.add_item(item)
-                                added_images.add(book_name)
-                        else:
-                            unavailable += 1
-                            if img.get("source_url"):
-                                failed_refs.append(img["source_url"])
-
-                    def _rewrite(match, _avail=available_by_stem):
-                        quote, name = match.group(1), match.group(2)
-                        base = Path(name).name
-                        stem = base.rsplit(".", 1)[0] if "." in base else base
-                        canonical = _avail.get(stem)
-                        if canonical is not None:
-                            return f'src={quote}images/{canonical}{quote}'
-                        return match.group(0)
-
-                    # Failed candidates may have arrived via srcset
-                    # only: collect the carrying <img> srcs from the
-                    # pre-sanitize html so they placeholder too.
-                    failed_set = set(failed_refs)
-                    if failed_refs:
-                        _orig = BeautifulSoup(
-                            post.get("html") or "", "html.parser")
-                        for _tag in _orig.find_all("img"):
-                            if failed_set.intersection(
-                                    _img_candidate_values(_tag)) \
-                                    and _tag.get("src"):
-                                failed_set.add(_tag.get("src"))
-                    post_html = re.sub(
-                        r'''src\s*=\s*(["'])(?:\./)?images/([^"\']+)\1''',
-                        _rewrite,
-                        sanitize_xhtml(post.get("html") or ""),
-                    )
-                    # Unavailable images: point at the in-book
-                    # placeholder instead of an external remote src.
-                    # DOM-based: serialized html contains &amp; for
-                    # '&' in attribute values, so string-replacing
-                    # the raw URL would silently miss query URLs.
-                    # Any remaining remote <img>/<source> src goes
-                    # too (placeholder / attribute removal), so no
-                    # remote reference survives into the chapter.
-                    dom = BeautifulSoup(post_html, "html.parser")
-
-                    def _remote(value):
-                        return str(value or "").startswith(
-                            ("http://", "https://"))
-
-                    _fix_imgs = [
-                        t for t in dom.find_all("img")
-                        if t.get("src") in failed_set
-                        or _remote(t.get("src"))]
-                    _fix_sources = [
-                        t for t in dom.find_all("source")
-                        if _remote(t.get("src")) or t.get("srcset")]
-                    if _fix_imgs or _fix_sources or failed_refs:
-                        if _fix_imgs and not placeholder_added:
-                            item = epub.EpubImage()
-                            item.file_name = (
-                                f"images/{PLACEHOLDER_IMAGE_NAME}")
-                            item.content = base64.b64decode(
-                                _PLACEHOLDER_PNG_B64)
-                            book.add_item(item)
-                            placeholder_added = True
-                        for img_tag in _fix_imgs:
-                            img_tag["src"] = (
-                                f"images/{PLACEHOLDER_IMAGE_NAME}")
-                            img_tag.attrs.pop("srcset", None)
-                        for src_tag in _fix_sources:
-                            src_tag.attrs.pop("srcset", None)
-                            if _remote(src_tag.get("src")):
-                                src_tag.attrs.pop("src", None)
-                        post_html = str(dom)
-                    chapter.content = f"""
+                                placeholder_added = True
+                            for img_tag in _fix_imgs:
+                                img_tag["src"] = (
+                                    f"images/{PLACEHOLDER_IMAGE_NAME}")
+                                img_tag.attrs.pop("srcset", None)
+                            for src_tag in _fix_sources:
+                                src_tag.attrs.pop("srcset", None)
+                                if _remote(src_tag.get("src")):
+                                    src_tag.attrs.pop("src", None)
+                            post_html = str(dom)
+                        chapter.content = f"""
                         <h1>{html.escape(post.get('title') or '')}</h1>
                         <p><em>{html.escape(post.get('date') or '')}</em></p>
                         {post_html}
                     """
-                    book.add_item(chapter)
-                    chapters.append(chapter)
-                    try:
-                        month = int(str(post.get("date") or "")[5:7])
-                    except (TypeError, ValueError):
-                        month = 0
-                    by_month.setdefault(month, []).append(chapter)
-                    bar.update(1)
+                        book.add_item(chapter)
+                        chapters.append(chapter)
+                        try:
+                            month = int(str(post.get("date") or "")[5:7])
+                        except (TypeError, ValueError):
+                            month = 0
+                        by_month.setdefault(month, []).append(chapter)
+                        bar.update(1)
 
-            toc = []
-            for month in sorted(by_month):
-                month_name = calendar.month_name[month] if 1 <= month <= 12 else "Unknown"
-                toc.append((epub.Section(
-                    f"{year}-{month:02d} {month_name}"), by_month[month]))
-            book.toc = tuple(toc)
-            book.add_item(epub.EpubNcx())
-            book.add_item(epub.EpubNav())
-            book.spine = ["nav"] + chapters
+                toc = []
+                for month in sorted(by_month):
+                    month_name = (calendar.month_name[month]
+                                  if 1 <= month <= 12 else "Unknown")
+                    toc.append((epub.Section(
+                        f"{year}-{month:02d} {month_name}"),
+                        by_month[month]))
+                book.toc = tuple(toc)
+                book.add_item(epub.EpubNcx())
+                book.add_item(epub.EpubNav())
+                book.spine = ["nav"] + chapters
 
-            target.parent.mkdir(parents=True, exist_ok=True)
-            tmp_path = target.with_name(
-                f".{target.name}.tmp.{os.getpid()}.{uuid.uuid4().hex}")
-            epub.write_epub(str(tmp_path), book)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                tmp_path = target.with_name(
+                    f".{target.name}.tmp.{os.getpid()}."
+                    f"{uuid.uuid4().hex}")
+                epub.write_epub(str(tmp_path), book)
 
-        # Validate the tmp book before replacing the previous one.
-        valid, reason = _validate_epub_book(
-            tmp_path, [p["id"] for p in posts])
-        if not valid:
-            raise ValueError(reason)
-        os.replace(tmp_path, target)
-        tmp_path = None
+                # Validate the tmp book before replacing the
+                # previous one.
+                valid, reason = _validate_epub_book(
+                    tmp_path, [p["id"] for p in posts])
+                if not valid:
+                    raise ValueError(reason)
+
+                # Publish under the per-year lock: re-read the
+                # source generation and replace + mark only if the
+                # snapshot generation is still current. A crash
+                # between replace and mark leaves
+                # published < source, so the next run rebuilds.
+                restart = False
+                with _epub_publish_lock(base_dir, year):
+                    current = store.source_generation()
+                    if current != gen0:
+                        Path(tmp_path).unlink(missing_ok=True)
+                        tmp_path = None
+                        if restarts >= 3:
+                            return fail(
+                                "source keeps changing during EPUB "
+                                f"build for {year} (generation "
+                                f"{gen0} -> {current})")
+                        restarts += 1
+                        restart = True
+                    else:
+                        os.replace(tmp_path, target)
+                        tmp_path = None
+                        store.mark_published(gen0)
+                        report["published_generation"] = gen0
+                if not restart:
+                    break
     except Exception as e:
         if tmp_path is not None:
             try:
@@ -3582,7 +3770,6 @@ def build_year_epub(base_dir, username, year, expected_post_ids) -> dict:
     logger.info(
         f"Created EPUB {year}: {target} with {len(posts)} posts")
     return report
-
 
 
 # -------------------- Checkpoint --------------------
@@ -9893,12 +10080,22 @@ async def run(args):
                     totals[key] += counters.get(key, 0)
             stats.epub_image_stats = totals
 
-            epub_changed_years = set(
+            # M2: rebuild decisions are driven by the persisted
+            # DB generations (source vs published), never by the
+            # session-only _epub_changed_years hint: every content
+            # mutation bumps source_generation in its own
+            # transaction (including image recoveries above), so
+            # the generations reflect changes from ANY process,
+            # including same-ID changes made before a crash. The
+            # hint is retained only as a log/diagnostic aid.
+            _epub_hint_years = set(
                 checkpoint.get("_epub_changed_years") or set())
-            # H1/8.2#1: only years where an image was actually
-            # recovered changed stored media; rebuild only those.
-            epub_changed_years |= set(
+            _epub_hint_years |= set(
                 retry_counts.get("recovered_years") or set())
+            if _epub_hint_years:
+                logger.debug(
+                    f"EPUB changed-year hints (advisory only): "
+                    f"{sorted(_epub_hint_years)}")
             for post_year in sorted(years_posts):
                 expected_ids = [
                     epub_entry_id(
@@ -9915,13 +10112,24 @@ async def run(args):
                                        create=False) as store:
                         if store.missing:
                             stored_ids = []
+                            generations_equal = False
                         else:
                             stored_ids = [p["id"] for p
                                           in store.list_posts()]
+                            # A pre-M2 book/DB pair has no
+                            # published_generation row at all:
+                            # rebuild once (which marks it) rather
+                            # than trusting the 0/0 defaults.
+                            generations_equal = (
+                                store._generation_present(
+                                    "published_generation")
+                                and store.published_generation()
+                                == store.source_generation())
                 except sqlite3.Error:
                     stored_ids = []
+                    generations_equal = False
                 unchanged = (
-                    post_year not in epub_changed_years
+                    generations_equal
                     and bool(stored_ids)
                     and set(expected_ids) <= set(stored_ids)
                     and book_path.is_file()
@@ -9957,6 +10165,8 @@ async def run(args):
                 # must structurally validate with every chapter.
                 counters = {"downloaded": 0, "unavailable": 0,
                             "retryable_failed": 0}
+                gen_stale = False
+                gen_pair = (0, 0)
                 try:
                     with YearEpubStore(base_dir, post_year,
                                        create=False) as store:
@@ -9967,6 +10177,12 @@ async def run(args):
                             stored_ids = [p["id"]
                                           for p in store.list_posts()]
                             db_missing = False
+                            # M2: a book whose published_generation
+                            # lags the source is stale even when it
+                            # is structurally valid.
+                            gen_pair = (store.source_generation(),
+                                        store.published_generation())
+                            gen_stale = gen_pair[0] != gen_pair[1]
                             try:
                                 counters = store.image_counters()
                             except sqlite3.Error:
@@ -9984,6 +10200,11 @@ async def run(args):
                     + counters.get("retryable_failed", 0))
                 if db_missing:
                     valid, reason = False, "year database missing"
+                elif gen_stale:
+                    valid, reason = False, (
+                        f"stale EPUB book: published_generation "
+                        f"{gen_pair[1]} != source_generation "
+                        f"{gen_pair[0]}")
                 else:
                     valid, reason = _validate_epub_book(
                         book_path, stored_ids)

@@ -2,6 +2,8 @@ import base64
 import hashlib
 import sqlite3
 
+import pytest
+
 import lj_archiver
 
 URL1 = "https://alice.livejournal.com/2024/01/01/1.html"
@@ -194,3 +196,123 @@ def test_corrupt_db_verify_returns_false_not_raise(tmp_path):
         store.close()
     except sqlite3.DatabaseError:
         pass  # acceptable: caller treats as incomplete
+
+
+# --- M2: source/published generations + snapshot reads -------------------
+
+
+def test_generations_fresh_zero_and_upsert_bumps(tmp_path):
+    store = lj_archiver.YearEpubStore(tmp_path, 2024)
+    assert store.source_generation() == 0
+    assert store.published_generation() == 0
+    store.upsert_post(_entry(), [_img(1)])
+    assert store.source_generation() == 1
+    assert store.published_generation() == 0
+    store.upsert_post(_entry(), [_img(1)])
+    assert store.source_generation() == 2
+    store.upsert_post(
+        _entry(url=URL2, title="Second", date="2024-02-02 11:00"), [])
+    assert store.source_generation() == 3
+    store.close()
+    # Generations persist across reopen and read via a ro store.
+    with lj_archiver.YearEpubStore(tmp_path, 2024,
+                                   create=False) as ro:
+        assert ro.source_generation() == 3
+        assert ro.published_generation() == 0
+
+
+def test_pending_write_no_bump_promote_bumps(tmp_path):
+    store = lj_archiver.YearEpubStore(tmp_path, 2024)
+    pid = store.upsert_post(_entry(html="<p>main</p>"), [])
+    assert store.source_generation() == 1
+    assert store.upsert_pending_revision(
+        pid, "<p>pending</p>", "fp2", "2024-01-02T00:00:00+00:00") is True
+    assert store.source_generation() == 1
+    assert store.promote_pending_revision(pid) is True
+    assert store.source_generation() == 2
+    assert store.get_post(pid)["html"] == "<p>pending</p>"
+    # Clearing a pending revision does not bump either.
+    store.upsert_pending_revision(
+        pid, "<p>p3</p>", "fp3", "2024-01-03T00:00:00+00:00")
+    store.clear_pending_revision(pid)
+    assert store.source_generation() == 2
+    store.close()
+
+
+def test_record_image_result_bumps_and_rewrite_bumps(tmp_path):
+    store = lj_archiver.YearEpubStore(tmp_path, 2024)
+    pid = store.upsert_post(
+        _entry(html='<p>x <img src="https://example.com/a.jpg"></p>'),
+        [_img(1, data=None, status="retryable_failed")])
+    assert store.source_generation() == 1
+    # A still-failed retry changes only attempts/error: no bump.
+    store.record_image_result(
+        pid, 1, None, "retryable_failed", "HTTP 503", 2)
+    assert store.source_generation() == 1
+    info = store.store_image_bytes(
+        b"RECOVERED", "x.jpg", "https://example.com/a.jpg")
+    store.record_image_result(
+        pid, 1, info["sha256"], "downloaded", "", 2,
+        info["mime_type"], info["size_bytes"], info["relative_path"])
+    assert store.source_generation() == 2
+    store.rewrite_post_image_src(
+        pid, "https://example.com/a.jpg", info["relative_path"])
+    assert store.source_generation() >= 3
+    store.close()
+
+
+def test_mark_published_sets_only_published(tmp_path):
+    store = lj_archiver.YearEpubStore(tmp_path, 2024)
+    store.upsert_post(_entry(), [])
+    store.upsert_post(_entry(), [])
+    store.mark_published(2)
+    assert store.published_generation() == 2
+    assert store.source_generation() == 2
+    store.mark_published(1)
+    assert store.published_generation() == 1
+    assert store.source_generation() == 2
+    store.close()
+    # mark_published on a read-only store must refuse.
+    ro = lj_archiver.YearEpubStore(tmp_path, 2024, create=False)
+    try:
+        with pytest.raises(RuntimeError):
+            ro.mark_published(2)
+    finally:
+        ro.close()
+
+
+def test_snapshot_posts_generation_and_entries_pre_mutation(tmp_path):
+    store = lj_archiver.YearEpubStore(tmp_path, 2024)
+    pid1 = store.upsert_post(_entry(html="<p>one</p>"), [])
+    gen0, entries = store.snapshot_posts()
+    assert gen0 == 1
+    assert [e["id"] for e in entries] == [pid1]
+    assert entries[0]["html"] == "<p>one</p>"
+    # Mutate through a second store instance after the snapshot.
+    other = lj_archiver.YearEpubStore(tmp_path, 2024)
+    pid2 = other.upsert_post(
+        _entry(url=URL2, title="Second", date="2024-02-02 11:00",
+               html="<p>two</p>"), [])
+    other.upsert_post(
+        _entry(html="<p>one-changed</p>"), [])
+    other.close()
+    # The earlier snapshot is unchanged and carries the old generation.
+    assert gen0 == 1
+    assert [e["id"] for e in entries] == [pid1]
+    assert entries[0]["html"] == "<p>one</p>"
+    gen1, entries1 = store.snapshot_posts()
+    assert gen1 == 3
+    assert {e["id"] for e in entries1} == {pid1, pid2}
+    by_id = {e["id"]: e for e in entries1}
+    assert by_id[pid1]["html"] == "<p>one-changed</p>"
+    store.close()
+
+
+def test_snapshot_posts_missing_and_empty(tmp_path):
+    ro = lj_archiver.YearEpubStore(tmp_path, 2024, create=False)
+    gen, entries = ro.snapshot_posts()
+    assert gen == 0
+    assert entries == []
+    assert ro.source_generation() == 0
+    assert ro.published_generation() == 0
+    ro.close()

@@ -1,5 +1,6 @@
 import hashlib
 import re
+import threading
 import zipfile
 
 import lj_archiver
@@ -165,3 +166,119 @@ def test_stable_chapter_filenames_and_deterministic_identifier(tmp_path):
         opf_text = zf.read(opf).decode("utf-8")
         assert "lj-archive-alice-2024" in opf_text
         assert "alice.2024" not in opf_text.split("lj-archive-alice-2024")[0][-20:]
+
+
+# --- M2: publish generations, restart on change, per-year lock ------------
+
+
+def _gens(tmp_path, year=2024):
+    with lj_archiver.YearEpubStore(tmp_path, year, create=False) as s:
+        return s.source_generation(), s.published_generation()
+
+
+def _book_text(path):
+    with zipfile.ZipFile(path) as zf:
+        return "\n".join(zf.read(n).decode("utf-8", "ignore")
+                         for n in zf.namelist() if n.endswith(".xhtml"))
+
+
+def test_build_marks_published_generation(tmp_path):
+    ids = _seed_year(tmp_path, 2024, [
+        ("https://x/a.html", "Alpha", "2024-01-01 10:00", "<p>a</p>", []),
+        ("https://x/b.html", "Beta", "2024-06-01 10:00", "<p>b</p>", []),
+    ])
+    assert _gens(tmp_path) == (2, 0)
+    report = lj_archiver.build_year_epub(tmp_path, "alice", 2024, ids)
+    assert report["status"] == "SUCCESS"
+    assert report["source_generation"] == 2
+    assert report["published_generation"] == 2
+    assert _gens(tmp_path) == (2, 2)
+    # Per-year publish lock file exists (stable, never deleted).
+    lock = tmp_path / "epub" / "2024" / ".epub-publish.lock"
+    assert lock.is_file()
+    # A second unchanged build succeeds again (lock was released).
+    report2 = lj_archiver.build_year_epub(tmp_path, "alice", 2024, ids)
+    assert report2["status"] == "SUCCESS"
+    assert _gens(tmp_path) == (2, 2)
+
+
+def test_build_restarts_when_source_changes_mid_build(
+        tmp_path, monkeypatch):
+    ids = _seed_year(tmp_path, 2024, [
+        ("https://x/a.html", "Alpha", "2024-01-01 10:00", "<p>a</p>", []),
+    ])
+    real_write = lj_archiver.epub.write_epub
+    calls = {"n": 0}
+
+    def mutating_write(path, book, *args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            # Concurrent writer lands between snapshot and publish.
+            with lj_archiver.YearEpubStore(tmp_path, 2024) as store:
+                store.upsert_post(
+                    {"url": "https://x/new.html", "title": "NewPost",
+                     "date": "2024-03-01 10:00", "html": "<p>new</p>"}, [])
+        return real_write(path, book, *args, **kwargs)
+
+    monkeypatch.setattr(lj_archiver.epub, "write_epub", mutating_write)
+    report = lj_archiver.build_year_epub(tmp_path, "alice", 2024, ids)
+    assert report["status"] == "SUCCESS"
+    assert calls["n"] == 2  # one restart with a fresh snapshot
+    text = _book_text(report["path"])
+    assert "Alpha" in text and "NewPost" in text
+    source, published = _gens(tmp_path)
+    assert published == source == 2
+    assert report["published_generation"] == source
+
+
+def test_build_fails_when_source_keeps_changing(tmp_path, monkeypatch):
+    ids = _seed_year(tmp_path, 2024, [
+        ("https://x/a.html", "Alpha", "2024-01-01 10:00", "<p>a</p>", []),
+    ])
+    good = lj_archiver.build_year_epub(tmp_path, "alice", 2024, ids)
+    assert good["status"] == "SUCCESS"
+    before = good["path"].read_bytes()
+    real_write = lj_archiver.epub.write_epub
+    calls = {"n": 0}
+
+    def always_mutating_write(path, book, *args, **kwargs):
+        calls["n"] += 1
+        with lj_archiver.YearEpubStore(tmp_path, 2024) as store:
+            store.upsert_post(
+                {"url": f"https://x/m{calls['n']}.html",
+                 "title": f"M{calls['n']}",
+                 "date": "2024-03-01 10:00", "html": "<p>m</p>"}, [])
+        return real_write(path, book, *args, **kwargs)
+
+    monkeypatch.setattr(lj_archiver.epub, "write_epub",
+                        always_mutating_write)
+    report = lj_archiver.build_year_epub(tmp_path, "alice", 2024, ids)
+    assert report["status"] == "FAILED"
+    assert "source keeps changing" in report["error"]
+    assert calls["n"] <= 4  # initial attempt + at most 3 restarts
+    assert good["path"].read_bytes() == before
+
+
+def test_publish_lock_blocks_second_builder_until_released(tmp_path):
+    ids = _seed_year(tmp_path, 2024, [
+        ("https://x/a.html", "Alpha", "2024-01-01 10:00", "<p>a</p>", []),
+    ])
+    results = {}
+
+    def _build():
+        results["report"] = lj_archiver.build_year_epub(
+            tmp_path, "alice", 2024, ids)
+
+    with lj_archiver._epub_publish_lock(tmp_path, 2024):
+        thread = threading.Thread(target=_build)
+        thread.start()
+        thread.join(timeout=1.0)
+        # Still blocked on the publish lock: no book published yet.
+        assert thread.is_alive()
+        assert not lj_archiver.epub_book_path(
+            tmp_path, "alice", 2024).exists()
+    thread.join(timeout=15)
+    assert not thread.is_alive()
+    assert results["report"]["status"] == "SUCCESS"
+    assert lj_archiver.epub_book_path(
+        tmp_path, "alice", 2024).is_file()

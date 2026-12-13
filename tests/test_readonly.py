@@ -138,6 +138,19 @@ def test_run_readonly_missing_book_returns_1_nothing_modified(tmp_path, monkeypa
     assert _snapshot(tmp_path) == before
 
 
+def test_run_readonly_stale_generation_returns_1(tmp_path, monkeypatch):
+    # Valid book on disk, but published_generation < source_generation:
+    # the book is stale, so read-only must honestly report FAILED.
+    args, _url = _run_level_setup(tmp_path, monkeypatch, with_book=True)
+    with lj_archiver.YearEpubStore(tmp_path, 2020) as store:
+        assert store.source_generation() == 1
+        assert store.published_generation() == 1
+        store.mark_published(0)
+    before = _snapshot(tmp_path)
+    assert asyncio.run(lj_archiver.run(args)) == 1
+    assert _snapshot(tmp_path) == before
+
+
 def test_run_readonly_creates_no_logs_dir(tmp_path, monkeypatch):
     args, _url = _run_level_setup(tmp_path, monkeypatch, with_book=True)
     assert args.read_only is True

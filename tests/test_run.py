@@ -517,10 +517,69 @@ def test_run_epub_rebuilt_when_source_changed(tmp_path, monkeypatch):
 
     async def fake_changed(context, post_info, base_dir, checkpoint,
                            **kwargs):
+        # M2: a real source change bumps source_generation in the
+        # yearly DB; the session-only hint alone is not the basis.
         checkpoint.setdefault("_epub_changed_years", set()).add(2020)
+        with lj_archiver.YearEpubStore(base_dir, 2020) as store:
+            store.upsert_post({
+                "url": url, "title": "t", "date": "2020-01-01 10:00",
+                "html": "<p>changed</p>", "fingerprint": "fp2",
+            }, [])
         return {"epub": "created"}
 
     monkeypatch.setattr(lj_archiver, "archive_post", fake_changed)
+    built = []
+
+    def counting_build(base_dir, username, year, expected):
+        built.append(year)
+        return _year_report(year)
+
+    monkeypatch.setattr(lj_archiver, "build_year_epub", counting_build)
+    assert asyncio.run(lj_archiver.run(_make_args(tmp_path))) == 0
+    assert built == [2020]
+
+
+def test_run_epub_skipped_when_hint_only_but_generations_equal(
+        tmp_path, monkeypatch):
+    # M2: _epub_changed_years is only a hint. With generations equal
+    # and a valid book, another process already published the change,
+    # so skipping is correct even if this session marked the year.
+    url = "https://alice.livejournal.com/2020/01/01/1.html"
+    post = _post(url)
+    _setup_with_posts(tmp_path, monkeypatch, [post],
+                      {url: {"epub": "reused"}})
+    _seed_epub_book(tmp_path, post)
+
+    async def fake_hint_only(context, post_info, base_dir, checkpoint,
+                             **kwargs):
+        checkpoint.setdefault("_epub_changed_years", set()).add(2020)
+        return {"epub": "created"}
+
+    monkeypatch.setattr(lj_archiver, "archive_post", fake_hint_only)
+    built = []
+
+    def counting_build(base_dir, username, year, expected):
+        built.append(year)
+        return _year_report(year)
+
+    monkeypatch.setattr(lj_archiver, "build_year_epub", counting_build)
+    assert asyncio.run(lj_archiver.run(_make_args(tmp_path))) == 0
+    assert built == []
+
+
+def test_run_epub_rebuilt_when_published_behind_source(
+        tmp_path, monkeypatch):
+    # Crash-after-replace simulation: a valid book is on disk but
+    # published_generation was never advanced past the source, so
+    # the next run must rebuild even with no session change hint.
+    url = "https://alice.livejournal.com/2020/01/01/1.html"
+    post = _post(url)
+    _setup_with_posts(tmp_path, monkeypatch, [post],
+                      {url: {"epub": "reused"}})
+    _seed_epub_book(tmp_path, post)
+    with lj_archiver.YearEpubStore(tmp_path, 2020) as store:
+        assert store.source_generation() == 1
+        store.mark_published(0)
     built = []
 
     def counting_build(base_dir, username, year, expected):
