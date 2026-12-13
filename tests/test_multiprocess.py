@@ -284,19 +284,23 @@ def test_merge_private_keys_from_memory_and_unknown_keys():
 
 # --- merge_checkpoints: tombstones (deliberate clears) -----------------------
 
+def _tomb(**over):
+    tomb = {"failed": {}, "failures": {}, "pending": {}}
+    tomb.update(over)
+    return tomb
+
+
 def test_merge_tombstoned_pending_not_resurrected():
     disk = _cp(pending_revisions={"1": {"fingerprint": "d"},
                                   "2": {"fingerprint": "d2"}})
-    memory = _cp(pending_revisions={})
-    memory["_merge_tombstones"] = {"pending_revisions": {"1"}}
+    memory = _cp(pending_revisions={}, tombstones=_tomb(pending={"1": T9}))
     merged = merge_checkpoints(disk, memory)
     assert merged["pending_revisions"] == {"2": {"fingerprint": "d2"}}
 
 
 def test_merge_tombstoned_failed_not_resurrected():
     disk = _cp(failed=[U1, {"url": U2, "reason": "x"}])
-    memory = _cp(failed=[])
-    memory["_merge_tombstones"] = {"failed": {U1}}
+    memory = _cp(failed=[], tombstones=_tomb(failed={U1: T9}))
     merged = merge_checkpoints(disk, memory)
     assert merged["failed"] == [{"url": U2, "reason": "x"}]
 
@@ -306,14 +310,12 @@ def test_merge_tombstoned_post_failure_format_dropped():
         "url": U1,
         "formats": {"pdf": {"attempts": 1, "last_try": T1},
                     "md": {"attempts": 1, "last_try": T1}}}})
-    memory = _cp()
-    memory["_merge_tombstones"] = {"post_failures": {("1", "pdf")}}
+    memory = _cp(tombstones=_tomb(failures={"1|pdf": T9}))
     merged = merge_checkpoints(disk, memory)
     # pdf tombstoned away; md (disk-only) survives the union.
     assert set(merged["post_failures"]["1"]["formats"]) == {"md"}
     # Tombstoning the last remaining format drops the post entirely.
-    memory["_merge_tombstones"] = {
-        "post_failures": {("1", "pdf"), ("1", "md")}}
+    memory = _cp(tombstones=_tomb(failures={"1|pdf": T9, "1|md": T9}))
     merged = merge_checkpoints(disk, memory)
     assert merged["post_failures"] == {}
 
@@ -345,7 +347,7 @@ def test_clear_pending_then_save_does_not_resurrect(tmp_path):
                                      "html": "<p>x</p>"}})
     save_checkpoint(tmp_path, cp)
     loaded = load_checkpoint(tmp_path)
-    lj_archiver._tombstone_add(loaded, "pending_revisions", "1")
+    lj_archiver._record_tombstone(loaded, "pending", "1")
     loaded["pending_revisions"].pop("1", None)
     save_checkpoint(tmp_path, loaded)
     assert load_checkpoint(tmp_path)["pending_revisions"] == {}
@@ -1179,3 +1181,157 @@ def test_readonly_run_does_not_clean_legacy_claims(tmp_path, monkeypatch):
     legacy.write_text("{}", encoding="utf-8")
     assert asyncio.run(lj_archiver.run(args)) == 0
     assert legacy.is_file()
+
+
+# ===========================================================================
+# M3: persisted checkpoint tombstones (no stale-peer resurrection)
+# ===========================================================================
+
+T5 = "2025-01-05T00:00:00+00:00"
+T6 = "2025-01-06T00:00:00+00:00"
+
+
+def _freeze_now(monkeypatch, ts):
+    monkeypatch.setattr(lj_archiver, "_utc_now_iso", lambda: ts)
+
+
+def _raw(tmp_path):
+    return json.loads((tmp_path / lj_archiver.CHECKPOINT_FILE).read_text(
+        encoding="utf-8"))
+
+
+def test_empty_checkpoint_shape_includes_tombstones():
+    assert _empty_checkpoint()["tombstones"] == {
+        "failed": {}, "failures": {}, "pending": {}}
+
+
+def test_tombstones_persisted_on_clear_and_reload(tmp_path, monkeypatch):
+    cp = _cp()
+    lj_archiver.record_format_failure(
+        cp, "1", U1, "pdf", "boom", kind="transient", now=T1)
+    save_checkpoint(tmp_path, cp)
+    loaded = load_checkpoint(tmp_path)
+    _freeze_now(monkeypatch, T2)
+    lj_archiver.clear_format_failure(loaded, "1", "pdf")
+    save_checkpoint(tmp_path, loaded)
+    raw = _raw(tmp_path)
+    assert raw["tombstones"]["failures"] == {"1|pdf": T2}
+    assert raw["tombstones"]["failed"] == {U1: T2}
+    assert load_checkpoint(tmp_path)["tombstones"]["failures"] == {
+        "1|pdf": T2}
+
+
+def test_stale_peer_does_not_resurrect_cleared_failure(tmp_path, monkeypatch):
+    cp = _cp()
+    lj_archiver.record_format_failure(
+        cp, "1", U1, "pdf", "boom", kind="transient", now=T1)
+    save_checkpoint(tmp_path, cp)
+    proc_b = load_checkpoint(tmp_path)  # loaded before A's clear
+    proc_a = load_checkpoint(tmp_path)
+    _freeze_now(monkeypatch, T2)
+    lj_archiver.clear_format_failure(proc_a, "1", "pdf")
+    save_checkpoint(tmp_path, proc_a)
+    save_checkpoint(tmp_path, proc_b)
+    raw = _raw(tmp_path)
+    assert raw["post_failures"] == {}
+    assert U1 not in raw["failed"]
+    assert raw["tombstones"]["failures"] == {"1|pdf": T2}
+
+
+def test_newer_failure_survives_tombstone(tmp_path, monkeypatch):
+    cp = _cp()
+    lj_archiver.record_format_failure(
+        cp, "1", U1, "pdf", "boom", kind="transient", now=T1)
+    save_checkpoint(tmp_path, cp)
+    loaded = load_checkpoint(tmp_path)
+    _freeze_now(monkeypatch, T2)
+    lj_archiver.clear_format_failure(loaded, "1", "pdf")
+    save_checkpoint(tmp_path, loaded)
+    lj_archiver.record_format_failure(
+        loaded, "1", U1, "pdf", "again", kind="transient", now=T3)
+    save_checkpoint(tmp_path, loaded)
+    rec = _raw(tmp_path)["post_failures"]["1"]
+    assert rec["formats"]["pdf"]["last_error"] == "again"
+    assert rec["formats"]["pdf"]["last_try"] == T3
+
+
+def test_recording_after_clear_pops_tombstone(tmp_path, monkeypatch):
+    cp = _cp()
+    lj_archiver.record_format_failure(
+        cp, "1", U1, "pdf", "boom", kind="transient", now=T1)
+    save_checkpoint(tmp_path, cp)
+    loaded = load_checkpoint(tmp_path)
+    _freeze_now(monkeypatch, T2)
+    lj_archiver.clear_format_failure(loaded, "1", "pdf")
+    lj_archiver.record_format_failure(
+        loaded, "1", U1, "pdf", "new", kind="transient", now=T3)
+    save_checkpoint(tmp_path, loaded)
+    raw = _raw(tmp_path)
+    assert raw["post_failures"]["1"]["formats"]["pdf"][
+        "last_error"] == "new"
+    assert raw["tombstones"]["failures"] == {}
+    assert raw["tombstones"]["failed"] == {}
+    assert U1 in raw["failed"]
+
+
+def test_pending_merge_later_captured_at_wins_both_directions():
+    disk = _cp(pending_revisions={"1": {"fingerprint": "disk",
+                                        "captured_at": T5}})
+    memory = _cp(pending_revisions={"1": {"fingerprint": "mem",
+                                          "captured_at": T3}})
+    merged = merge_checkpoints(disk, memory)
+    # Stale memory must not overwrite the newer disk pending.
+    assert merged["pending_revisions"]["1"]["fingerprint"] == "disk"
+    merged = merge_checkpoints(memory, disk)
+    assert merged["pending_revisions"]["1"]["fingerprint"] == "disk"
+
+
+def test_tombstoned_pending_not_resurrected_by_stale_peer():
+    tomb = {"failed": {}, "failures": {}, "pending": {"1": T6}}
+    disk = _cp(pending_revisions={"1": {"fingerprint": "d",
+                                        "captured_at": T5}},
+               tombstones=copy.deepcopy(tomb))
+    memory = _cp(pending_revisions={"1": {"fingerprint": "stale",
+                                          "captured_at": T5}})
+    merged = merge_checkpoints(disk, memory)
+    assert merged["pending_revisions"] == {}
+    assert merged["tombstones"]["pending"] == {"1": T6}
+
+
+def test_failed_legacy_string_stale_peer_no_resurrect(tmp_path, monkeypatch):
+    save_checkpoint(tmp_path, _cp(failed=[U1, U2]))
+    stale = load_checkpoint(tmp_path)
+    proc_a = load_checkpoint(tmp_path)
+    _freeze_now(monkeypatch, T2)
+    lj_archiver._clear_failed(proc_a, U1)
+    save_checkpoint(tmp_path, proc_a)
+    save_checkpoint(tmp_path, stale)
+    raw = _raw(tmp_path)
+    assert raw["failed"] == [U2]
+    assert raw["tombstones"]["failed"] == {U1: T2}
+
+
+def test_merge_tombstones_union_keeps_later_ts():
+    disk = _cp(tombstones={"failed": {U1: T1}, "failures": {"1|pdf": T1},
+                           "pending": {}})
+    memory = _cp(tombstones={"failed": {}, "failures": {"1|pdf": T3,
+                                                        "2|md": T2},
+                             "pending": {"1": T2}})
+    merged = merge_checkpoints(disk, memory)
+    assert merged["tombstones"] == {
+        "failed": {U1: T1}, "failures": {"1|pdf": T3, "2|md": T2},
+        "pending": {"1": T2}}
+
+
+def test_load_normalizes_partial_and_junk_tombstones(tmp_path):
+    path = tmp_path / lj_archiver.CHECKPOINT_FILE
+    path.write_text(json.dumps(
+        {"schema": 2, "tombstones": {"failed": {U1: T2},
+                                     "pending": "junk"}}),
+        encoding="utf-8")
+    assert load_checkpoint(tmp_path)["tombstones"] == {
+        "failed": {U1: T2}, "failures": {}, "pending": {}}
+    path.write_text(json.dumps({"schema": 2, "tombstones": "junk"}),
+                    encoding="utf-8")
+    assert load_checkpoint(tmp_path)["tombstones"] == {
+        "failed": {}, "failures": {}, "pending": {}}

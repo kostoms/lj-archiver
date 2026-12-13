@@ -3852,6 +3852,7 @@ def load_checkpoint(base_dir: Path) -> dict:
             data.setdefault("months", {})
             data.setdefault("post_failures", {})
             data.setdefault("artifacts", {})
+            data["tombstones"] = _normalize_tombstones(data)
             data.setdefault("schema", 1)
             try:
                 data = migrate_checkpoint_v2(data, path)
@@ -3874,7 +3875,7 @@ def load_checkpoint(base_dir: Path) -> dict:
     return _empty_checkpoint()
 
 def _empty_checkpoint() -> dict:
-    """Return empty checkpoint structure (schema v2)."""
+    """Empty checkpoint (schema v2; additive ``tombstones``, schema stays 2)."""
     return {
         "schema": 2,
         "meta": {},
@@ -3890,6 +3891,7 @@ def _empty_checkpoint() -> dict:
         "post_failures": {},
         "artifacts": {},
         "pending_revisions": {},
+        "tombstones": {"failed": {}, "failures": {}, "pending": {}},
     }
 
 def checkpoint_matches(cp: dict, username: str, start_year: int, end_year: int) -> bool:
@@ -3967,7 +3969,7 @@ def add_unique(cp: dict, key: str, url: str) -> bool:
 
 def _record_failure(cp: dict, url: str, reason: str) -> None:
     """Record a failure for url, replacing any existing entry for that url."""
-    _tombstone_discard(cp, "failed", url)
+    _discard_tombstone(cp, "failed", url)
     failed = cp.setdefault("failed", [])
     for idx, entry in enumerate(failed):
         if isinstance(entry, dict) and entry.get("url") == url:
@@ -3977,7 +3979,7 @@ def _record_failure(cp: dict, url: str, reason: str) -> None:
 
 def _clear_failed(cp: dict, url: str) -> None:
     """Remove all failed entries for url (e.g. after a successful run)."""
-    _tombstone_add(cp, "failed", url)
+    _record_tombstone(cp, "failed", url)
     if "failed" in cp:
         cp["failed"] = [
             entry for entry in cp["failed"]
@@ -4089,7 +4091,7 @@ def _remove_legacy_failed(checkpoint, url) -> None:
         else None
     if not isinstance(failed, list):
         return
-    _tombstone_add(checkpoint, "failed", url)
+    _record_tombstone(checkpoint, "failed", url)
     checkpoint["failed"] = [
         entry for entry in failed
         if entry != url
@@ -4123,9 +4125,9 @@ def record_format_failure(checkpoint, post_id, url, fmt, error,
     url_str = str(url or "")
     pid = str(post_id) if post_id else post_identity_key(
         {"url": url_str})
-    _tombstone_discard(checkpoint, "post_failures", (pid, fmt))
+    _discard_tombstone(checkpoint, "failures", f"{pid}|{fmt}")
     if url_str:
-        _tombstone_discard(checkpoint, "failed", url_str)
+        _discard_tombstone(checkpoint, "failed", url_str)
     if kind is None:
         kind = classify_failure(fmt, status=status,
                                 exception=exception,
@@ -4201,7 +4203,7 @@ def clear_format_failure(checkpoint, post_id, fmt) -> None:
     if isinstance(formats, dict):
         if fmt in formats:
             del formats[fmt]
-            _tombstone_add(checkpoint, "post_failures", (pid, fmt))
+            _record_tombstone(checkpoint, "failures", f"{pid}|{fmt}")
     else:
         formats = {}
     if not formats:
@@ -4308,7 +4310,7 @@ _DONE_LIST_KEYS = ("pdf_done", "md_done", "warc_done", "pdfa_done",
 _CHECKPOINT_LIST_KEYS = ("posts", "epub_data", "failed") \
     + _DONE_LIST_KEYS
 _CHECKPOINT_DICT_KEYS = ("meta", "months", "post_failures",
-                         "artifacts", "pending_revisions")
+                         "artifacts", "pending_revisions", "tombstones")
 _CHECKPOINT_KNOWN_KEYS = frozenset(
     ("schema",) + _CHECKPOINT_LIST_KEYS + _CHECKPOINT_DICT_KEYS)
 
@@ -4320,73 +4322,33 @@ def _int_or_zero(value) -> int:
         return 0
 
 
-def _tombstone_add(checkpoint, section, item) -> None:
-    """Record a deliberately cleared identity for merge exclusion.
-
-    Stored under the private ``_merge_tombstones`` checkpoint key
-    (never persisted by save_checkpoint; plain lists/strings so
-    the dict stays JSON-serializable): identities this process
-    removed from the failure/pending ledgers, so
-    ``merge_checkpoints`` does not resurrect them from the
-    on-disk copy this process last saved.
-    """
-    if not isinstance(checkpoint, dict):
-        return
-    root = checkpoint.get("_merge_tombstones")
-    if not isinstance(root, dict):
-        root = {}
-        checkpoint["_merge_tombstones"] = root
-    values = root.get(section)
-    if not isinstance(values, list):
-        values = list(values) if isinstance(values, (set, tuple)) \
-            else []
-        root[section] = values
-    if item not in values:
-        values.append(item)
+_TOMBSTONE_SECTIONS = ("failed", "failures", "pending")
 
 
-def _tombstone_discard(checkpoint, section, item) -> None:
-    """Drop a tombstone (identity recorded again). Never creates
-    the private key, so a checkpoint with nothing cleared stays
-    exactly as it was."""
-    if not isinstance(checkpoint, dict):
-        return
-    root = checkpoint.get("_merge_tombstones")
-    if not isinstance(root, dict):
-        return
-    values = root.get(section)
-    if isinstance(values, set):
-        values.discard(item)
-    elif isinstance(values, list):
-        candidates = [item]
-        if isinstance(item, tuple):
-            candidates.append(list(item))
-        for candidate in candidates:
-            try:
-                values.remove(candidate)
-                return
-            except ValueError:
-                continue
-
-
-def _read_tombstones(memory_cp) -> dict:
-    """Normalized tombstones from a memory checkpoint's private key."""
-    out = {"pending_revisions": set(), "failed": set(),
-           "post_failures": set()}
-    root = memory_cp.get("_merge_tombstones") \
-        if isinstance(memory_cp, dict) else None
-    if not isinstance(root, dict):
-        return out
-    for section in ("pending_revisions", "failed"):
-        values = root.get(section)
-        if isinstance(values, (set, list, tuple)):
-            out[section] = {str(v) for v in values}
-    values = root.get("post_failures")
-    if isinstance(values, (set, list, tuple)):
-        for item in values:
-            if isinstance(item, (list, tuple)) and len(item) == 2:
-                out["post_failures"].add((str(item[0]), str(item[1])))
+def _normalize_tombstones(cp) -> dict:
+    out = {sec: {} for sec in _TOMBSTONE_SECTIONS}
+    root = cp.get("tombstones") if isinstance(cp, dict) else None
+    if isinstance(root, dict):
+        for sec, values in root.items():
+            if sec in out and isinstance(values, dict):
+                out[sec] = {str(k): v for k, v in values.items() if isinstance(v, str)}
     return out
+
+
+def _record_tombstone(cp, section, key) -> None:  # persist clear at now
+    if not isinstance(cp, dict) or section not in _TOMBSTONE_SECTIONS: return
+    root = cp.setdefault("tombstones", {})
+    if not isinstance(root, dict):
+        root = cp["tombstones"] = {}
+    values = root.setdefault(section, {})
+    if not isinstance(values, dict):
+        values = root[section] = {}
+    values[str(key)] = _utc_now_iso()
+
+
+def _discard_tombstone(cp, section, key) -> None:  # re-recorded; never creates key
+    root = cp.get("tombstones") if isinstance(cp, dict) else None
+    if isinstance(root, dict) and isinstance(root.get(section), dict): root[section].pop(str(key), None)
 
 
 def _ts_or_empty(value) -> str:
@@ -4862,6 +4824,40 @@ def _merge_artifacts_for_post(disk_per, memory_per):
     return merged
 
 
+def _tombstone_drops(tomb_ts, entry_ts) -> bool:
+    return tomb_ts is not None and not entry_ts > tomb_ts  # missing ts = oldest
+
+
+def _filter_tombstoned_failed(entries, tomb_failed):
+    out = []
+    for entry in entries:
+        key = _entry_url_key(entry)
+        entry_ts = (_ts_or_empty(entry.get("last_try")) or _ts_or_empty(entry.get("ts"))) if isinstance(entry, dict) else ""
+        if not key or not _tombstone_drops(tomb_failed.get(key[1]), entry_ts):
+            out.append(entry)
+    return out
+
+
+def _filter_tombstoned_post_failures(pf, tomb_failures):
+    out = {}
+    for pid, rec in pf.items():
+        formats = rec.get("formats") if isinstance(rec, dict) else None
+        if not isinstance(formats, dict):
+            if not any(k.startswith(f"{pid}|") for k in tomb_failures):
+                out[pid] = copy.deepcopy(rec)
+            continue
+        kept = {fmt: copy.deepcopy(f) for fmt, f in formats.items()
+                if not _tombstone_drops(tomb_failures.get(f"{pid}|{fmt}"), _ts_or_empty(f.get("last_try")) if isinstance(f, dict) else "")}
+        if kept or not formats:
+            out[pid] = dict(copy.deepcopy(rec), formats=kept)
+    return out
+
+
+def _filter_tombstoned_pending(pendings, tomb_pending):
+    return {pid: copy.deepcopy(rec) for pid, rec in pendings.items()
+            if not _tombstone_drops(tomb_pending.get(str(pid)), _ts_or_empty(rec.get("captured_at")) if isinstance(rec, dict) else "")}
+
+
 def merge_checkpoints(disk: dict, memory: dict) -> dict:
     """Merge two checkpoint dicts into one (pure function).
 
@@ -4876,14 +4872,11 @@ def merge_checkpoints(disk: dict, memory: dict) -> dict:
     last_attempt = later last_try with attempts = max);
     ``post_failures`` keep per-format winners (more attempts,
     then later last_try); ``artifacts`` keep later generated_at
-    per format; ``pending_revisions`` union with memory winning
-    conflicts. Deliberately cleared state (memory's private
-    ``_merge_tombstones``: cleared pending identities, failed
-    urls, and post_failures post+format pairs) is subtracted
-    from the disk side so this process's clears are not
-    resurrected by its own save; a stale peer that never saw the
-    clear can still resurrect an entry (acceptable: promotion
-    and recovery re-validate against authoritative state).
+    per format; ``pending_revisions`` union with later ``captured_at``
+    winning (tie: memory). Persisted versioned ``tombstones``
+    (disk+memory union, max ts) drop failed / ``identity|format`` /
+    pending entries from either side when tombstone ts >= entry ts
+    (missing ts = oldest); strictly newer entries survive.
     ``meta`` keeps the
     disk username when non-empty (both processes guard ownership
     at load) and memory's other fields when set; ``schema`` is
@@ -4895,14 +4888,11 @@ def merge_checkpoints(disk: dict, memory: dict) -> dict:
     memory_cp = _copy_for_merge(memory)
     d = _normalized_for_merge(disk_cp)
     m = _normalized_for_merge(memory_cp)
-    tomb = _read_tombstones(memory_cp)
-    cleared_failed_keys = {("url", url)
-                           for url in tomb["failed"]}
-    disk_failed = [entry for entry in d["failed"]
-                   if _entry_url_key(entry) not in cleared_failed_keys]
-    disk_pending = {pid: rec for pid, rec in
-                    d["pending_revisions"].items()
-                    if str(pid) not in tomb["pending_revisions"]}
+    tomb = {sec: {} for sec in _TOMBSTONE_SECTIONS}
+    for _src in (disk_cp, memory_cp):
+        for _sec, _vals in _normalize_tombstones(_src).items():
+            for _k, _ts in _vals.items():
+                if _ts > tomb[_sec].get(_k, ""): tomb[_sec][_k] = _ts
     merged = {
         "schema": max(d["schema"], m["schema"]),
         "meta": _merge_meta(d["meta"], m["meta"]),
@@ -4917,18 +4907,18 @@ def merge_checkpoints(disk: dict, memory: dict) -> dict:
         "warc_done": _union_values(d["warc_done"], m["warc_done"]),
         "pdfa_done": _union_values(d["pdfa_done"], m["pdfa_done"]),
         "checked": _union_values(d["checked"], m["checked"]),
-        "failed": _union_keyed_lists(disk_failed, m["failed"],
-                                     _entry_url_key),
+        "failed": _union_keyed_lists(_filter_tombstoned_failed(d["failed"], tomb["failed"]), _filter_tombstoned_failed(m["failed"], tomb["failed"]), _entry_url_key),
         "post_failures": _merge_post_failures(
-            d["post_failures"], m["post_failures"],
-            tomb["post_failures"]),
+            _filter_tombstoned_post_failures(d["post_failures"], tomb["failures"]),
+            _filter_tombstoned_post_failures(m["post_failures"], tomb["failures"]), ()),
         "artifacts": _merge_per_post_dicts(
             d["artifacts"], m["artifacts"], _merge_artifacts_for_post),
-        # Union by identity; memory wins conflicts (see docstring
-        # for the tombstone/stale-peer resurrection rules).
+        # Union by identity; later captured_at wins (tie: memory).
         "pending_revisions": _merge_per_post_dicts(
-            disk_pending, m["pending_revisions"],
-            lambda _disk_rec, mem_rec: copy.deepcopy(mem_rec)),
+            _filter_tombstoned_pending(d["pending_revisions"], tomb["pending"]),
+            _filter_tombstoned_pending(m["pending_revisions"], tomb["pending"]),
+            lambda a, b: _later_record(a, b, "captured_at")),
+        "tombstones": tomb,  # persisted union, never pruned
     }
     for source in (disk_cp, memory_cp):
         for key, value in source.items():
@@ -7320,7 +7310,7 @@ async def archive_post(
             return
         _fp = ckpt_pending_fp
         _identity = post_identity_key(post_info)
-        _tombstone_add(checkpoint, "pending_revisions", _identity)
+        _record_tombstone(checkpoint, "pending", _identity)
         pendings = checkpoint.get("pending_revisions")
         if isinstance(pendings, dict):
             pendings.pop(_identity, None)
@@ -8118,7 +8108,7 @@ async def archive_post(
                           "captured_at": _utc_now_iso(), "url": url}
                 checkpoint.setdefault("pending_revisions", {})[
                     post_identity_key(post_info)] = _entry
-                _tombstone_discard(checkpoint, "pending_revisions",
+                _discard_tombstone(checkpoint, "pending",
                                    post_identity_key(post_info))
                 ckpt_pending = dict(_entry)
                 ckpt_pending_fp = capture_fingerprint
@@ -9451,8 +9441,7 @@ async def _run_recovery(args, base_dir, checkpoint):
                 final_assess.get(f) for f in check_fmts)
             if complete:
                 pendings_now = checkpoint.get("pending_revisions")
-                _tombstone_add(checkpoint, "pending_revisions",
-                               identity)
+                _record_tombstone(checkpoint, "pending", identity)
                 if isinstance(pendings_now, dict):
                     pendings_now.pop(identity, None)
                 for _f in list(failure_fmts):
