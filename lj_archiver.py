@@ -41,6 +41,7 @@ import base64
 import calendar
 import copy
 import datetime
+import errno
 import hashlib
 import html
 from html import unescape as html_unescape
@@ -62,7 +63,7 @@ import time
 import unicodedata
 import uuid
 import zipfile
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Optional
 from urllib.parse import urljoin, urlparse, urlunsplit
@@ -217,8 +218,6 @@ CHECKPOINT_FILE = "checkpoint.json"
 BASE_URL = "https://livejournal.com"
 EPUB_DATA_DIRNAME = "epub-data"
 CHECKPOINT_SAVE_EVERY = 10
-CLAIM_HEARTBEAT_INTERVAL = 20
-CLAIM_STALE_SECONDS = 180
 
 CONTENT_SELECTORS = (
     "div.entry-content", 
@@ -4208,325 +4207,144 @@ def _ts_or_empty(value) -> str:
     return value if isinstance(value, str) else ""
 
 
+def _locking_module():
+    try:
+        import fcntl
+        return fcntl
+    except ImportError:
+        import msvcrt
+        return msvcrt
+
+
+def _lock_file(fh, nb=False):
+    """Lock fh exclusively; False iff nb and the lock would block."""
+    mod = None
+    try:
+        mod = _locking_module()
+        if hasattr(mod, "flock"):
+            mod.flock(fh.fileno(),
+                      mod.LOCK_EX | (mod.LOCK_NB if nb else 0))
+        else:
+            fh.seek(0)
+            mod.locking(fh.fileno(),
+                        mod.LK_NBLCK if nb else mod.LK_LOCK, 1)
+    except ImportError:
+        raise RuntimeError(
+            "advisory locking unavailable (no fcntl/msvcrt)") from None
+    except OSError as e:
+        win = mod is not None and not hasattr(mod, "flock")
+        if nb and (win or isinstance(e, BlockingIOError)
+                   or e.errno in (errno.EAGAIN, errno.EACCES)):
+            return False
+        if nb:
+            raise
+        raise RuntimeError(f"cannot lock checkpoint: {e}") from e
+    return True
+
+
+def _unlock_file(fh):
+    mod = _locking_module()
+    if hasattr(mod, "flock"):
+        mod.flock(fh.fileno(), mod.LOCK_UN)
+    else:
+        fh.seek(0)
+        mod.locking(fh.fileno(), mod.LK_UNLCK, 1)
+
+
 @contextmanager
 def _checkpoint_lock(base_dir):
-    """Exclusive cross-process lock serialising checkpoint saves.
-
-    Opens ``<base_dir>/checkpoint.json.lock`` and holds an
-    exclusive advisory lock (``fcntl.flock`` on POSIX,
-    ``msvcrt.locking`` on Windows) until the block exits. The lock
-    file itself may outlive a crashed process; the OS releases the
-    lock when the fd closes. Best effort: opening the lock file
-    propagates OSError (the save would fail anyway), but a missing
-    or failing locking mechanism proceeds unlocked with a warning
-    instead of breaking checkpoint saves.
-    """
-    lock_path = Path(base_dir) / (CHECKPOINT_FILE + ".lock")
-    lock_file = open(lock_path, "a+")
-    flock_mod = None
-    msvcrt_mod = None
+    """Exclusive checkpoint lock (fail-closed: RuntimeError)."""
+    lock_file = open(Path(base_dir) / (CHECKPOINT_FILE + ".lock"), "a+")
     try:
-        try:
-            import fcntl as flock_mod
-            flock_mod.flock(lock_file.fileno(), flock_mod.LOCK_EX)
-        except ImportError:
-            flock_mod = None
-            try:
-                import msvcrt as msvcrt_mod
-                lock_file.seek(0)
-                msvcrt_mod.locking(lock_file.fileno(),
-                                   msvcrt_mod.LK_LOCK, 1)
-            except ImportError:
-                msvcrt_mod = None
-                logger.warning(
-                    "No checkpoint locking available; saving unlocked")
-            except OSError as e:
-                msvcrt_mod = None
-                logger.warning(
-                    f"Checkpoint lock failed ({e}); saving unlocked")
-        except OSError as e:
-            flock_mod = None
-            logger.warning(
-                f"Checkpoint lock failed ({e}); saving unlocked")
+        _lock_file(lock_file)
         yield
     finally:
         try:
-            if flock_mod is not None:
-                flock_mod.flock(lock_file.fileno(), flock_mod.LOCK_UN)
-            elif msvcrt_mod is not None:
-                lock_file.seek(0)
-                msvcrt_mod.locking(lock_file.fileno(),
-                                   msvcrt_mod.LK_UNLCK, 1)
+            _unlock_file(lock_file)
         except Exception:
             pass
         lock_file.close()
 
 
 # -------------------- Per-post process claims --------------------
-# Claim files in <base>/.claims/ mark which process is working on a
-# post/month. Created atomically with O_CREAT|O_EXCL; content is
-# JSON {pid, started_at}. A heartbeat task refreshes the mtime of
-# this process's claims; a claim is stale (takeable) when its pid
-# is dead or its heartbeat is older than CLAIM_STALE_SECONDS.
-# _OWN_CLAIMS needs no lock: mutations happen only in async code
-# paths on the single event-loop thread (helpers are sync and never
-# await between check and update); the heartbeat snapshots it.
-_OWN_CLAIMS: set[Path] = set()
+# Stable flock files in <base>/.claims/: the OS releases the lock
+# when the holder's fd closes (crash/kill included), so there is
+# no heartbeat, staleness or takeover race. Files never deleted.
+_OWN_CLAIMS: dict[Path, object] = {}
 
 
 def _claims_logger():
     return logger or logging.getLogger(__name__)
 
 
-def _pid_alive(pid) -> bool:
-    """True iff a process with ``pid`` exists (os.kill(pid, 0))."""
-    try:
-        pid_int = int(pid)
-    except (TypeError, ValueError):
-        return False
-    if pid_int <= 0:
-        return False
-    try:
-        os.kill(pid_int, 0)
-    except PermissionError:
-        return True
-    except ProcessLookupError:
-        return False
-    except OverflowError:
-        return False
-    except OSError:
-        return False
-    return True
-
-
 def _claim_path(base_dir, identity) -> Path:
-    """Stable short claim-file path for an identity string."""
+    """Stable short claim lock-file path for an identity string."""
     digest = hashlib.sha256(
         str(identity).encode("utf-8")).hexdigest()[:32]
-    return Path(base_dir) / ".claims" / f"{digest}.claim"
+    return Path(base_dir) / ".claims" / f"{digest}.lock"
 
 
-def _read_claim(path):
-    """Return (pid_or_None, mtime_or_None) for a claim file.
-
-    Tolerates missing/corrupt/partial files (torn writes): the pid
-    is then None and staleness falls back to the mtime age.
-    """
+def _cleanup_legacy_claim_files(base_dir) -> None:
+    """Best-effort unlink of pre-flock *.claim lease litter."""
     try:
-        mtime = path.stat().st_mtime
-    except OSError:
-        return None, None
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None, mtime
-    pid = None
-    if isinstance(data, dict):
-        raw = data.get("pid")
-        if isinstance(raw, bool):
-            pid = None
-        elif raw is not None:
-            try:
-                pid = int(raw)
-            except (TypeError, ValueError):
-                pid = None
-    return pid, mtime
-
-
-def acquire_post_claim(base_dir, identity, pid=None) -> bool:
-    """Claim ``identity`` for this process; False if a live peer's
-    fresh claim blocks us. Stale claims (dead pid or heartbeat older
-    than CLAIM_STALE_SECONDS) are taken over. Never raises for
-    contention or torn reads; genuine IO errors log and return
-    False so the post is simply skipped this run.
-    """
-    our_pid = os.getpid() if pid is None else int(pid)
-    claims_dir = Path(base_dir) / ".claims"
-    path = _claim_path(base_dir, identity)
-    try:
-        claims_dir.mkdir(parents=True, exist_ok=True)
-    except OSError as e:
-        _claims_logger().error(
-            f"Cannot create claims dir {claims_dir}: {e}")
-        return False
-    payload = json.dumps(
-        {"pid": our_pid, "started_at": _utc_now_iso()})
-    for _attempt in range(3):
-        try:
-            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except FileExistsError:
-            claim_pid, mtime = _read_claim(path)
-            if claim_pid == our_pid:
-                _OWN_CLAIMS.add(path)
-                return True
-            if mtime is None:
-                continue  # vanished mid-check; retry the create
-            age = time.time() - mtime
-            if claim_pid is None:
-                stale = age > CLAIM_STALE_SECONDS
-            else:
-                stale = not _pid_alive(claim_pid) \
-                    or age > CLAIM_STALE_SECONDS
-            if stale:
-                try:
-                    path.unlink()
-                except FileNotFoundError:
-                    pass
-                except OSError as e:
-                    _claims_logger().error(
-                        f"Cannot remove stale claim {path}: {e}")
-                    return False
-                continue
-            _claims_logger().debug(
-                f"Claim held by pid {claim_pid}: {identity}")
-            return False
-        except OSError as e:
-            _claims_logger().error(
-                f"Cannot create claim {path}: {e}")
-            return False
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(payload)
-        except OSError as e:
-            _claims_logger().error(
-                f"Cannot write claim {path}: {e}")
+        for path in (Path(base_dir) / ".claims").glob("*.claim"):
             try:
                 path.unlink()
             except OSError:
                 pass
-            return False
-        _OWN_CLAIMS.add(path)
-        return True
-    return False
-
-
-def release_post_claim(base_dir, identity, pid=None) -> None:
-    """Remove our claim for ``identity`` (only if we own it).
-
-    Never raises: a missing/corrupt/foreign claim is left alone.
-    """
-    our_pid = os.getpid() if pid is None else int(pid)
-    path = _claim_path(base_dir, identity)
-    try:
-        claim_pid, _mtime = _read_claim(path)
-        if claim_pid == our_pid:
-            try:
-                path.unlink()
-            except OSError:
-                pass
-    except Exception as e:  # last-resort guard, spec: never raises
-        _claims_logger().debug(f"release_post_claim failed: {e}")
-    _OWN_CLAIMS.discard(path)
-
-
-def touch_own_claims(paths=None) -> None:
-    """Refresh mtimes (heartbeats) of claims owned by this process."""
-    targets = list(_OWN_CLAIMS) if paths is None else list(paths)
-    for path in targets:
-        try:
-            os.utime(path, None)
-        except OSError:
-            pass
-
-
-def _release_all_own_claims() -> None:
-    """Release every claim registered to this process (safety net
-    for exception paths that bypass per-post release)."""
-    our_pid = os.getpid()
-    for path in list(_OWN_CLAIMS):
-        try:
-            claim_pid, _mtime = _read_claim(path)
-            if claim_pid == our_pid:
-                try:
-                    path.unlink()
-                except OSError:
-                    pass
-        except Exception:
-            pass
-        _OWN_CLAIMS.discard(path)
-
-
-def _sweep_stale_claims(base_dir, pid=None) -> int:
-    """Delete stale claim files left by dead/hung processes.
-
-    Claims are normally released when their post finishes, and a
-    stale claim is taken over on collision — but a process killed
-    mid-post leaves its claim file behind forever unless something
-    reclaims it. This sweep removes every claim that is not ours
-    and is stale (owner pid dead, or heartbeat mtime older than
-    CLAIM_STALE_SECONDS; torn/unreadable files fall back to the
-    mtime-age rule). Fresh claims of live peers are never touched.
-    Returns the number of files removed. Never raises.
-    """
-    our_pid = os.getpid() if pid is None else int(pid)
-    claims_dir = Path(base_dir) / ".claims"
-    try:
-        entries = list(claims_dir.glob("*.claim"))
     except OSError:
-        return 0
-    removed = 0
-    for path in entries:
-        if path in _OWN_CLAIMS:
-            continue
-        try:
-            claim_pid, mtime = _read_claim(path)
-            if claim_pid == our_pid or mtime is None:
-                continue
-            age = time.time() - mtime
-            if claim_pid is None:
-                stale = age > CLAIM_STALE_SECONDS
-            else:
-                stale = not _pid_alive(claim_pid) \
-                    or age > CLAIM_STALE_SECONDS
-            if not stale:
-                continue
-            path.unlink()
-            removed += 1
-        except OSError as e:
-            _claims_logger().debug(
-                f"Cannot sweep stale claim {path}: {e}")
-        except Exception as e:  # last-resort guard, sweep never fails a run
-            _claims_logger().debug(f"_sweep_stale_claims failed: {e}")
-    return removed
-
-
-async def _claim_heartbeat_loop(stop_event) -> None:
-    """Touch own claims every CLAIM_HEARTBEAT_INTERVAL seconds."""
-    while not stop_event.is_set():
-        await asyncio.sleep(CLAIM_HEARTBEAT_INTERVAL)
-        touch_own_claims()
-
-
-def _start_claim_heartbeat():
-    stop_event = asyncio.Event()
-    task = asyncio.create_task(_claim_heartbeat_loop(stop_event))
-    return stop_event, task
-
-
-async def _stop_claim_heartbeat(stop_event, task) -> None:
-    if task is None:
-        return
-    stop_event.set()
-    task.cancel()
-    try:
-        await task
-    except asyncio.CancelledError:
         pass
 
 
-@asynccontextmanager
-async def _claim_heartbeat_scope(enabled=True):
-    """Run the claim heartbeat for the block; cancel it and release
-    any leftover own claims on exit (including via exceptions)."""
-    if not enabled:
-        yield
-        return
-    stop_event, task = _start_claim_heartbeat()
+def acquire_post_claim(base_dir, identity, pid=None) -> str:
+    """Flock-claim identity: 'acquired' | 'busy'; OSError propagates."""
+    path = _claim_path(base_dir, identity)
+    if path in _OWN_CLAIMS:
+        return "acquired"
+    (Path(base_dir) / ".claims").mkdir(parents=True, exist_ok=True)
+    fh = open(path, "a+", encoding="utf-8")
     try:
-        yield
-    finally:
-        await _stop_claim_heartbeat(stop_event, task)
-        _release_all_own_claims()
+        locked = _lock_file(fh, nb=True)
+    except BaseException:
+        fh.close()
+        raise
+    if not locked:
+        fh.close()
+        return "busy"
+    try:
+        fh.seek(0)
+        fh.truncate()
+        fh.write(json.dumps(
+            {"pid": pid or os.getpid(), "started_at": _utc_now_iso()}))
+        fh.flush()
+    except Exception as e:
+        _claims_logger().debug(f"claim diagnostic write failed: {e}")
+    _OWN_CLAIMS[path] = fh
+    return "acquired"
+
+
+def _release_claim_path(path) -> None:
+    fh = _OWN_CLAIMS.pop(path, None)
+    if fh is None:
+        return
+    try:
+        _unlock_file(fh)
+    except Exception as e:
+        _claims_logger().debug(f"claim unlock failed: {e}")
+    try:
+        fh.close()
+    except Exception:
+        pass
+
+
+def release_post_claim(base_dir, identity, pid=None) -> None:
+    """Unlock + close our claim (never unlinks, never raises)."""
+    _release_claim_path(_claim_path(base_dir, identity))
+
+
+def _release_all_own_claims() -> None:
+    for path in list(_OWN_CLAIMS):
+        _release_claim_path(path)
 
 
 def _copy_for_merge(cp) -> dict:
@@ -6276,9 +6094,6 @@ async def collect_due_months(
     pbar = tqdm(total=len(due), desc="Collecting months", leave=False)
     # Claims are only created when actually saving (never in
     # read-only/save=False mode, preserving zero-modification).
-    heartbeat_stop = heartbeat_task = None
-    if save_dir is not None:
-        heartbeat_stop, heartbeat_task = _start_claim_heartbeat()
     try:
         for mk in due:
             year_str, month_str = mk.split("-")
@@ -6286,15 +6101,23 @@ async def collect_due_months(
             url = f"{base}/{lj_user}/{year}/{month:02d}/"
             month_identity = f"month:{year:04d}-{month:02d}"
             claimed = False
+            claim_error = None
             if save_dir is not None:
-                if not acquire_post_claim(save_dir, month_identity):
-                    _claims_logger().info(
-                        f"Skipping month {mk}: claimed by "
-                        "another process")
-                    pbar.update(1)
-                    continue
-                claimed = True
+                try:
+                    claim = acquire_post_claim(save_dir, month_identity)
+                except OSError as e:
+                    claim_error = e
+                else:
+                    if claim == "busy":
+                        _claims_logger().info(
+                            f"Skipping month {mk}: claimed by "
+                            "another process")
+                        pbar.update(1)
+                        continue
+                    claimed = True
             try:
+                if claim_error is not None:
+                    raise claim_error
                 html = await _fetch_month_html(page, url)
                 observed = parse_month_page(html, year, month)
                 merge_month_posts(
@@ -6317,9 +6140,7 @@ async def collect_due_months(
                     release_post_claim(save_dir, month_identity)
     finally:
         pbar.close()
-        if heartbeat_task is not None:
-            await _stop_claim_heartbeat(heartbeat_stop, heartbeat_task)
-            _release_all_own_claims()
+        _release_all_own_claims()
     # Sync even when nothing was due (no save in that case).
     checkpoint["posts"] = known_posts_in_range(
         checkpoint, start_year, end_year)
@@ -8575,24 +8396,32 @@ async def _run_recovery(args, base_dir, checkpoint):
         still_detail.append(detail)
 
     def _claim_or_skip(identity):
-        """True if this process may work on the post (claimed, or
-        read-only where claims are never taken); False when a live
-        peer owns it (caller counts it as skipped-shared)."""
+        """'acquired' (claimed, or read-only where claims are never
+        taken), 'busy' (peer owns it; caller counts skipped-shared)
+        or 'error' (claim OSError; the row is counted still-failed
+        here and must never be marked recovered)."""
+        nonlocal eligible_still_failed, stopped
         if read_only:
-            return True
-        if acquire_post_claim(base_dir, identity):
-            return True
+            return "acquired"
+        try:
+            claim = acquire_post_claim(base_dir, identity)
+        except OSError as e:
+            logger.error(f"Cannot claim post for recovery: {e}")
+            pending_posts.add(identity)
+            _still(identity, f"{identity} claim failed: {e}")
+            eligible_still_failed = True
+            if strict:
+                stopped = True
+            return "error"
+        if claim == "acquired":
+            return "acquired"
         logger.info(
             f"Skipping post claimed by another process: {identity}")
-        return False
+        return "busy"
 
     def _release_claim(identity):
         if not read_only:
             release_post_claim(base_dir, identity)
-
-    heartbeat_stop = heartbeat_task = None
-    if not read_only:
-        heartbeat_stop, heartbeat_task = _start_claim_heartbeat()
 
     try:
         for year in years:
@@ -8625,8 +8454,11 @@ async def _run_recovery(args, base_dir, checkpoint):
                     if stopped:
                         break
                     fpost = fgroup["post_info"]
-                    if not _claim_or_skip(identity):
+                    claim = _claim_or_skip(identity)
+                    if claim == "busy":
                         skipped_shared += 1
+                        continue
+                    if claim == "error":
                         continue
                     pending_posts.add(identity)
                     furl = str(fpost.get("url") or "")
@@ -8778,8 +8610,11 @@ async def _run_recovery(args, base_dir, checkpoint):
                                 break
                     pending_handled.add(identity)
                     pending_handled.add(fkey)
-                    if not _claim_or_skip(identity):
+                    claim = _claim_or_skip(identity)
+                    if claim == "busy":
                         skipped_shared += 1
+                        continue
+                    if claim == "error":
                         continue
                     pending_posts.add(identity)
                     failure_fmts = {}
@@ -8991,8 +8826,11 @@ async def _run_recovery(args, base_dir, checkpoint):
                                     checkpoint, identity, fmt_key)
                             _save()
                             continue
-                    if not _claim_or_skip(identity):
+                    claim = _claim_or_skip(identity)
+                    if claim == "busy":
                         skipped_shared += 1
+                        continue
+                    if claim == "error":
                         continue
                     pending_posts.add(identity)
                     url = str(post_info.get("url") or "")
@@ -9169,8 +9007,11 @@ async def _run_recovery(args, base_dir, checkpoint):
                                f" ordinal={row['ordinal']}"
                                " kind=permanent")
                         continue
-                    if not _claim_or_skip(identity):
+                    claim = _claim_or_skip(identity)
+                    if claim == "busy":
                         skipped_shared += 1
+                        continue
+                    if claim == "error":
                         continue
                     outcome = await _fetch_image(src)
                     total = int(row.get("attempt_count") or 0) \
@@ -9246,8 +9087,11 @@ async def _run_recovery(args, base_dir, checkpoint):
                         or _post_info_from_db_row(db_row)
                     identity = post_identity_key(post_info)
                     url = str(db_row.get("url") or "")
-                    if not _claim_or_skip(identity):
+                    claim = _claim_or_skip(identity)
+                    if claim == "busy":
                         skipped_shared += 1
+                        continue
+                    if claim == "error":
                         continue
                     pending_posts.add(identity)
                     try:
@@ -9326,8 +9170,11 @@ async def _run_recovery(args, base_dir, checkpoint):
                 continue
             identity = _ck_id
             url = str(post_info.get("url") or pend.get("url") or "")
-            if not _claim_or_skip(identity):
+            claim = _claim_or_skip(identity)
+            if claim == "busy":
                 skipped_shared += 1
+                continue
+            if claim == "error":
                 continue
             pending_posts.add(identity)
             failure_fmts = {}
@@ -9441,9 +9288,7 @@ async def _run_recovery(args, base_dir, checkpoint):
                 stopped = True
             _release_claim(identity)
     finally:
-        if heartbeat_task is not None:
-            await _stop_claim_heartbeat(heartbeat_stop, heartbeat_task)
-            _release_all_own_claims()
+        _release_all_own_claims()
         await browser.close_all()
 
     _save()
@@ -9630,16 +9475,11 @@ async def run(args):
         # kept so the invariant below does not depend on that proof.
         base_dir.mkdir(parents=True, exist_ok=True)
 
-    # Reclaim claim files left behind by processes that died
-    # mid-post (kill -9, crash, power loss): without this they
-    # would accumulate in .claims/ forever. Writable modes only —
-    # read-only runs must modify nothing.
+    # Remove pre-flock lease litter (*.claim) from older versions.
+    # Flock .lock files are stable and never deleted. Writable
+    # modes only — read-only runs must modify nothing.
     if not getattr(args, "read_only", False):
-        swept = _sweep_stale_claims(base_dir)
-        if swept:
-            logger.info(
-                f"Removed {swept} stale claim file(s) from dead "
-                f"processes in {base_dir / '.claims'}")
+        _cleanup_legacy_claim_files(base_dir)
 
     # Archive-wide failure recovery: no month collection, selected
     # year range ignored, fully-archived posts never opened.
@@ -9725,7 +9565,28 @@ async def run(args):
                 claim_identity = None
                 if not args.read_only:
                     claim_identity = post_identity_key(post_info)
-                    if not acquire_post_claim(base_dir, claim_identity):
+                    try:
+                        claim = acquire_post_claim(
+                            base_dir, claim_identity)
+                    except OSError as e:
+                        claim_url = str(post_info.get("url") or "")
+                        logger.error(
+                            f"Cannot claim post {claim_url}: {e}")
+                        _record_failure(checkpoint, claim_url, str(e))
+                        stats.record_result({}, enabled_formats)
+                        failed_count += 1
+                        stats.partially_archived += 1
+                        pbar.update(1)
+                        if strict:
+                            logger.error(
+                                "Stopping after first failure "
+                                "(--strict)")
+                            strict_abort = True
+                            break
+                        if idx % CHECKPOINT_SAVE_EVERY == 0:
+                            save_checkpoint(base_dir, checkpoint)
+                        continue
+                    if claim == "busy":
                         skipped_shared += 1
                         stats.skipped_shared += 1
                         for fmt in enabled_formats:
@@ -9951,13 +9812,17 @@ async def run(args):
             checkpoint["posts"] = posts
 
             await page.close()
-            async with _claim_heartbeat_scope(not args.read_only):
+            try:
                 processed = await _process_posts(context)
+            finally:
+                _release_all_own_claims()
             await browser.close()
             browser = None
     else:
-        async with _claim_heartbeat_scope(not args.read_only):
+        try:
             processed = await _process_posts(context)
+        finally:
+            _release_all_own_claims()
 
     failed_count = processed["failed_count"]
     stats = processed["stats"]

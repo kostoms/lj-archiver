@@ -397,6 +397,24 @@ def test_lock_actually_excludes_second_fd_while_held(tmp_path):
         probe.close()
 
 
+def test_save_checkpoint_fail_closed_when_flock_raises(
+        tmp_path, monkeypatch):
+    fcntl = pytest.importorskip("fcntl")
+    cp = _cp(pdf_done=[U1])
+    save_checkpoint(tmp_path, cp)
+    before = (tmp_path / lj_archiver.CHECKPOINT_FILE).read_bytes()
+    cp2 = load_checkpoint(tmp_path)
+    lj_archiver.add_unique(cp2, "pdf_done", U2)
+
+    def boom(_fd, _op):
+        raise OSError("lock syscall failed")
+
+    monkeypatch.setattr(fcntl, "flock", boom)
+    with pytest.raises(RuntimeError, match="cannot lock checkpoint"):
+        save_checkpoint(tmp_path, cp2)
+    assert (tmp_path / lj_archiver.CHECKPOINT_FILE).read_bytes() == before
+
+
 # --- save_checkpoint: two-process simulation ---------------------------------
 
 def test_two_loaded_copies_save_sequentially_disk_is_union(tmp_path):
@@ -497,7 +515,9 @@ def test_sequential_saves_same_process_no_deadlock(tmp_path):
 
 
 # ===========================================================================
-# P2: per-post process claims + heartbeat + loop integration
+# P2 (M1): per-post flock claims + loop integration. Lease/heartbeat/
+# staleness machinery deleted: _pid_alive, touch_own_claims,
+# _claim_heartbeat_*, _sweep_stale_claims, CLAIM_* constants gone.
 # ===========================================================================
 
 LIVE_PID = 987654
@@ -506,11 +526,19 @@ LIVE_PID = 987654
 @pytest.fixture(autouse=True)
 def _isolate_own_claims():
     registry = getattr(lj_archiver, "_OWN_CLAIMS", None)
-    if registry is not None:
-        registry.clear()
+
+    def _reset():
+        if registry:
+            for fh in list(registry.values()):
+                try:
+                    fh.close()
+                except Exception:
+                    pass
+            registry.clear()
+
+    _reset()
     yield
-    if registry is not None:
-        registry.clear()
+    _reset()
 
 
 def _write_claim(tmp_path, identity, pid, mtime_age=None, raw=None):
@@ -528,7 +556,17 @@ def _write_claim(tmp_path, identity, pid, mtime_age=None, raw=None):
     return path
 
 
-def _read_claim_pid(path):
+def _flock_claim(tmp_path, identity):
+    """Raw flock holder simulating a peer process: (path, fh)."""
+    fcntl = pytest.importorskip("fcntl")
+    path = lj_archiver._claim_path(tmp_path, identity)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(path, "a+", encoding="utf-8")
+    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    return path, fh
+
+
+def _read_lock_pid(path):
     return json.loads(path.read_text(encoding="utf-8"))["pid"]
 
 
@@ -538,37 +576,6 @@ def _log_text(tmp_path):
         parts.append(
             log_path.read_text(encoding="utf-8", errors="ignore"))
     return "\n".join(parts)
-
-
-# --- _pid_alive ---------------------------------------------------------------
-
-def test_pid_alive_rejects_nonpositive_and_dead():
-    assert lj_archiver._pid_alive(0) is False
-    assert lj_archiver._pid_alive(-5) is False
-    assert lj_archiver._pid_alive(os.getpid()) is True
-    assert lj_archiver._pid_alive(9999999) is False
-
-
-def test_pid_alive_os_kill_outcomes():
-    real_kill = lj_archiver.os.kill
-
-    def raiser(exc):
-        def _kill(pid, sig):
-            raise exc
-        return _kill
-
-    cases = [
-        (PermissionError("denied"), True),
-        (ProcessLookupError("gone"), False),
-        (OverflowError("huge"), False),
-        (OSError("other"), False),
-    ]
-    try:
-        for exc, expected in cases:
-            lj_archiver.os.kill = raiser(exc)
-            assert lj_archiver._pid_alive(424242) is expected
-    finally:
-        lj_archiver.os.kill = real_kill
 
 
 # --- claim path -----------------------------------------------------------------
@@ -581,180 +588,121 @@ def test_claim_path_stable_and_short_for_long_identity(tmp_path):
     assert path_a == path_b
     assert path_a.parent == tmp_path / ".claims"
     assert len(path_a.name) <= 40
-    assert path_a.suffix == ".claim"
+    assert path_a.suffix == ".lock"
     other = lj_archiver._claim_path(tmp_path, long_identity + "y")
     assert other != path_a
 
 
-# --- acquire_post_claim -----------------------------------------------------------
+# --- acquire_post_claim (flock) -------------------------------------------------
 
-def test_acquire_creates_claim_file_with_pid_json(tmp_path):
-    assert lj_archiver.acquire_post_claim(tmp_path, "post:1", pid=111)
+def test_acquire_creates_lock_file_with_diagnostic_pid(tmp_path):
+    assert lj_archiver.acquire_post_claim(
+        tmp_path, "post:1", pid=111) == "acquired"
     path = lj_archiver._claim_path(tmp_path, "post:1")
     assert path.is_file()
+    assert path.suffix == ".lock"
     data = json.loads(path.read_text(encoding="utf-8"))
     assert data["pid"] == 111
     assert data["started_at"]
     lj_archiver.release_post_claim(tmp_path, "post:1", pid=111)
 
 
-def test_acquire_blocked_by_live_peer(tmp_path, monkeypatch):
-    assert lj_archiver.acquire_post_claim(tmp_path, "post:1", pid=111)
-    monkeypatch.setattr(lj_archiver, "_pid_alive", lambda pid: True)
-    assert not lj_archiver.acquire_post_claim(
-        tmp_path, "post:1", pid=222)
-    assert _read_claim_pid(
-        lj_archiver._claim_path(tmp_path, "post:1")) == 111
-    lj_archiver.release_post_claim(tmp_path, "post:1", pid=111)
-
-
-def test_acquire_takes_over_dead_owner(tmp_path, monkeypatch):
-    assert lj_archiver.acquire_post_claim(tmp_path, "post:1", pid=111)
-    monkeypatch.setattr(lj_archiver, "_pid_alive", lambda pid: False)
-    assert lj_archiver.acquire_post_claim(tmp_path, "post:1", pid=222)
-    assert _read_claim_pid(
-        lj_archiver._claim_path(tmp_path, "post:1")) == 222
-    lj_archiver.release_post_claim(tmp_path, "post:1", pid=222)
-
-
-def test_acquire_takes_over_stale_mtime_of_live_owner(
-        tmp_path, monkeypatch):
-    assert lj_archiver.acquire_post_claim(tmp_path, "post:1", pid=111)
-    path = lj_archiver._claim_path(tmp_path, "post:1")
-    old = time.time() - 1000
-    os.utime(path, (old, old))
-    monkeypatch.setattr(lj_archiver, "_pid_alive", lambda pid: True)
-    # 1000s exceeds the default 180s threshold.
-    assert lj_archiver.acquire_post_claim(tmp_path, "post:1", pid=222)
-    assert _read_claim_pid(path) == 222
-    lj_archiver.release_post_claim(tmp_path, "post:1", pid=222)
-
-
-def test_acquire_honours_monkeypatched_stale_threshold(
-        tmp_path, monkeypatch):
-    monkeypatch.setattr(lj_archiver, "CLAIM_STALE_SECONDS", 10)
-    assert lj_archiver.acquire_post_claim(tmp_path, "post:1", pid=111)
-    path = lj_archiver._claim_path(tmp_path, "post:1")
-    old = time.time() - 100
-    os.utime(path, (old, old))
-    monkeypatch.setattr(lj_archiver, "_pid_alive", lambda pid: True)
-    assert lj_archiver.acquire_post_claim(tmp_path, "post:1", pid=222)
-    lj_archiver.release_post_claim(tmp_path, "post:1", pid=222)
-
-
-def test_acquire_fresh_live_claim_not_stale(tmp_path, monkeypatch):
-    _write_claim(tmp_path, "post:1", 111)
-    monkeypatch.setattr(lj_archiver, "_pid_alive", lambda pid: True)
-    assert not lj_archiver.acquire_post_claim(
-        tmp_path, "post:1", pid=222)
-
-
-def test_acquire_corrupt_claim_old_mtime_taken_over(
-        tmp_path, monkeypatch):
-    _write_claim(tmp_path, "post:1", None, raw="{ torn", mtime_age=1000)
-    monkeypatch.setattr(lj_archiver, "_pid_alive", lambda pid: True)
-    assert lj_archiver.acquire_post_claim(tmp_path, "post:1", pid=222)
-    assert _read_claim_pid(
-        lj_archiver._claim_path(tmp_path, "post:1")) == 222
-    lj_archiver.release_post_claim(tmp_path, "post:1", pid=222)
-
-
-def test_acquire_corrupt_claim_fresh_mtime_blocks(tmp_path, monkeypatch):
-    _write_claim(tmp_path, "post:1", None, raw="")
-    monkeypatch.setattr(lj_archiver, "_pid_alive", lambda pid: True)
-    assert not lj_archiver.acquire_post_claim(
-        tmp_path, "post:1", pid=222)
-
-
-def test_acquire_reentrant_for_own_pid(tmp_path):
-    assert lj_archiver.acquire_post_claim(tmp_path, "post:1", pid=111)
-    assert lj_archiver.acquire_post_claim(tmp_path, "post:1", pid=111)
-    lj_archiver.release_post_claim(tmp_path, "post:1", pid=111)
-    assert not lj_archiver._claim_path(tmp_path, "post:1").exists()
-
-
 def test_acquire_default_pid_is_own_process(tmp_path):
-    assert lj_archiver.acquire_post_claim(tmp_path, "post:1")
-    assert _read_claim_pid(
+    assert lj_archiver.acquire_post_claim(tmp_path, "post:1") == "acquired"
+    assert _read_lock_pid(
         lj_archiver._claim_path(tmp_path, "post:1")) == os.getpid()
     lj_archiver.release_post_claim(tmp_path, "post:1")
 
 
-# --- release_post_claim -----------------------------------------------------------
+def test_acquire_busy_when_flock_held_by_other_fd(tmp_path):
+    # flock conflicts are per open-file-description, even in-process:
+    # acquire's own open()+flock must report "busy" while a raw fd
+    # holds the lock, and succeed once that fd is closed.
+    _path, fh = _flock_claim(tmp_path, "post:1")
+    try:
+        assert lj_archiver.acquire_post_claim(
+            tmp_path, "post:1") == "busy"
+    finally:
+        fh.close()
+    assert lj_archiver.acquire_post_claim(
+        tmp_path, "post:1") == "acquired"
+    lj_archiver.release_post_claim(tmp_path, "post:1")
 
-def test_release_by_non_owner_keeps_file(tmp_path):
-    assert lj_archiver.acquire_post_claim(tmp_path, "post:1", pid=111)
-    lj_archiver.release_post_claim(tmp_path, "post:1", pid=222)
-    assert lj_archiver._claim_path(tmp_path, "post:1").is_file()
+
+def test_acquire_reentrant_when_registered(tmp_path):
+    assert lj_archiver.acquire_post_claim(
+        tmp_path, "post:1", pid=111) == "acquired"
+    assert lj_archiver.acquire_post_claim(
+        tmp_path, "post:1", pid=111) == "acquired"
     lj_archiver.release_post_claim(tmp_path, "post:1", pid=111)
-    assert not lj_archiver._claim_path(tmp_path, "post:1").exists()
-
-
-def test_release_by_owner_removes_file(tmp_path):
-    assert lj_archiver.acquire_post_claim(tmp_path, "post:1", pid=111)
-    lj_archiver.release_post_claim(tmp_path, "post:1", pid=111)
-    assert not lj_archiver._claim_path(tmp_path, "post:1").exists()
     assert lj_archiver._claim_path(
         tmp_path, "post:1") not in lj_archiver._OWN_CLAIMS
 
 
-def test_release_missing_file_is_noop(tmp_path):
-    # No .claims dir at all, and a dir without the claim file.
+def test_release_frees_lock_and_file_remains(tmp_path):
+    assert lj_archiver.acquire_post_claim(
+        tmp_path, "post:1", pid=111) == "acquired"
+    lj_archiver.release_post_claim(tmp_path, "post:1", pid=111)
+    path = lj_archiver._claim_path(tmp_path, "post:1")
+    # Stable lock files are never deleted by release.
+    assert path.is_file()
+    assert path not in lj_archiver._OWN_CLAIMS
+    assert lj_archiver.acquire_post_claim(
+        tmp_path, "post:1", pid=222) == "acquired"
+    lj_archiver.release_post_claim(tmp_path, "post:1", pid=222)
+
+
+def test_simulated_crash_raw_close_frees_lock(tmp_path):
+    assert lj_archiver.acquire_post_claim(tmp_path, "post:1") == "acquired"
+    path = lj_archiver._claim_path(tmp_path, "post:1")
+    fh = lj_archiver._OWN_CLAIMS[path]
+    fd = fh.fileno()
+    del lj_archiver._OWN_CLAIMS[path]
+    os.close(fd)  # crash: fd closed without unlock/release bookkeeping
+    try:
+        fh.close()
+    except Exception:
+        pass
+    assert lj_archiver.acquire_post_claim(
+        tmp_path, "post:1") == "acquired"
+    lj_archiver.release_post_claim(tmp_path, "post:1")
+
+
+def test_acquire_fs_error_raises_oserror_not_busy(tmp_path):
+    (tmp_path / ".claims").write_text("not a dir", encoding="utf-8")
+    with pytest.raises(OSError):
+        lj_archiver.acquire_post_claim(tmp_path, "post:1")
+
+
+# --- release_post_claim -----------------------------------------------------------
+
+def test_release_missing_is_noop(tmp_path):
+    # No .claims dir at all, and a dir without the lock file.
     lj_archiver.release_post_claim(tmp_path, "post:nope", pid=111)
     (tmp_path / ".claims").mkdir(parents=True, exist_ok=True)
     lj_archiver.release_post_claim(tmp_path, "post:nope", pid=111)
+    assert not lj_archiver._OWN_CLAIMS
 
 
-# --- heartbeat --------------------------------------------------------------------
-
-def test_touch_own_claims_refreshes_only_registered(tmp_path):
-    assert lj_archiver.acquire_post_claim(tmp_path, "post:1")
-    registered = lj_archiver._claim_path(tmp_path, "post:1")
-    unregistered = _write_claim(tmp_path, "post:2", LIVE_PID)
-    old = time.time() - 1000
-    os.utime(registered, (old, old))
-    os.utime(unregistered, (old, old))
-    lj_archiver.touch_own_claims()
-    assert time.time() - registered.stat().st_mtime < 10
-    assert time.time() - unregistered.stat().st_mtime > 500
-    lj_archiver.release_post_claim(tmp_path, "post:1")
-    unregistered.unlink()
-
-
-def test_claim_heartbeat_loop_touches_and_stops(tmp_path, monkeypatch):
-    monkeypatch.setattr(lj_archiver, "CLAIM_HEARTBEAT_INTERVAL", 0.01)
-    assert lj_archiver.acquire_post_claim(tmp_path, "post:1")
-    path = lj_archiver._claim_path(tmp_path, "post:1")
-    old = time.time() - 1000
-    os.utime(path, (old, old))
-
-    async def _drive():
-        stop = asyncio.Event()
-        task = asyncio.create_task(
-            lj_archiver._claim_heartbeat_loop(stop))
-        try:
-            await asyncio.sleep(0.08)
-            assert time.time() - path.stat().st_mtime < 5
-        finally:
-            stop.set()
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
-
-    asyncio.run(_drive())
-    lj_archiver.release_post_claim(tmp_path, "post:1")
-
-
-def test_claim_constants_pinned():
-    assert lj_archiver.CLAIM_HEARTBEAT_INTERVAL == 20
-    assert lj_archiver.CLAIM_STALE_SECONDS == 180
+def test_release_all_own_claims_frees_locks(tmp_path):
+    assert lj_archiver.acquire_post_claim(
+        tmp_path, "post:1") == "acquired"
+    assert lj_archiver.acquire_post_claim(
+        tmp_path, "post:2") == "acquired"
+    lj_archiver._release_all_own_claims()
+    assert not lj_archiver._OWN_CLAIMS
+    assert lj_archiver.acquire_post_claim(
+        tmp_path, "post:1") == "acquired"
+    lj_archiver._release_all_own_claims()
+    # Lock files themselves remain (stable, never deleted).
+    assert lj_archiver._claim_path(tmp_path, "post:1").is_file()
+    assert lj_archiver._claim_path(tmp_path, "post:2").is_file()
 
 
 # --- run() integration --------------------------------------------------------------
 
-def test_run_skips_post_claimed_by_live_peer(tmp_path, monkeypatch):
+def test_run_skips_post_claimed_by_peer_then_processes_after_unlock(
+        tmp_path, monkeypatch):
     from test_run import _make_args, _post, _setup_with_posts
 
     url1 = "https://alice.livejournal.com/2020/01/01/1.html"
@@ -763,22 +711,28 @@ def test_run_skips_post_claimed_by_live_peer(tmp_path, monkeypatch):
     calls = _setup_with_posts(
         tmp_path, monkeypatch, [post1, post2], {url1: True, url2: True})
     identity1 = lj_archiver.post_identity_key(post1)
-    claim1 = _write_claim(tmp_path, identity1, LIVE_PID)
-    monkeypatch.setattr(
-        lj_archiver, "_pid_alive",
-        lambda pid: pid == LIVE_PID or pid == os.getpid())
-
+    claim1, peer_fh = _flock_claim(tmp_path, identity1)
+    try:
+        assert asyncio.run(lj_archiver.run(_make_args(tmp_path))) == 0
+        assert calls == [url2]
+        log = _log_text(tmp_path)
+        assert "Skipped (claimed by another process): 1" in log
+        # Peer lock file and our own (released) lock file both remain.
+        assert claim1.is_file()
+        assert lj_archiver._claim_path(
+            tmp_path, lj_archiver.post_identity_key(post2)).is_file()
+    finally:
+        peer_fh.close()
+    # Second run after the peer released (fd closed): post processed.
+    calls2 = _setup_with_posts(
+        tmp_path, monkeypatch, [post1, post2], {url1: True, url2: True})
     assert asyncio.run(lj_archiver.run(_make_args(tmp_path))) == 0
-    assert calls == [url2]
-    assert "Skipped (claimed by another process): 1" in _log_text(tmp_path)
-    # The peer's claim survives; our processed post's claim is gone.
-    assert claim1.is_file()
-    assert not lj_archiver._claim_path(
-        tmp_path, lj_archiver.post_identity_key(post2)).exists()
+    assert calls2 == [url1, url2]
 
 
-def test_run_processes_post_with_dead_owner_claim(
-        tmp_path, monkeypatch):
+def test_run_processes_post_with_unlocked_lock_file(tmp_path, monkeypatch):
+    # A leftover .lock file whose flock is free (owner crashed) no
+    # longer blocks: flock just succeeds on the stable file.
     from test_run import _make_args, _post, _setup_with_posts
 
     url1 = "https://alice.livejournal.com/2020/01/01/1.html"
@@ -786,9 +740,7 @@ def test_run_processes_post_with_dead_owner_claim(
     post1, post2 = _post(url1), _post(url2)
     calls = _setup_with_posts(
         tmp_path, monkeypatch, [post1, post2], {url1: True, url2: True})
-    _write_claim(
-        tmp_path, lj_archiver.post_identity_key(post1), LIVE_PID)
-    monkeypatch.setattr(lj_archiver, "_pid_alive", lambda pid: False)
+    _write_claim(tmp_path, lj_archiver.post_identity_key(post1), LIVE_PID)
 
     assert asyncio.run(lj_archiver.run(_make_args(tmp_path))) == 0
     assert calls == [url1, url2]
@@ -796,6 +748,27 @@ def test_run_processes_post_with_dead_owner_claim(
         tmp_path)
     claims_dir = tmp_path / ".claims"
     assert not list(claims_dir.glob("*.claim"))
+
+
+def test_run_claim_oserror_counts_post_failed(tmp_path, monkeypatch):
+    # .claims as a regular file: acquire raises OSError -> honest
+    # per-post failure (exit 1, archive not attempted), never a skip.
+    from test_run import _make_args, _post, _setup_with_posts
+
+    url = "https://alice.livejournal.com/2020/01/01/1.html"
+    calls = _setup_with_posts(tmp_path, monkeypatch, [_post(url)],
+                              {url: True})
+    (tmp_path / ".claims").write_text("not a dir", encoding="utf-8")
+
+    assert asyncio.run(lj_archiver.run(_make_args(tmp_path))) == 1
+    assert calls == []
+    log = _log_text(tmp_path)
+    assert "Skipped (claimed by another process)" not in log
+    saved = load_checkpoint(tmp_path)
+    reasons = [str(e.get("reason") or e) if isinstance(e, dict) else str(e)
+               for e in saved.get("failed") or []]
+    assert any(url in r or url in str(saved.get("failed")) for r in reasons) \
+        or any(url in str(e) for e in (saved.get("failed") or []))
 
 
 def test_run_no_skipped_line_when_nothing_skipped(tmp_path, monkeypatch):
@@ -821,7 +794,6 @@ def test_readonly_run_leaves_preexisting_claim_untouched(
     claim = _write_claim(
         tmp_path, lj_archiver.post_identity_key(post), LIVE_PID)
     before_bytes = claim.read_bytes()
-    monkeypatch.setattr(lj_archiver, "_pid_alive", lambda pid: True)
     before = _snapshot(tmp_path)
     assert asyncio.run(lj_archiver.run(args)) == 0
     assert _snapshot(tmp_path) == before
@@ -840,7 +812,17 @@ def test_readonly_run_creates_no_claims_dir(tmp_path, monkeypatch):
 
 # --- recovery integration ------------------------------------------------------------
 
-def test_recovery_skips_post_claimed_by_live_peer(tmp_path, monkeypatch):
+def _recovery_fake_archive(calls):
+    async def fake_archive_post(context, post_info, base_dir,
+                                checkpoint, **kwargs):
+        calls.append(post_info["url"])
+        lj_archiver.clear_format_failure(
+            checkpoint, lj_archiver.post_identity_key(post_info), "pdf")
+        return {"pdf": "created"}
+    return fake_archive_post
+
+
+def test_recovery_skips_post_claimed_by_peer(tmp_path, monkeypatch):
     from test_recovery import (
         _Holder, _install_browser, _make_args as _rec_args,
         _run_log_text, _seed_checkpoint)
@@ -849,22 +831,15 @@ def test_recovery_skips_post_claimed_by_live_peer(tmp_path, monkeypatch):
     post = {"url": U1, "date": "2025-01-02", "time": "10:00", "title": "T"}
     _seed_checkpoint(
         tmp_path, [post], [(post, "pdf", "boom", "transient")])
-    _write_claim(
-        tmp_path, lj_archiver.post_identity_key(post), LIVE_PID)
-    monkeypatch.setattr(
-        lj_archiver, "_pid_alive",
-        lambda pid: pid == LIVE_PID or pid == os.getpid())
+    _claim, peer_fh = _flock_claim(
+        tmp_path, lj_archiver.post_identity_key(post))
     calls = []
-
-    async def fake_archive_post(context, post_info, base_dir,
-                                checkpoint, **kwargs):
-        calls.append(post_info["url"])
-        lj_archiver.clear_format_failure(
-            checkpoint, lj_archiver.post_identity_key(post_info), "pdf")
-        return {"pdf": "created"}
-
-    monkeypatch.setattr(lj_archiver, "archive_post", fake_archive_post)
-    assert asyncio.run(lj_archiver.run(_rec_args(tmp_path))) == 0
+    monkeypatch.setattr(
+        lj_archiver, "archive_post", _recovery_fake_archive(calls))
+    try:
+        assert asyncio.run(lj_archiver.run(_rec_args(tmp_path))) == 0
+    finally:
+        peer_fh.close()
     assert calls == []
     assert "Skipped (claimed by another process): 1" in _run_log_text(
         tmp_path)
@@ -872,7 +847,7 @@ def test_recovery_skips_post_claimed_by_live_peer(tmp_path, monkeypatch):
         tmp_path, lj_archiver.post_identity_key(post)).is_file()
 
 
-def test_recovery_processes_post_with_dead_owner_claim(
+def test_recovery_processes_post_with_unlocked_lock_file(
         tmp_path, monkeypatch):
     from test_recovery import (
         _Holder, _install_browser, _make_args as _rec_args,
@@ -884,26 +859,37 @@ def test_recovery_processes_post_with_dead_owner_claim(
         tmp_path, [post], [(post, "pdf", "boom", "transient")])
     _write_claim(
         tmp_path, lj_archiver.post_identity_key(post), LIVE_PID)
-    monkeypatch.setattr(lj_archiver, "_pid_alive", lambda pid: False)
     calls = []
-
-    async def fake_archive_post(context, post_info, base_dir,
-                                checkpoint, **kwargs):
-        calls.append(post_info["url"])
-        lj_archiver.clear_format_failure(
-            checkpoint, lj_archiver.post_identity_key(post_info), "pdf")
-        return {"pdf": "created"}
-
-    monkeypatch.setattr(lj_archiver, "archive_post", fake_archive_post)
+    monkeypatch.setattr(
+        lj_archiver, "archive_post", _recovery_fake_archive(calls))
     assert asyncio.run(lj_archiver.run(_rec_args(tmp_path))) == 0
     assert calls == [U1]
-    assert not lj_archiver._claim_path(
-        tmp_path, lj_archiver.post_identity_key(post)).exists()
+    # Stable lock file remains after release (never deleted).
+    assert lj_archiver._claim_path(
+        tmp_path, lj_archiver.post_identity_key(post)).is_file()
+
+
+def test_recovery_claim_oserror_counts_still_failed(tmp_path, monkeypatch):
+    from test_recovery import (
+        _Holder, _install_browser, _make_args as _rec_args,
+        _run_log_text, _seed_checkpoint)
+
+    _install_browser(monkeypatch, _Holder())
+    post = {"url": U1, "date": "2025-01-02", "time": "10:00", "title": "T"}
+    _seed_checkpoint(
+        tmp_path, [post], [(post, "pdf", "boom", "transient")])
+    (tmp_path / ".claims").write_text("not a dir", encoding="utf-8")
+    calls = []
+    monkeypatch.setattr(
+        lj_archiver, "archive_post", _recovery_fake_archive(calls))
+    assert asyncio.run(lj_archiver.run(_rec_args(tmp_path))) == 1
+    assert calls == []
+    assert "Still failed" in _run_log_text(tmp_path)
 
 
 # --- month claims in collect_due_months -----------------------------------------------
 
-def test_collect_due_months_skips_month_claimed_by_live_peer(
+def test_collect_due_months_skips_month_claimed_by_peer(
         tmp_path, monkeypatch):
     from datetime import date
 
@@ -911,16 +897,16 @@ def test_collect_due_months_skips_month_claimed_by_live_peer(
     from test_collect_posts import RoutingPage, _one_post_html
 
     monkeypatch.setattr(lj_archiver, "RETRY_DELAY", 0)
-    monkeypatch.setattr(
-        lj_archiver, "_pid_alive",
-        lambda pid: pid == LIVE_PID or pid == os.getpid())
-    _write_claim(tmp_path, "month:2026-03", LIVE_PID)
+    _peer_path, peer_fh = _flock_claim(tmp_path, "month:2026-03")
     html = {(2026, m): _one_post_html(2026, m) for m in range(1, 7)}
     page = RoutingPage(html)
     cp = _empty_checkpoint()
-    posts = asyncio.run(collect_due_months(
-        page, "https://example.livejournal.com", cp, tmp_path, "alice",
-        2026, 2026, today=date(2026, 6, 15)))
+    try:
+        posts = asyncio.run(collect_due_months(
+            page, "https://example.livejournal.com", cp, tmp_path, "alice",
+            2026, 2026, today=date(2026, 6, 15)))
+    finally:
+        peer_fh.close()
     visited = [u for u in page.goto_calls]
     assert not any("/2026/03/" in u for u in visited)
     assert any("/2026/01/" in u for u in visited)
@@ -929,12 +915,31 @@ def test_collect_due_months_skips_month_claimed_by_live_peer(
     assert cp.get("_failed_months") == []
     assert "2026-03" not in cp.get("months", {})
     assert posts
-    # Fetched months released their claims; the peer's claim remains.
+    # Fetched months released their locks (files remain); peer's too.
     assert lj_archiver._claim_path(
         tmp_path, "month:2026-03").is_file()
-    assert not lj_archiver._claim_path(
-        tmp_path, "month:2026-01").exists()
+    assert lj_archiver._claim_path(
+        tmp_path, "month:2026-01").is_file()
     assert not lj_archiver._OWN_CLAIMS
+
+
+def test_collect_due_months_claim_oserror_records_month_failure(
+        tmp_path, monkeypatch):
+    from datetime import date
+
+    from lj_archiver import _empty_checkpoint, collect_due_months
+    from test_collect_posts import RoutingPage
+
+    monkeypatch.setattr(lj_archiver, "RETRY_DELAY", 0)
+    (tmp_path / ".claims").write_text("not a dir", encoding="utf-8")
+    page = RoutingPage()
+    cp = _empty_checkpoint()
+    asyncio.run(collect_due_months(
+        page, "https://example.livejournal.com", cp, tmp_path, "alice",
+        2026, 2026, today=date(2026, 6, 15)))
+    assert page.goto_calls == []
+    assert "2026-03" in (cp.get("_failed_months") or [])
+    assert cp["months"]["2026-03"]["last_attempt"]["status"] == "failed"
 
 
 def test_collect_due_months_save_false_creates_no_claims(
@@ -1127,71 +1132,50 @@ def test_build_year_epub_tmp_path_unique_per_build(
     assert leftovers == []
 
 
-# --- _sweep_stale_claims -------------------------------------------------------
+# --- legacy *.claim litter cleanup -------------------------------------------------------
 
-def test_sweep_removes_dead_pid_claim(tmp_path, monkeypatch):
-    path = _write_claim(tmp_path, "post:dead", 111)
-    monkeypatch.setattr(lj_archiver, "_pid_alive", lambda pid: False)
-    assert lj_archiver._sweep_stale_claims(tmp_path) == 1
-    assert not path.exists()
-
-
-def test_sweep_keeps_live_fresh_claim(tmp_path, monkeypatch):
-    path = _write_claim(tmp_path, "post:live", 111)
-    monkeypatch.setattr(lj_archiver, "_pid_alive", lambda pid: True)
-    assert lj_archiver._sweep_stale_claims(tmp_path) == 0
-    assert path.is_file()
+def test_cleanup_legacy_removes_only_claim_files(tmp_path):
+    claims = tmp_path / ".claims"
+    claims.mkdir(parents=True)
+    legacy = claims / "abc123.claim"
+    lock = claims / "def456.lock"
+    legacy.write_text("{}", encoding="utf-8")
+    lock.write_text("{}", encoding="utf-8")
+    lj_archiver._cleanup_legacy_claim_files(tmp_path)
+    assert not legacy.exists()
+    assert lock.is_file()
 
 
-def test_sweep_removes_live_pid_stale_heartbeat(tmp_path, monkeypatch):
-    path = _write_claim(tmp_path, "post:hung", 111, mtime_age=1000)
-    monkeypatch.setattr(lj_archiver, "_pid_alive", lambda pid: True)
-    assert lj_archiver._sweep_stale_claims(tmp_path) == 1
-    assert not path.exists()
-
-
-def test_sweep_keeps_own_claim(tmp_path, monkeypatch):
-    path = _write_claim(tmp_path, "post:own", os.getpid())
-    monkeypatch.setattr(lj_archiver, "_pid_alive", lambda pid: False)
-    assert lj_archiver._sweep_stale_claims(tmp_path) == 0
-    assert path.is_file()
-
-
-def test_sweep_torn_claim_uses_mtime_age(tmp_path, monkeypatch):
-    stale = _write_claim(
-        tmp_path, "post:torn-old", None, raw="{ torn", mtime_age=1000)
-    fresh = _write_claim(tmp_path, "post:torn-new", None, raw="{ torn")
-    monkeypatch.setattr(lj_archiver, "_pid_alive", lambda pid: True)
-    assert lj_archiver._sweep_stale_claims(tmp_path) == 1
-    assert not stale.exists()
-    assert fresh.is_file()
-
-
-def test_sweep_missing_claims_dir_returns_zero(tmp_path):
-    assert lj_archiver._sweep_stale_claims(tmp_path) == 0
+def test_cleanup_legacy_missing_dir_is_noop(tmp_path):
+    lj_archiver._cleanup_legacy_claim_files(tmp_path)
     assert not (tmp_path / ".claims").exists()
 
 
-def test_run_sweeps_stale_claims_at_start(tmp_path, monkeypatch):
+def test_run_cleans_legacy_claim_files_at_start(tmp_path, monkeypatch):
     from test_run import _make_args, _post, _setup_with_posts
 
     url = "https://alice.livejournal.com/2020/01/01/1.html"
     calls = _setup_with_posts(
         tmp_path, monkeypatch, [_post(url)], {url: True})
-    # Leftover from a killed process for a post this run never touches.
-    stale = _write_claim(tmp_path, "post:leftover", 111)
-    monkeypatch.setattr(
-        lj_archiver, "_pid_alive", lambda pid: pid == os.getpid())
+    claims = tmp_path / ".claims"
+    claims.mkdir(parents=True, exist_ok=True)
+    legacy = claims / "leftover.claim"
+    legacy.write_text("{}", encoding="utf-8")
+    stable = claims / "stable.lock"
+    stable.write_text("", encoding="utf-8")
     assert asyncio.run(lj_archiver.run(_make_args(tmp_path))) == 0
     assert calls == [url]
-    assert not stale.exists()
+    assert not legacy.exists()
+    assert stable.is_file()
 
 
-def test_readonly_run_does_not_sweep_claims(tmp_path, monkeypatch):
+def test_readonly_run_does_not_clean_legacy_claims(tmp_path, monkeypatch):
     from test_readonly import _run_level_setup
 
     args, _url = _run_level_setup(tmp_path, monkeypatch, with_book=True)
-    stale = _write_claim(tmp_path, "post:leftover", 111)
-    monkeypatch.setattr(lj_archiver, "_pid_alive", lambda pid: False)
+    claims = tmp_path / ".claims"
+    claims.mkdir(parents=True, exist_ok=True)
+    legacy = claims / "leftover.claim"
+    legacy.write_text("{}", encoding="utf-8")
     assert asyncio.run(lj_archiver.run(args)) == 0
-    assert stale.is_file()
+    assert legacy.is_file()
