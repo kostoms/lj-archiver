@@ -260,6 +260,22 @@ def test_foreign_owner_case_and_underscore_variants_match():
         _cp_with_owner(" alice "), "alice") is None
 
 
+def test_checkpoint_schema_too_new_helper(tmp_path):
+    helper = lj_archiver._checkpoint_schema_too_new
+    path = tmp_path / lj_archiver.CHECKPOINT_FILE
+    assert helper(path) is None  # missing file
+    path.write_text("{ not json !!!", encoding="utf-8")
+    assert helper(path) is None  # corrupt JSON
+    path.write_text(json.dumps([1, 2]), encoding="utf-8")
+    assert helper(path) is None  # not a dict
+    path.write_text(json.dumps({"schema": True}), encoding="utf-8")
+    assert helper(path) is None  # bool is not an int schema
+    path.write_text(json.dumps({"schema": 2}), encoding="utf-8")
+    assert helper(path) is None  # supported schema
+    path.write_text(json.dumps({"schema": 3}), encoding="utf-8")
+    assert helper(path) == 3  # newer than supported
+
+
 def test_foreign_owner_missing_or_empty_meta_is_none():
     assert foreign_checkpoint_owner({}, "alice") is None
     assert foreign_checkpoint_owner({"meta": {}}, "alice") is None

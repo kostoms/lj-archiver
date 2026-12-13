@@ -56,6 +56,9 @@ lj_archiver.py.v*
 # Checkpoint (contains personal data)
 checkpoint.json
 
+# Browser storage state (contains session credentials)
+*storage-state*.json
+
 # Environment variables
 .env
 .env.local

@@ -2479,6 +2479,25 @@ def load_epub_entry(base_dir: Path, ref: dict) -> dict | None:
     return data
 
 
+def _checkpoint_schema_too_new(path) -> int | None:
+    """Schema version in a raw checkpoint file if it is newer than
+    supported (> 2), else None (missing/corrupt/non-dict/<= 2)."""
+    path = Path(path)
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, TypeError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    schema = data.get("schema")
+    if (isinstance(schema, int) and not isinstance(schema, bool)
+            and schema > 2):
+        return schema
+    return None
+
+
 def load_checkpoint(base_dir: Path) -> dict:
     """Load checkpoint from JSON file."""
     path = base_dir / CHECKPOINT_FILE
@@ -4392,6 +4411,22 @@ async def _goto_page(page, url):
     return response
 
 
+def _note_epub_source_change(checkpoint, year) -> None:
+    """Record a year whose EPUB sources changed this run.
+
+    Stored under a private ("_"-prefixed) checkpoint key, which
+    save_checkpoint never persists; run()'s EPUB stage reads it to
+    skip rebuilding books that cannot have changed.
+    """
+    if not isinstance(checkpoint, dict):
+        return
+    try:
+        changed = checkpoint.setdefault("_epub_changed_years", set())
+        changed.add(int(year))
+    except (TypeError, ValueError):
+        pass
+
+
 async def archive_post(
     context: BrowserContext, post_info: dict, base_dir: Path,
     checkpoint: dict, pdf: bool, md: bool, epub: bool, warc: bool,
@@ -4978,7 +5013,11 @@ async def archive_post(
                     # MD-only captures still write the image ledger
                     # (Ruling 7) so MD image recovery works locally.
                     with YearEpubStore(base_dir, int(year)) as store:
+                        _old_fp = store.get_post_fingerprint(
+                            epub_entry_id(url, stored_title, epub_date))
                         store.upsert_post(epub_entry, image_records)
+                    if _old_fp != capture_fingerprint:
+                        _note_epub_source_change(checkpoint, year)
                     source_upserted = True
                     if need_epub:
                         created_this_run.add("epub")
@@ -5018,6 +5057,8 @@ async def archive_post(
                 and not source_upserted and not format_errors:
             try:
                 with YearEpubStore(base_dir, int(year)) as store:
+                    _old_fp = store.get_post_fingerprint(
+                        epub_entry_id(url, stored_title, epub_date))
                     store.upsert_post({
                         "url": url, "title": stored_title,
                         "date": epub_date,
@@ -5028,6 +5069,8 @@ async def archive_post(
                         "source_status": "ok",
                         "comment_count": comment_count,
                     }, image_records)
+                if _old_fp != capture_fingerprint:
+                    _note_epub_source_change(checkpoint, year)
                 source_upserted = True
             except Exception as e:
                 logger.error(f"Could not store refreshed source: {e}")
@@ -5739,6 +5782,21 @@ async def run(args):
     if args.epub and not EPUB_AVAILABLE:
         logger.warning("EPUB requested but EbookLib not installed. Install: pip install ebooklib")
     
+    # Ruling 8: a checkpoint written by a newer version must never
+    # be loaded as empty and later overwritten by save_checkpoint.
+    # Refuse before loading or launching anything (read-only too).
+    too_new = _checkpoint_schema_too_new(
+        base_dir / CHECKPOINT_FILE)
+    if too_new is not None:
+        logger.error(
+            f"Checkpoint file {base_dir / CHECKPOINT_FILE} was "
+            f"written by a newer version of lj-archiver (schema "
+            f"{too_new} > 2); this version supports up to schema 2. "
+            "Refusing to run so the newer checkpoint is not "
+            "overwritten. Back it up, upgrade lj-archiver, or "
+            "remove the file manually to start over.")
+        return 1
+
     checkpoint = load_checkpoint(base_dir)
 
     # One output directory belongs to one journal: if the checkpoint
@@ -5965,6 +6023,11 @@ async def run(args):
                     "Stopping after first refresh failure (--strict)")
                 strict_abort = True
                 break
+            if strict and not _post_fully_archived(result):
+                logger.error(
+                    "Stopping after first failure (--strict)")
+                strict_abort = True
+                break
             # Periodic saves: EPUB sources live in the yearly
             # SQLite stores (durable per post), so serializing
             # the checkpoint after every post is wasted work. A
@@ -6051,6 +6114,13 @@ async def run(args):
                     totals[key] += counters.get(key, 0)
             stats.epub_image_stats = totals
 
+            epub_changed_years = set(
+                checkpoint.get("_epub_changed_years") or set())
+            if retry_counts.get("recovered"):
+                # Local image recovery changed stored media; the
+                # per-year breakdown is not tracked, so rebuild
+                # every book conservatively.
+                epub_changed_years |= set(years_posts)
             for post_year in sorted(years_posts):
                 expected_ids = [
                     epub_entry_id(
@@ -6060,6 +6130,36 @@ async def run(args):
                     )
                     for p in years_posts[post_year]
                 ]
+                book_path = epub_book_path(
+                    base_dir, args.username, post_year)
+                try:
+                    with YearEpubStore(base_dir, post_year,
+                                       create=False) as store:
+                        if store.missing:
+                            stored_ids = []
+                        else:
+                            stored_ids = [p["id"] for p
+                                          in store.list_posts()]
+                except sqlite3.Error:
+                    stored_ids = []
+                unchanged = (
+                    post_year not in epub_changed_years
+                    and bool(stored_ids)
+                    and set(expected_ids) <= set(stored_ids)
+                    and book_path.is_file()
+                    and _validate_epub_book(book_path, stored_ids)[0])
+                if unchanged:
+                    logger.info(
+                        f"EPUB book for {post_year} unchanged "
+                        f"({book_path}); skipping rebuild")
+                    epub_year_reports.append({
+                        "year": post_year, "status": "SUCCESS",
+                        "chapters": len(stored_ids),
+                        "images_embedded": 0,
+                        "images_unavailable": 0,
+                        "path": book_path, "error": None,
+                    })
+                    continue
                 report = build_year_epub(
                     base_dir, args.username, post_year, expected_ids)
                 epub_year_reports.append(report)
@@ -6241,6 +6341,8 @@ Environment Variables:
   LJ_REFRESH_POSTS_DAYS - Content refresh window in days (default: 0 = off)
   LJ_REFRESH_POSTS_ALL  - Content refresh for all posts in range (default: 0)
   LJ_STORAGE_STATE      - Browser storage state file (default: unset)
+  LJ_GS_TIMEOUT         - Ghostscript timeout in seconds (default: 300)
+  LJ_IMAGE_PROXY        - Image fetch mode: auto/system/direct (default: auto)
         """
     )
     

@@ -475,6 +475,126 @@ def test_run_collect_bar_is_separate_and_closed(tmp_path, monkeypatch):
     assert processing and processing[0] is not collect_bars[0]
 
 
+def _seed_epub_book(tmp_path, post, year=2020):
+    pid = lj_archiver.epub_entry_id(
+        post["url"], post["title"], f"{post['date']} {post['time']}")
+    with lj_archiver.YearEpubStore(tmp_path, year) as store:
+        store.upsert_post({
+            "url": post["url"], "title": post["title"],
+            "date": f"{post['date']} {post['time']}",
+            "html": "<p>hi</p>", "fingerprint": "fp1",
+        }, [])
+    report = _ORIGINAL_BUILD_YEAR_EPUB(tmp_path, "alice", year, [pid])
+    assert report["status"] == "SUCCESS"
+    return pid, lj_archiver.epub_book_path(tmp_path, "alice", year)
+
+
+def test_run_epub_skipped_when_book_unchanged_and_valid(
+        tmp_path, monkeypatch):
+    url = "https://alice.livejournal.com/2020/01/01/1.html"
+    post = _post(url)
+    _setup_with_posts(tmp_path, monkeypatch, [post],
+                      {url: {"epub": "reused"}})
+    _seed_epub_book(tmp_path, post)
+    built = []
+
+    def counting_build(base_dir, username, year, expected):
+        built.append(year)
+        return _year_report(year)
+
+    monkeypatch.setattr(lj_archiver, "build_year_epub", counting_build)
+    assert asyncio.run(lj_archiver.run(_make_args(tmp_path))) == 0
+    assert built == []
+
+
+def test_run_epub_rebuilt_when_source_changed(tmp_path, monkeypatch):
+    url = "https://alice.livejournal.com/2020/01/01/1.html"
+    post = _post(url)
+    _setup_with_posts(tmp_path, monkeypatch, [post],
+                      {url: {"epub": "created"}})
+    _seed_epub_book(tmp_path, post)
+
+    async def fake_changed(context, post_info, base_dir, checkpoint,
+                           **kwargs):
+        checkpoint.setdefault("_epub_changed_years", set()).add(2020)
+        return {"epub": "created"}
+
+    monkeypatch.setattr(lj_archiver, "archive_post", fake_changed)
+    built = []
+
+    def counting_build(base_dir, username, year, expected):
+        built.append(year)
+        return _year_report(year)
+
+    monkeypatch.setattr(lj_archiver, "build_year_epub", counting_build)
+    assert asyncio.run(lj_archiver.run(_make_args(tmp_path))) == 0
+    assert built == [2020]
+
+
+def test_run_epub_rebuilt_when_book_corrupt(tmp_path, monkeypatch):
+    url = "https://alice.livejournal.com/2020/01/01/1.html"
+    post = _post(url)
+    _setup_with_posts(tmp_path, monkeypatch, [post],
+                      {url: {"epub": "reused"}})
+    _pid, book = _seed_epub_book(tmp_path, post)
+    book.write_bytes(b"not a zip at all")
+    built = []
+
+    def counting_build(base_dir, username, year, expected):
+        built.append(year)
+        return _year_report(year)
+
+    monkeypatch.setattr(lj_archiver, "build_year_epub", counting_build)
+    assert asyncio.run(lj_archiver.run(_make_args(tmp_path))) == 0
+    assert built == [2020]
+
+
+def test_run_strict_stops_after_first_post_failure(tmp_path, monkeypatch):
+    urls = [f"https://alice.livejournal.com/2020/01/{i:02d}/{i}.html"
+            for i in (1, 2, 3)]
+    posts = [_post(u) for u in urls]
+    results = {urls[0]: False, urls[1]: True, urls[2]: True}
+    calls = _setup_with_posts(tmp_path, monkeypatch, posts, results)
+    args = _make_args(tmp_path)
+    args.strict = True
+    assert asyncio.run(lj_archiver.run(args)) == 1
+    assert calls == [urls[0]]
+
+
+def test_run_refuses_schema_too_new_checkpoint_without_browser(
+        tmp_path, monkeypatch):
+    cp_path = tmp_path / lj_archiver.CHECKPOINT_FILE
+    cp_path.write_text(json.dumps({"schema": 3, "posts": []}),
+                       encoding="utf-8")
+    before = cp_path.read_bytes()
+
+    def exploding_playwright():
+        raise AssertionError("browser must not launch for schema > 2")
+
+    monkeypatch.setattr(lj_archiver, "async_playwright",
+                        exploding_playwright)
+    assert asyncio.run(lj_archiver.run(_make_args(tmp_path))) == 1
+    assert cp_path.read_bytes() == before
+
+
+def test_run_refuses_schema_too_new_checkpoint_in_read_only(
+        tmp_path, monkeypatch):
+    cp_path = tmp_path / lj_archiver.CHECKPOINT_FILE
+    cp_path.write_text(json.dumps({"schema": 3, "posts": []}),
+                       encoding="utf-8")
+    before = cp_path.read_bytes()
+
+    def exploding_playwright():
+        raise AssertionError("browser must not launch for schema > 2")
+
+    monkeypatch.setattr(lj_archiver, "async_playwright",
+                        exploding_playwright)
+    args = _make_args(tmp_path)
+    args.read_only = True
+    assert asyncio.run(lj_archiver.run(args)) == 1
+    assert cp_path.read_bytes() == before
+
+
 def test_run_legacy_checkpoint_without_meta_adopts_username(tmp_path, monkeypatch):
     monkeypatch.setattr(lj_archiver, "async_playwright", _fake_async_playwright)
     monkeypatch.setattr(lj_archiver, "login", _fake_login)

@@ -191,6 +191,8 @@ def test_help_lists_all_env_vars_with_defaults():
         "LJ_REFRESH_MONTHS", "LJ_RESCAN",
         # F4 entries
         "LJ_REFRESH_POSTS_DAYS", "LJ_REFRESH_POSTS_ALL",
+        # final-review entries
+        "LJ_GS_TIMEOUT", "LJ_IMAGE_PROXY",
     ):
         assert name in help_text, name
 

@@ -455,3 +455,31 @@ def test_refresh_strict_stops_at_first_failure(tmp_path, monkeypatch):
     assert _pages_for(state, bad["url"])
     assert _pages_for(state, later["url"]) == []
     assert not later_paths["post_pdf_path"].exists()
+
+
+def test_refresh_changed_post_marks_epub_year_for_rebuild(
+        tmp_path, monkeypatch):
+    # Real archive_post: an edited post changes its fingerprint and
+    # upserts a new source revision, so run() must rebuild the book
+    # even though the previous book still validates.
+    post = _post(110, RECENT_DATE, "ChangedStub")
+    _seed_complete(tmp_path, post, [post],
+                   _capture_fp(post, _entry_html("hello")))
+    year = int(post["date"][:4])
+    pid = lj_archiver.epub_entry_id(
+        post["url"], post["title"], f"{post['date']} {post['time']}")
+    real_build = lj_archiver.build_year_epub
+    report = real_build(tmp_path, "alice", year, [pid])
+    assert report["status"] == "SUCCESS"
+    state = {"spec": {post["url"]: {"html": _entry_html("EDITED")}},
+             "pages": []}
+    _setup_run(tmp_path, monkeypatch, [post], state)
+    built = []
+
+    def counting_build(base_dir, username, build_year, expected):
+        built.append(build_year)
+        return real_build(base_dir, username, build_year, expected)
+
+    monkeypatch.setattr(lj_archiver, "build_year_epub", counting_build)
+    assert _run(tmp_path, [post], refresh_posts_days=90) == 0
+    assert built == [year]
