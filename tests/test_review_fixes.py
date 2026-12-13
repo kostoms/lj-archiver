@@ -290,6 +290,97 @@ def test_placeholder_png_is_valid_png():
     assert lj_archiver._sniff_image_ext(data) == ".png"
 
 
+# --- Group C: structural checks (2.5) + local read-only (2.3/2.2) -----------
+
+def test_assess_rejects_junk_pdf_and_truncated_warc(tmp_path):
+    info = {"url": "https://x/1.html", "date": "2024-01-01",
+            "time": "10:00", "title": "T"}
+    cp = lj_archiver._empty_checkpoint()
+    paths = lj_archiver._post_paths(tmp_path, info, cp)
+    pdf = paths["post_pdf_path"]
+    pdf.parent.mkdir(parents=True)
+    pdf.write_bytes(b"junk-not-a-pdf")
+    warc = paths["warc_path"]
+    warc.parent.mkdir(parents=True)
+    data_ok = tmp_path / "w.warc"
+    lj_archiver.write_warc(data_ok, "https://x/1.html", "<html>x</html>",
+                           "2024-01-01T10:00:00Z")
+    warc.write_bytes(data_ok.read_bytes()[:40])  # truncated
+    assessment = lj_archiver.assess_post_outputs(
+        tmp_path, info, cp, pdf=False, md=False, epub=False, warc=True,
+        pdfa=False)
+    assert assessment["warc"] is False
+    # valid warc passes
+    warc.write_bytes(data_ok.read_bytes())
+    assessment = lj_archiver.assess_post_outputs(
+        tmp_path, info, cp, pdf=False, md=False, epub=False, warc=True,
+        pdfa=False)
+    assert assessment["warc"] is True
+    # pdf junk rejected, real header accepted (via _pdf_file_present)
+    assert lj_archiver._pdf_file_present(pdf) is False
+    pdf.write_bytes(b"%PDF-1.4 rest")
+    assert lj_archiver._pdf_file_present(pdf) is True
+
+
+def test_run_readonly_suitable_checkpoint_never_launches_browser(
+        tmp_path, monkeypatch):
+    from test_run import _make_args, _post, _setup_with_posts
+
+    url = "https://alice.livejournal.com/2020/01/01/1.html"
+    real_build = lj_archiver.build_year_epub
+    _setup_with_posts(tmp_path, monkeypatch, [_post(url)],
+                      {url: {"epub": "reused"}})
+    with lj_archiver.YearEpubStore(tmp_path, 2020) as store:
+        store.upsert_post(
+            {"url": url, "title": "t", "date": "2020-01-01 10:00",
+             "html": "<p>hi</p>"}, [])
+    pid = lj_archiver.epub_entry_id(url, "t", "2020-01-01 10:00")
+    assert real_build(
+        tmp_path, "alice", 2020, [pid])["status"] == "SUCCESS"
+
+    def exploding():
+        raise AssertionError("browser must not launch in local read-only")
+
+    monkeypatch.setattr(lj_archiver, "async_playwright", exploding)
+    args = _make_args(tmp_path)
+    args.read_only = True
+    assert asyncio.run(lj_archiver.run(args)) == 0
+
+
+def test_run_readonly_suitable_but_corrupt_book_returns_1(
+        tmp_path, monkeypatch):
+    from test_run import _make_args, _post, _setup_with_posts
+
+    url = "https://alice.livejournal.com/2020/01/01/1.html"
+    _setup_with_posts(tmp_path, monkeypatch, [_post(url)],
+                      {url: {"epub": "reused"}})
+    with lj_archiver.YearEpubStore(tmp_path, 2020) as store:
+        store.upsert_post(
+            {"url": url, "title": "t", "date": "2020-01-01 10:00",
+             "html": "<p>hi</p>"}, [])
+    book = lj_archiver.epub_book_path(tmp_path, "alice", 2020)
+    book.parent.mkdir(parents=True, exist_ok=True)
+    book.write_bytes(b"not-a-zip-book")
+    args = _make_args(tmp_path)
+    args.read_only = True
+    assert asyncio.run(lj_archiver.run(args)) == 1
+
+
+def test_run_readonly_unsuitable_checkpoint_refused_before_browser(
+        tmp_path, monkeypatch):
+    from test_run import _make_args, _setup_with_posts
+
+    _setup_with_posts(tmp_path, monkeypatch, [], {})
+
+    def exploding():
+        raise AssertionError("browser must not launch")
+
+    monkeypatch.setattr(lj_archiver, "async_playwright", exploding)
+    args = _make_args(tmp_path)
+    args.read_only = True
+    assert asyncio.run(lj_archiver.run(args)) == 1
+
+
 def test_image_counters_error_not_double_counted(tmp_path, monkeypatch, capsys):
     # 2.1: sqlite error for one year must not alias the totals dict.
     from test_run import _make_args, _post, _setup_with_posts

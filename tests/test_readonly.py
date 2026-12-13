@@ -107,6 +107,7 @@ def _run_level_setup(tmp_path, monkeypatch, with_book):
     from test_run import _make_args, _post, _setup_with_posts
 
     url = "https://alice.livejournal.com/2020/01/01/1.html"
+    real_build = lj_archiver.build_year_epub
     _setup_with_posts(tmp_path, monkeypatch, [_post(url)],
                       {url: {"epub": "reused"}})
     with lj_archiver.YearEpubStore(tmp_path, 2020) as store:
@@ -114,9 +115,9 @@ def _run_level_setup(tmp_path, monkeypatch, with_book):
             {"url": url, "title": "t", "date": "2020-01-01 10:00",
              "html": "<p>hi</p>"}, [])
     if with_book:
-        book = lj_archiver.epub_book_path(tmp_path, "alice", 2020)
-        book.parent.mkdir(parents=True, exist_ok=True)
-        book.write_bytes(b"BOOK")
+        pid = lj_archiver.epub_entry_id(url, "t", "2020-01-01 10:00")
+        report = real_build(tmp_path, "alice", 2020, [pid])
+        assert report["status"] == "SUCCESS"
     args = _make_args(tmp_path)
     args.read_only = True
     return args, url

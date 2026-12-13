@@ -2339,6 +2339,61 @@ def _file_present(path: Path) -> bool:
         return False
 
 
+def _pdf_file_present(path: Path) -> bool:
+    """Light structural PDF check: '%PDF-' magic in the first 1024
+    bytes (full PDF/A validation is out of scope)."""
+    try:
+        if not path.is_file() or path.stat().st_size == 0:
+            return False
+        with open(path, "rb") as f:
+            return b"%PDF-" in f.read(1024)
+    except OSError:
+        return False
+
+
+def _warc_file_present(path: Path) -> bool:
+    """Light structural WARC check: parseable WARC 1.0 records with
+    declared Content-Lengths matching the actual record bodies,
+    containing at least a warcinfo and a response record (the shape
+    write_warc produces)."""
+    try:
+        data = Path(path).read_bytes()
+    except OSError:
+        return False
+    if not data.startswith(b"WARC/1.0"):
+        return False
+    types = set()
+    pos = 0
+    while pos < len(data):
+        # Skip record separators between records.
+        while data[pos:pos + 2] == b"\r\n":
+            pos += 2
+        if pos >= len(data):
+            break
+        header_end = data.find(b"\r\n\r\n", pos)
+        if header_end == -1:
+            return False
+        header_lines = data[pos:header_end].decode("utf-8", "ignore").split("\r\n")
+        if not header_lines or not header_lines[0].startswith("WARC/1.0"):
+            return False
+        headers = {}
+        for line in header_lines[1:]:
+            if ":" in line:
+                key, value = line.split(":", 1)
+                headers[key.strip()] = value.strip()
+        if "WARC-Type" in headers:
+            types.add(headers["WARC-Type"])
+        try:
+            clen = int(headers.get("Content-Length", ""))
+        except ValueError:
+            return False
+        body_start = header_end + 4
+        if body_start + clen > len(data):
+            return False
+        pos = body_start + clen
+    return {"warcinfo", "response"} <= types
+
+
 def _post_paths(base_dir: Path, post_info: dict, checkpoint: dict) -> dict:
     """Resolve all local paths for a post (purely local, no writes)."""
     base_dir = Path(base_dir)
@@ -2391,11 +2446,11 @@ def assess_post_outputs(base_dir, post_info, checkpoint, *, pdf, md, epub,
     paths = _post_paths(base_dir, post_info, checkpoint)
     result = {}
     if pdf:
-        result["pdf"] = (_file_present(paths["post_pdf_path"])
-                         or _file_present(paths["legacy_pdf_path"]))
+        result["pdf"] = (_pdf_file_present(paths["post_pdf_path"])
+                         or _pdf_file_present(paths["legacy_pdf_path"]))
     if pdfa:
-        result["pdfa"] = (_file_present(paths["pdfa_path"])
-                          or _file_present(paths["legacy_pdfa_path"]))
+        result["pdfa"] = (_pdf_file_present(paths["pdfa_path"])
+                          or _pdf_file_present(paths["legacy_pdfa_path"]))
     if md:
         new_ok = (_file_present(paths["post_md_path"])
                   and (paths["md_post_dir"] / "images").is_dir())
@@ -2405,8 +2460,8 @@ def assess_post_outputs(base_dir, post_info, checkpoint, *, pdf, md, epub,
     if epub:
         result["epub"] = epub_entry_complete(base_dir, post_info)
     if warc:
-        result["warc"] = (_file_present(paths["warc_path"])
-                          or _file_present(paths["legacy_warc_path"]))
+        result["warc"] = (_warc_file_present(paths["warc_path"])
+                          or _warc_file_present(paths["legacy_warc_path"]))
     return result
 
 
@@ -2798,185 +2853,229 @@ async def run(args):
                 f"{failure['error']}"
             )
 
-    async with async_playwright() as pw:
-        browser = await pw.chromium.launch(headless=args.headless)
-        context = await browser.new_context(
-            viewport={'width': 1920, 'height': 1080},
-            user_agent='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
-        )
-        page = await context.new_page()
-
-        # Login (no progress bar for this short stage)
-        login_success = await login(page, args.username, args.password)
-        if not login_success:
-            logger.error("Login failed. Exiting.")
-            await browser.close()
+    # Read-only mode with a suitable checkpoint is fully local:
+    # no browser launch, no login, no collection from LJ.
+    local_only = False
+    if args.read_only:
+        if checkpoint.get("posts") and checkpoint_matches(
+                checkpoint, args.username,
+                args.start_year, args.end_year):
+            local_only = True
+        else:
+            logger.error(
+                "Read-only check requires an existing collected "
+                "checkpoint for this username and year range in "
+                f"{base_dir} (non-empty posts list with matching "
+                "meta). Run without --read-only first to collect "
+                "and archive, then re-run with --read-only to verify."
+            )
             return 1
 
-        # Collect posts if not done yet or checkpoint is for another range.
-        # The collecting bar is local to this stage; collect_posts keeps
-        # its own month-scanning bar internally.
-        if not checkpoint.get("posts") or not checkpoint_matches(
-            checkpoint, args.username, args.start_year, args.end_year
-        ):
-            # Refresh meta but keep per-post progress (done-lists;
-            # epub_data only for the same username) across
-            # username/range changes and upgrades from legacy
-            # checkpoints without meta.
-            checkpoint = refresh_checkpoint_meta(
-                checkpoint, args.username, args.start_year, args.end_year
+    context = None
+    browser = None
+    if not local_only:
+        async with async_playwright() as pw:
+            browser = await pw.chromium.launch(headless=args.headless)
+            context = await browser.new_context(
+                viewport={'width': 1920, 'height': 1080},
+                user_agent='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
             )
-            try:
-                with tqdm(total=0, desc="Collecting posts",
-                          unit="post") as collect_pbar:
-                    checkpoint["posts"] = await collect_posts(
-                        page, args.username,
-                        args.start_year, args.end_year, collect_pbar,
-                    )
-            except RuntimeError as e:
-                # Incomplete collection: do not persist a partial
-                # post list as if it were complete.
-                logger.error(f"Post collection failed: {e}")
+            page = await context.new_page()
+
+            # Login (no progress bar for this short stage)
+            login_success = await login(page, args.username, args.password)
+            if not login_success:
+                logger.error("Login failed. Exiting.")
                 await browser.close()
                 return 1
-            if not args.read_only:
+
+            # Collect posts if not done yet or checkpoint is for another range.
+            # The collecting bar is local to this stage; collect_posts keeps
+            # its own month-scanning bar internally.
+            if not checkpoint.get("posts") or not checkpoint_matches(
+                checkpoint, args.username, args.start_year, args.end_year
+            ):
+                # Refresh meta but keep per-post progress (done-lists;
+                # epub_data only for the same username) across
+                # username/range changes and upgrades from legacy
+                # checkpoints without meta.
+                checkpoint = refresh_checkpoint_meta(
+                    checkpoint, args.username, args.start_year, args.end_year
+                )
+                try:
+                    with tqdm(total=0, desc="Collecting posts",
+                              unit="post") as collect_pbar:
+                        checkpoint["posts"] = await collect_posts(
+                            page, args.username,
+                            args.start_year, args.end_year, collect_pbar,
+                        )
+                except RuntimeError as e:
+                    # Incomplete collection: do not persist a partial
+                    # post list as if it were complete.
+                    logger.error(f"Post collection failed: {e}")
+                    await browser.close()
+                    return 1
                 save_checkpoint(base_dir, checkpoint)
 
-        await page.close()
+            await page.close()
 
-        # Process posts with a dedicated bar, closed before EPUB building.
-        total = len(checkpoint["posts"])
-        success_count = 0
-        failed_count = 0
-        stats = FormatStats()
-        stats.posts_total = total
-        enabled_formats = _requested_formats(
-            args.pdf, args.md, args.epub, args.warc, args.pdfa
-        )
-        for fmt in enabled_formats:
-            stats.set_total(fmt, total)
+    # Process posts with a dedicated bar, closed before EPUB building.
+    total = len(checkpoint["posts"])
+    success_count = 0
+    failed_count = 0
+    stats = FormatStats()
+    stats.posts_total = total
+    enabled_formats = _requested_formats(
+        args.pdf, args.md, args.epub, args.warc, args.pdfa
+    )
+    for fmt in enabled_formats:
+        stats.set_total(fmt, total)
 
-        with tqdm(total=total, desc="Archiving posts",
-                  unit="post") as pbar:
-            for idx, post_info in enumerate(checkpoint["posts"], 1):
-                result = await archive_post(
-                    context, post_info, base_dir, checkpoint,
-                    pdf=args.pdf, md=args.md, epub=args.epub, warc=args.warc,
-                    pdfa=args.pdfa, read_only=args.read_only, pbar=pbar
-                )
+    with tqdm(total=total, desc="Archiving posts",
+              unit="post") as pbar:
+        for idx, post_info in enumerate(checkpoint["posts"], 1):
+            result = await archive_post(
+                context, post_info, base_dir, checkpoint,
+                pdf=args.pdf, md=args.md, epub=args.epub, warc=args.warc,
+                pdfa=args.pdfa, read_only=args.read_only, pbar=pbar
+            )
 
-                stats.record_result(result, enabled_formats)
-                if _post_fully_archived(result):
-                    success_count += 1
-                    stats.fully_archived += 1
-                else:
-                    failed_count += 1
-                    stats.partially_archived += 1
-
-                pbar.update(1)
-                # Periodic saves: EPUB sources live in the yearly
-                # SQLite stores (durable per post), so serializing
-                # the checkpoint after every post is wasted work. A
-                # crash loses at most CHECKPOINT_SAVE_EVERY - 1
-                # done-list updates; those posts redo idempotently.
-                if not args.read_only and idx % CHECKPOINT_SAVE_EVERY == 0:
-                    save_checkpoint(base_dir, checkpoint)
-
-                # Rate limiting (skipped when nothing was fetched:
-                # every requested format was already reused)
-                all_reused = isinstance(result, dict) and bool(result) and all(
-                    v == "reused" for k, v in result.items()
-                    if k in FormatStats.FORMATS
-                )
-                if idx < total and not all_reused:
-                    await asyncio.sleep(DEFAULT_RATE_LIMIT)
-
-        # Final save so a completed run persists all progress
-        # (read-only runs never modify the checkpoint).
-        if not args.read_only:
-            save_checkpoint(base_dir, checkpoint)
-
-        await browser.close()
-
-        # Yearly EPUB stage (normal mode): locally retry pending
-        # images first, then build each requested year's book from
-        # its SQLite store. A failed year build fails the run but
-        # never counts as per-post failures (stats stay per-post).
-        # Read-only mode: verify each year's book file exists.
-        epub_year_reports = []
-        book_failed = False
-        if args.epub:
-            years_posts: dict[int, list[dict]] = {}
-            for post_info in checkpoint.get("posts") or []:
-                try:
-                    post_year = int(str(post_info.get("date") or "")[:4])
-                except (TypeError, ValueError):
-                    continue
-                if not (args.start_year <= post_year <= args.end_year):
-                    continue
-                years_posts.setdefault(post_year, []).append(post_info)
-
-            if not args.read_only:
-                retry_counts = await retry_pending_epub_images(
-                    base_dir, checkpoint)
-                if retry_counts["retried"]:
-                    logger.info(
-                        "EPUB image retry pass: "
-                        f"{retry_counts['recovered']} recovered, "
-                        f"{retry_counts['still_failed']} still failed "
-                        f"(of {retry_counts['retried']} retried)"
-                    )
-                # Aggregate image counters for the summary.
-                totals = {"downloaded": 0, "unavailable": 0,
-                          "retryable_failed": 0}
-                for post_year in sorted(years_posts):
-                    try:
-                        with YearEpubStore(base_dir, post_year,
-                                           create=False) as store:
-                            counters = store.image_counters()
-                    except sqlite3.Error:
-                        counters = {"downloaded": 0, "unavailable": 0,
-                                    "retryable_failed": 0}
-                    for key in totals:
-                        totals[key] += counters.get(key, 0)
-                stats.epub_image_stats = totals
-
-                for post_year in sorted(years_posts):
-                    expected_ids = [
-                        epub_entry_id(
-                            str(p.get("url") or ""),
-                            str(p.get("title") or ""),
-                            f"{p.get('date') or ''} {p.get('time') or '00:00'}",
-                        )
-                        for p in years_posts[post_year]
-                    ]
-                    report = build_year_epub(
-                        base_dir, args.username, post_year, expected_ids)
-                    epub_year_reports.append(report)
-                    if report["status"] != "SUCCESS":
-                        book_failed = True
+            stats.record_result(result, enabled_formats)
+            if _post_fully_archived(result):
+                success_count += 1
+                stats.fully_archived += 1
             else:
-                for post_year in sorted(years_posts):
-                    book_path = epub_book_path(
-                        base_dir, args.username, post_year)
-                    if book_path.exists():
-                        epub_year_reports.append({
-                            "year": post_year, "status": "SUCCESS",
-                            "chapters": len(years_posts[post_year]),
-                            "images_embedded": 0,
-                            "images_unavailable": 0,
-                            "path": book_path, "error": None,
-                        })
-                    else:
-                        logger.error(
-                            f"Read-only check: EPUB book missing: {book_path}")
-                        book_failed = True
-                        epub_year_reports.append({
-                            "year": post_year, "status": "FAILED",
-                            "chapters": 0, "images_embedded": 0,
-                            "images_unavailable": 0, "path": None,
-                            "error": f"book file missing: {book_path}",
-                        })
+                failed_count += 1
+                stats.partially_archived += 1
+
+            pbar.update(1)
+            # Periodic saves: EPUB sources live in the yearly
+            # SQLite stores (durable per post), so serializing
+            # the checkpoint after every post is wasted work. A
+            # crash loses at most CHECKPOINT_SAVE_EVERY - 1
+            # done-list updates; those posts redo idempotently.
+            if not args.read_only and idx % CHECKPOINT_SAVE_EVERY == 0:
+                save_checkpoint(base_dir, checkpoint)
+
+            # Rate limiting (skipped when nothing was fetched:
+            # every requested format was already reused)
+            all_reused = isinstance(result, dict) and bool(result) and all(
+                v == "reused" for k, v in result.items()
+                if k in FormatStats.FORMATS
+            )
+            if idx < total and not all_reused:
+                await asyncio.sleep(DEFAULT_RATE_LIMIT)
+
+    # Final save so a completed run persists all progress
+    # (read-only runs never modify the checkpoint).
+    if not args.read_only:
+        save_checkpoint(base_dir, checkpoint)
+
+    if browser is not None:
+        await browser.close()
+        browser = None
+
+    # Yearly EPUB stage (normal mode): locally retry pending
+    # images first, then build each requested year's book from
+    # its SQLite store. A failed year build fails the run but
+    # never counts as per-post failures (stats stay per-post).
+    # Read-only mode: verify each year's book file exists.
+    epub_year_reports = []
+    book_failed = False
+    if args.epub:
+        years_posts: dict[int, list[dict]] = {}
+        for post_info in checkpoint.get("posts") or []:
+            try:
+                post_year = int(str(post_info.get("date") or "")[:4])
+            except (TypeError, ValueError):
+                continue
+            if not (args.start_year <= post_year <= args.end_year):
+                continue
+            years_posts.setdefault(post_year, []).append(post_info)
+
+        if not args.read_only:
+            retry_counts = await retry_pending_epub_images(
+                base_dir, checkpoint)
+            if retry_counts["retried"]:
+                logger.info(
+                    "EPUB image retry pass: "
+                    f"{retry_counts['recovered']} recovered, "
+                    f"{retry_counts['still_failed']} still failed "
+                    f"(of {retry_counts['retried']} retried)"
+                )
+            # Aggregate image counters for the summary.
+            totals = {"downloaded": 0, "unavailable": 0,
+                      "retryable_failed": 0}
+            for post_year in sorted(years_posts):
+                try:
+                    with YearEpubStore(base_dir, post_year,
+                                       create=False) as store:
+                        counters = store.image_counters()
+                except sqlite3.Error:
+                    counters = {"downloaded": 0, "unavailable": 0,
+                                "retryable_failed": 0}
+                for key in totals:
+                    totals[key] += counters.get(key, 0)
+            stats.epub_image_stats = totals
+
+            for post_year in sorted(years_posts):
+                expected_ids = [
+                    epub_entry_id(
+                        str(p.get("url") or ""),
+                        str(p.get("title") or ""),
+                        f"{p.get('date') or ''} {p.get('time') or '00:00'}",
+                    )
+                    for p in years_posts[post_year]
+                ]
+                report = build_year_epub(
+                    base_dir, args.username, post_year, expected_ids)
+                epub_year_reports.append(report)
+                if report["status"] != "SUCCESS":
+                    book_failed = True
+        else:
+            for post_year in sorted(years_posts):
+                book_path = epub_book_path(
+                    base_dir, args.username, post_year)
+                # Expected chapters = the year's stored DB posts;
+                # existence alone is not enough (2.2): the book
+                # must structurally validate with every chapter.
+                try:
+                    with YearEpubStore(base_dir, post_year,
+                                       create=False) as store:
+                        if store.missing:
+                            stored_ids = []
+                            db_missing = True
+                        else:
+                            stored_ids = [p["id"]
+                                          for p in store.list_posts()]
+                            db_missing = False
+                except sqlite3.Error:
+                    stored_ids = []
+                    db_missing = True
+                if db_missing:
+                    valid, reason = False, "year database missing"
+                else:
+                    valid, reason = _validate_epub_book(
+                        book_path, stored_ids)
+                if valid:
+                    epub_year_reports.append({
+                        "year": post_year, "status": "SUCCESS",
+                        "chapters": len(stored_ids),
+                        "images_embedded": 0,
+                        "images_unavailable": 0,
+                        "path": book_path, "error": None,
+                    })
+                else:
+                    logger.error(
+                        f"Read-only check: EPUB book invalid for "
+                        f"{post_year}: {reason} ({book_path})")
+                    book_failed = True
+                    epub_year_reports.append({
+                        "year": post_year, "status": "FAILED",
+                        "chapters": 0, "images_embedded": 0,
+                        "images_unavailable": 0, "path": None,
+                        "error": f"{reason}: {book_path}",
+                    })
 
 
     # Final summary (per-format statistics, §5)

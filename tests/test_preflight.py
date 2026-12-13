@@ -21,12 +21,14 @@ def _complete_cp(tmp_path, monkeypatch):
     cp["pdfa_done"] = [URL]
     cp["md_done"] = [URL]
     cp["warc_done"] = [URL]
-    _write(tmp_path / "pdf" / "2020" / f"{BASE}.pdf")
-    _write(tmp_path / "pdfa" / "2020" / f"{BASE}.pdf")
+    _write(tmp_path / "pdf" / "2020" / f"{BASE}.pdf", b"%PDF-1.4 fake")
+    _write(tmp_path / "pdfa" / "2020" / f"{BASE}.pdf", b"%PDF-1.4 fake")
     _write(tmp_path / "md" / "2020" / f"{BASE}.md", b"# hi")
     (tmp_path / "md" / "2020" / BASE / "images").mkdir(
         parents=True, exist_ok=True)
-    _write(tmp_path / "warc" / "2020" / f"{BASE}.warc")
+    lj_archiver.write_warc(tmp_path / "warc" / "2020" / f"{BASE}.warc",
+                           URL, "<html><body>x</body></html>",
+                           "2020-01-01T10:00:00Z")
     return cp
 
 

@@ -101,7 +101,7 @@ async def _embed_stub(soup, md_post_dir, date_str, write_files=True):
 def _good_converter(pdf_path, pdfa_dir):
     pdfa_dir.mkdir(parents=True, exist_ok=True)
     out = pdfa_dir / pdf_path.name
-    out.write_bytes(b"%PDF/A-fake")
+    out.write_bytes(b"%PDF-1.4 fake-pdfa")
     return out
 
 
@@ -216,9 +216,13 @@ def _create_all_files(tmp_path):
     pdfa = tmp_path / "pdfa" / "2020" / f"{BASE}.pdf"
     md = tmp_path / "md" / "2020" / f"{BASE}.md"
     warc = tmp_path / "warc" / "2020" / f"{BASE}.warc"
-    for p in (pdf, pdfa, md, warc):
+    for p in (pdf, pdfa):
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_bytes(b"fake")
+        p.write_bytes(b"%PDF-1.4 fake")
+    md.parent.mkdir(parents=True, exist_ok=True)
+    md.write_bytes(b"fake")
+    lj_archiver.write_warc(warc, URL, "<html><body>x</body></html>",
+                           "2020-01-01T10:00:00Z")
     (tmp_path / "md" / "2020" / BASE / "images").mkdir(parents=True, exist_ok=True)
 
 
@@ -584,6 +588,10 @@ def test_id_less_colliding_posts_write_distinct_n_files(tmp_path, monkeypatch):
     assert len(list(tmp_path.rglob("*.pdf"))) == 2
 
 
+def _assert_warc_ok(path):
+    assert lj_archiver._warc_file_present(path)
+
+
 def _create_legacy_files(tmp_path):
     pdf = tmp_path / "pdf" / "2020" / f"{LEGACY_BASE}.pdf"
     warc = tmp_path / "warc" / "2020" / f"{LEGACY_BASE}.warc"
@@ -591,8 +599,8 @@ def _create_legacy_files(tmp_path):
     img = tmp_path / "md" / "2020" / LEGACY_BASE / "images" / "pic.jpg"
     for p in (pdf, warc, md, img):
         p.parent.mkdir(parents=True, exist_ok=True)
-    pdf.write_bytes(b"old-pdf")
-    warc.write_bytes(b"old-warc")
+    pdf.write_bytes(b"%PDF-old")
+    lj_archiver.write_warc(warc, URL, "<html><body>x</body></html>", "2020-01-01T10:00:00Z")
     md.write_text(f"![x](./{LEGACY_BASE}/images/pic.jpg)\n", encoding="utf-8")
     img.write_bytes(b"img")
 
@@ -621,8 +629,8 @@ def test_legacy_files_are_renamed_not_regenerated(tmp_path, monkeypatch):
     assert calls["n"] == 0
     new_pdf = tmp_path / "pdf" / "2020" / f"{BASE}.pdf"
     new_md = tmp_path / "md" / "2020" / f"{BASE}.md"
-    assert new_pdf.read_bytes() == b"old-pdf"
-    assert (tmp_path / "warc" / "2020" / f"{BASE}.warc").read_bytes() == b"old-warc"
+    assert new_pdf.read_bytes() == b"%PDF-old"
+    _assert_warc_ok(tmp_path / "warc" / "2020" / f"{BASE}.warc")
     assert not (tmp_path / "pdf" / "2020" / f"{LEGACY_BASE}.pdf").exists()
     assert not (tmp_path / "md" / "2020" / f"{LEGACY_BASE}.md").exists()
     content = new_md.read_text(encoding="utf-8")
@@ -656,7 +664,7 @@ def test_past_collision_second_post_regenerates(tmp_path, monkeypatch):
               "date": "2020-01-01", "time": "10:00", "title": "T"}
     legacy_pdf = tmp_path / "pdf" / "2020" / f"{LEGACY_BASE}.pdf"
     legacy_pdf.parent.mkdir(parents=True, exist_ok=True)
-    legacy_pdf.write_bytes(b"shared-old")
+    legacy_pdf.write_bytes(b"%PDF-shared")
     cp = lj_archiver._empty_checkpoint()
     cp["posts"] = [dict(info_a), dict(info_b)]
     cp["pdf_done"] = [info_a["url"], info_b["url"]]
@@ -666,7 +674,7 @@ def test_past_collision_second_post_regenerates(tmp_path, monkeypatch):
     assert ctx_a.pages == []  # renamed, not regenerated
     base_a = lj_archiver.post_filename_base(
         info_a["url"], "2020-01-01", "10:00", "T", posts=cp["posts"])
-    assert (tmp_path / "pdf" / "2020" / f"{base_a}.pdf").read_bytes() == b"shared-old"
+    assert (tmp_path / "pdf" / "2020" / f"{base_a}.pdf").read_bytes() == b"%PDF-shared"
 
     ctx_b = FakeContext()
     assert _fully(run_archive(ctx_b, cp, tmp_path, info_b, pdf=True))
@@ -677,7 +685,7 @@ def test_new_file_wins_over_legacy_when_both_exist(tmp_path, monkeypatch):
     monkeypatch.setattr(lj_archiver, "embed_images_and_save", _embed_stub)
     new_pdf = tmp_path / "pdf" / "2020" / f"{BASE}.pdf"
     legacy_pdf = tmp_path / "pdf" / "2020" / f"{LEGACY_BASE}.pdf"
-    for p, data in ((new_pdf, b"new"), (legacy_pdf, b"legacy")):
+    for p, data in ((new_pdf, b"%PDF-new"), (legacy_pdf, b"%PDF-legacy")):
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes(data)
     cp = lj_archiver._empty_checkpoint()
@@ -686,8 +694,8 @@ def test_new_file_wins_over_legacy_when_both_exist(tmp_path, monkeypatch):
 
     assert _fully(run_archive(ctx, cp, tmp_path, pdf=True))
     assert ctx.pages == []
-    assert new_pdf.read_bytes() == b"new"
-    assert legacy_pdf.read_bytes() == b"legacy"  # left untouched
+    assert new_pdf.read_bytes() == b"%PDF-new"
+    assert legacy_pdf.read_bytes() == b"%PDF-legacy"  # left untouched
 
 
 # --- Task 3: structured per-format outcomes --------------------------------
