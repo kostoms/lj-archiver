@@ -139,7 +139,8 @@ def test_retry_pending_images_recovers(tmp_path, monkeypatch):
     cp["posts"] = [{"url": URL, "date": "2020-01-01", "time": "10:00",
                     "title": "T"}]
     counts = asyncio.run(lj_archiver.retry_pending_epub_images(tmp_path, cp))
-    assert counts == {"retried": 1, "recovered": 1, "still_failed": 0}
+    assert counts == {"retried": 1, "recovered": 1, "still_failed": 0,
+                      "recovered_years": {2020}}
 
     with lj_archiver.YearEpubStore(tmp_path, 2020, create=False) as store:
         post = store.get_post(pid)

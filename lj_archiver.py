@@ -1066,6 +1066,34 @@ EPUB_DB_FILENAME = "index.sqlite3"
 EPUB_SCHEMA_VERSION = "2"
 EPUB_SUPPORTED_SCHEMA_VERSIONS = frozenset({"1", "2"})
 
+# Pending-revision image rows (H1): a pending capture carries its
+# own image records beside pending_html so promotion swaps
+# post_images atomically with the html instead of pairing new html
+# with the old revision's images. Created by _YEAR_SCHEMA on every
+# create=True open (new and existing DBs alike); schema_version
+# stays '2'. Column names mirror the spec (error/attempts); actual
+# post_images uses last_error/attempt_count, mapped at promotion.
+_PENDING_POST_IMAGES_DDL = """
+CREATE TABLE IF NOT EXISTS pending_post_images (
+    post_id TEXT NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+    fingerprint TEXT,
+    ordinal INTEGER NOT NULL,
+    source_url TEXT NOT NULL,
+    image_sha256 TEXT,
+    relative_path TEXT,
+    mime_type TEXT,
+    local_name TEXT,
+    alt_text TEXT,
+    status TEXT NOT NULL,
+    error TEXT,
+    attempts INTEGER DEFAULT 0,
+    kind TEXT,
+    next_retry_at TEXT,
+    consumers TEXT,
+    PRIMARY KEY (post_id, ordinal)
+);
+"""
+
 _YEAR_SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
@@ -1114,6 +1142,7 @@ CREATE TABLE IF NOT EXISTS post_images (
     PRIMARY KEY (post_id, ordinal)
 );
 """
+_YEAR_SCHEMA += _PENDING_POST_IMAGES_DDL
 
 # Schema v2 additions (Ruling 4), applied to v1 DBs via ALTER TABLE
 # when opened with create=True. comment_count was reserved here for
@@ -1622,6 +1651,8 @@ class YearEpubStore:
                 if name not in existing:
                     self._conn.execute(
                         f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+        # Pending-revision images table (H1) for pre-existing venues.
+        self._conn.execute(_PENDING_POST_IMAGES_DDL)
         self._conn.execute(
             "INSERT INTO meta(key, value) VALUES ('schema_version', ?)"
             " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -1670,17 +1701,135 @@ class YearEpubStore:
     # it. EPUB builds read only the main html, so a pending revision
     # is invisible until promoted.
 
+    def _pending_images_table_exists(self) -> bool:
+        if self._conn is None:
+            return False
+        try:
+            row = self._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table'"
+                " AND name = 'pending_post_images'").fetchone()
+        except sqlite3.Error:
+            return False
+        return row is not None
+
+    def _prepare_pending_image_rows(self, images, fingerprint):
+        """Normalize pending image records (same shape upsert_post
+        accepts); downloaded bytes go to the SHA store first, exactly
+        as upsert_post does, so pending rows reference durable
+        sha/relative_path/mime. Pre-resolved records (sha256 /
+        image_sha256 keys, no data) are accepted as-is."""
+        rows = []
+        for rec in images or []:
+            row = {
+                "post_id": None,  # filled by caller
+                "fingerprint": fingerprint,
+                "ordinal": int(rec.get("ordinal") or 0),
+                "source_url": rec.get("source_url") or "",
+                "image_sha256": (rec.get("image_sha256")
+                                 or rec.get("sha256")),
+                "relative_path": rec.get("relative_path"),
+                "mime_type": rec.get("mime_type"),
+                "local_name": rec.get("local_name") or "",
+                "alt_text": rec.get("alt_text") or "",
+                "status": rec.get("status") or "unavailable",
+                "error": rec.get("error") or rec.get("last_error") or "",
+                "attempts": int(rec.get("attempts")
+                                or rec.get("attempt_count") or 0),
+                "kind": rec.get("kind"),
+                "next_retry_at": rec.get("next_retry_at"),
+                "consumers": rec.get("consumers") or "epub,md",
+                "size_bytes": rec.get("size_bytes"),
+            }
+            if row["status"] == "downloaded" \
+                    and rec.get("data") is not None:
+                info = self.store_image_bytes(
+                    rec["data"], row["local_name"], row["source_url"])
+                row["image_sha256"] = info["sha256"]
+                row["relative_path"] = info["relative_path"]
+                row["mime_type"] = info["mime_type"]
+                row["size_bytes"] = info["size_bytes"]
+            elif row["image_sha256"] and not row["relative_path"] \
+                    and self._conn is not None:
+                try:
+                    existing = self._conn.execute(
+                        "SELECT relative_path, mime_type FROM images"
+                        " WHERE sha256 = ?",
+                        (row["image_sha256"],)).fetchone()
+                except sqlite3.Error:
+                    existing = None
+                if existing is not None:
+                    row["relative_path"] = existing["relative_path"]
+                    row["mime_type"] = existing["mime_type"]
+            rows.append(row)
+        return rows
+
+    def _insert_pending_image_rows(self, conn, post_id, rows):
+        """Replace pending_post_images for one post (in the caller's
+        transaction): images-table rows first (FK), then pending rows."""
+        conn.execute(
+            "DELETE FROM pending_post_images WHERE post_id = ?",
+            (post_id,))
+        for row in rows:
+            if row["image_sha256"] and row["relative_path"] \
+                    and row["mime_type"]:
+                size = row.get("size_bytes")
+                if size is None:
+                    media = self.media_dir / Path(
+                        row["relative_path"]).name
+                    try:
+                        size = media.stat().st_size
+                    except OSError:
+                        size = 0
+                conn.execute(
+                    "INSERT OR IGNORE INTO images"
+                    " (sha256, relative_path, mime_type, size_bytes)"
+                    " VALUES (?, ?, ?, ?)",
+                    (row["image_sha256"], row["relative_path"],
+                     row["mime_type"], int(size)))
+            conn.execute(
+                "INSERT INTO pending_post_images"
+                " (post_id, fingerprint, ordinal, source_url,"
+                " image_sha256, relative_path, mime_type, local_name,"
+                " alt_text, status, error, attempts, kind,"
+                " next_retry_at, consumers)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (post_id, row["fingerprint"], row["ordinal"],
+                 row["source_url"], row["image_sha256"],
+                 row["relative_path"], row["mime_type"],
+                 row["local_name"], row["alt_text"], row["status"],
+                 row["error"] or None, row["attempts"], row["kind"],
+                 row["next_retry_at"], row["consumers"]))
+
     def upsert_pending_revision(self, post_id, html, fingerprint,
-                                captured_at, comments_status=None) -> bool:
+                                captured_at, comments_status=None,
+                                images=None) -> bool:
         """Store a pending revision; True if a row matched.
 
         The posts row must already exist (callers upsert the main
         revision first when needed, following upsert_post patterns).
         ``comments_status`` is the pending capture's own status,
         carried in pending_comments_status until promotion.
+
+        ``images``, when given (not None), replaces this post's
+        pending_post_images rows in the same transaction as the
+        pending_* update, and downloaded srcs in ``html`` are
+        rewritten to their content-addressed names (as upsert_post
+        does for the main revision). ``images=None`` leaves any
+        pending image rows untouched (legacy callers).
         """
         if self._conn is None:
             return False
+        rows = None
+        if images is not None:
+            rows = self._prepare_pending_image_rows(images, fingerprint)
+            for row in rows:
+                if row["image_sha256"] and row["local_name"] \
+                        and row["relative_path"]:
+                    stored = row["relative_path"].split("/", 1)[-1]
+                    html = html.replace(
+                        f"./images/{row['local_name']}",
+                        f"./images/{stored}")
+        has_table = self._pending_images_table_exists()
         try:
             with self._conn:
                 cur = self._conn.execute(
@@ -1690,6 +1839,10 @@ class YearEpubStore:
                     " WHERE id = ?",
                     (html, fingerprint, captured_at, comments_status,
                      post_id))
+                if rows is not None and has_table \
+                        and cur.rowcount > 0:
+                    self._insert_pending_image_rows(
+                        self._conn, post_id, rows)
         except sqlite3.Error:
             # DB predates pending_comments_status (read-only open of
             # an old DB): fall back to the original pending columns.
@@ -1701,6 +1854,10 @@ class YearEpubStore:
                         " pending_captured_at = ?"
                         " WHERE id = ?",
                         (html, fingerprint, captured_at, post_id))
+                    if rows is not None and has_table \
+                            and cur.rowcount > 0:
+                        self._insert_pending_image_rows(
+                            self._conn, post_id, rows)
             except sqlite3.Error:
                 return False
         return cur.rowcount > 0
@@ -1738,13 +1895,64 @@ class YearEpubStore:
                 "comments_status": row[status_idx]
                 if status_idx is not None else None}
 
+    def _swap_pending_images(self, conn, post_id) -> None:
+        """Swap post_images to the pending capture's own rows, in the
+        caller's transaction. No pending rows (legacy pending stored
+        before pending image rows existed, or images=None at store
+        time) keeps the existing main rows, per pinned behavior."""
+        if not self._pending_images_table_exists():
+            return
+        rows = conn.execute(
+            "SELECT image_sha256, relative_path, mime_type"
+            " FROM pending_post_images WHERE post_id = ?"
+            " AND image_sha256 IS NOT NULL", (post_id,)).fetchall()
+        count = conn.execute(
+            "SELECT COUNT(*) FROM pending_post_images"
+            " WHERE post_id = ?", (post_id,)).fetchone()[0]
+        if not count:
+            return
+        for sha, rel, mime in rows:
+            if rel and mime:
+                media = self.media_dir / Path(rel).name
+                try:
+                    size = media.stat().st_size
+                except OSError:
+                    size = 0
+                conn.execute(
+                    "INSERT OR IGNORE INTO images"
+                    " (sha256, relative_path, mime_type, size_bytes)"
+                    " VALUES (?, ?, ?, ?)", (sha, rel, mime, size))
+        conn.execute(
+            "DELETE FROM post_images WHERE post_id = ?", (post_id,))
+        # pending error/attempts map to post_images last_error /
+        # attempt_count; relative_path/mime_type/local_name live in
+        # the images join / are pending-only bookkeeping.
+        conn.execute(
+            "INSERT INTO post_images"
+            " (post_id, ordinal, source_url, image_sha256, status,"
+            " attempt_count, last_error, alt_text, consumers,"
+            " next_retry_at, kind)"
+            " SELECT post_id, ordinal, source_url, image_sha256,"
+            " status, COALESCE(attempts, 0), error, alt_text,"
+            " COALESCE(consumers, 'epub,md'), next_retry_at, kind"
+            " FROM pending_post_images WHERE post_id = ?",
+            (post_id,))
+        conn.execute(
+            "DELETE FROM pending_post_images WHERE post_id = ?",
+            (post_id,))
+
     def promote_pending_revision(self, post_id, checked_at=None) -> bool:
         """Promote the pending revision to the main columns.
 
         Main html/fingerprint/captured_at become the pending values
-        (content_sha256 recomputed from the pending html) and the
-        pending columns are cleared. ``checked_at``, when given,
-        also sets last_checked_at. True if a pending row matched."""
+        (content_sha256 recomputed from the pending html), the
+        pending columns are cleared, and — when the pending capture
+        carried its own image rows (H1) — post_images is swapped to
+        them in the same transaction, so new html never pairs with
+        the old revision's images. Legacy pending revisions without
+        image rows keep the existing post_images. ``checked_at``,
+        when given, also sets last_checked_at. True if a pending
+        row matched."""
         if self._conn is None:
             return False
         pending = self.get_pending_revision(post_id)
@@ -1752,6 +1960,7 @@ class YearEpubStore:
             return False
         sha = hashlib.sha256(
             (pending["html"] or "").encode("utf-8")).hexdigest()
+        has_table = self._pending_images_table_exists()
         try:
             with self._conn:
                 cur = self._conn.execute(
@@ -1767,6 +1976,8 @@ class YearEpubStore:
                      pending["captured_at"] or _utc_now_iso(),
                      pending.get("comments_status"),
                      checked_at, post_id))
+                if has_table and cur.rowcount > 0:
+                    self._swap_pending_images(self._conn, post_id)
         except sqlite3.Error:
             # DB predates the comments_status columns: promote the
             # revision fields only, leaving any main status alone.
@@ -1783,6 +1994,8 @@ class YearEpubStore:
                         (pending["html"], pending["fingerprint"], sha,
                          pending["captured_at"] or _utc_now_iso(),
                          checked_at, post_id))
+                    if has_table and cur.rowcount > 0:
+                        self._swap_pending_images(self._conn, post_id)
             except sqlite3.Error:
                 return False
         return cur.rowcount > 0
@@ -1791,6 +2004,7 @@ class YearEpubStore:
         """Drop the pending revision without touching the main one."""
         if self._conn is None:
             return False
+        has_table = self._pending_images_table_exists()
         try:
             with self._conn:
                 cur = self._conn.execute(
@@ -1799,6 +2013,10 @@ class YearEpubStore:
                     " pending_captured_at = NULL,"
                     " pending_comments_status = NULL WHERE id = ?",
                     (post_id,))
+                if has_table:
+                    self._conn.execute(
+                        "DELETE FROM pending_post_images"
+                        " WHERE post_id = ?", (post_id,))
         except sqlite3.Error:
             try:
                 with self._conn:
@@ -1807,6 +2025,10 @@ class YearEpubStore:
                         " pending_fingerprint = NULL,"
                         " pending_captured_at = NULL WHERE id = ?",
                         (post_id,))
+                    if has_table:
+                        self._conn.execute(
+                            "DELETE FROM pending_post_images"
+                            " WHERE post_id = ?", (post_id,))
             except sqlite3.Error:
                 return False
         return cur.rowcount > 0
@@ -2375,9 +2597,13 @@ async def retry_pending_epub_images(base_dir, checkpoint) -> dict:
     No browser involved: downloads use the same HTTP retry policy
     as embed_images_and_save; media is stored and verified before
     the DB row flips to "downloaded". Returns
-    {"retried", "recovered", "still_failed"} counts.
+    {"retried", "recovered", "still_failed", "recovered_years"}
+    counts, where recovered_years is the set of years in which at
+    least one image was actually recovered (H1/8.2#1: only those
+    years need their EPUB book rebuilt).
     """
-    counts = {"retried": 0, "recovered": 0, "still_failed": 0}
+    counts = {"retried": 0, "recovered": 0, "still_failed": 0,
+              "recovered_years": set()}
     by_year: dict[int, list[dict]] = {}
     for post in checkpoint.get("posts") or []:
         if not isinstance(post, dict):
@@ -2442,6 +2668,7 @@ async def retry_pending_epub_images(base_dir, checkpoint) -> dict:
                         store.rewrite_post_image_src(
                             post_id, src, info["relative_path"])
                         counts["recovered"] += 1
+                        counts["recovered_years"].add(year)
                     else:
                         kind, nxt = _image_kind_and_retry(
                             outcome["status"], outcome["error"], attempts)
@@ -5817,6 +6044,16 @@ async def archive_post(
                 if "epub" in requested:
                     created_this_run.add("epub")
             except Exception as e:
+                # H1/8.2#3: an EPUB source-store failure this run is a
+                # format error, not a silent log line — it must gate
+                # pending promotion below and park the capture as
+                # pending instead of dropping it.
+                if epub:
+                    format_errors.setdefault(
+                        "epub", (str(e), e, None))
+                elif md:
+                    format_errors.setdefault(
+                        "md", (str(e), e, None))
                 logger.error(f"Could not store refreshed source: {e}")
 
         # Refresh-changed partial failure (G2): the new capture is
@@ -5849,10 +6086,14 @@ async def archive_post(
                             "comments_status": comments_status,
                         }, image_records,
                             comments_status=comments_status)
+                    # H1/8.1: the pending revision carries the SAME
+                    # structured image records as the main upsert, so
+                    # promotion never pairs new html with old images.
                     store.upsert_pending_revision(
                         _pid_epub, _combined, capture_fingerprint,
                         _utc_now_iso(),
-                        comments_status=comments_status)
+                        comments_status=comments_status,
+                        images=image_records)
                 pending_revision = {
                     "html": _combined,
                     "fingerprint": capture_fingerprint,
@@ -5860,6 +6101,9 @@ async def archive_post(
                     "captured_at": None}
                 pending_fp = capture_fingerprint
             except Exception as e:
+                if epub:
+                    format_errors.setdefault(
+                        "epub", (str(e), e, None))
                 logger.error(f"Could not store pending revision: {e}")
 
         # Pending disposition for the other flows: a capture equal
@@ -5868,8 +6112,15 @@ async def archive_post(
         # main upsert above); a newer capture supersedes it. A
         # failed generation keeps the pending revision for recovery.
         if pending_revision is not None:
+            # H1/8.2#3: never promote (or clear) a pending revision
+            # when EPUB generation recorded an error this run, even
+            # if every other format is complete for it. EPUB
+            # completeness-for-pending is otherwise satisfied by the
+            # pending storage itself (circularity kept); the gate is
+            # on this-run errors only. Disabled EPUB: unchanged.
+            _epub_error = bool(epub and "epub" in format_errors)
             _pid_epub = epub_entry_id(url, stored_title, epub_date)
-            if source_upserted and (
+            if source_upserted and not _epub_error and (
                     capture_fingerprint != pending_fp
                     or not format_errors):
                 try:
@@ -5885,6 +6136,7 @@ async def archive_post(
                 pending_fp = None
             elif not source_upserted and capture_fingerprint \
                     and capture_fingerprint == pending_fp \
+                    and not _epub_error \
                     and not format_errors:
                 _promoted = False
                 _old_fp = None
@@ -6363,18 +6615,17 @@ async def _run_recovery(args, base_dir, checkpoint):
                     if strict and post_still_eligible:
                         stopped = True
                 continue
-            probe = None
-            try:
-                probe = YearEpubStore(base_dir, year, create=False)
-            except Exception as e:
-                logger.error(f"Recovery: year {year} DB unreadable: {e}")
-                year_failed = True
-                eligible_still_failed = True
-                if strict:
-                    stopped = True
-                continue
-            if probe.missing:
-                probe.close()
+            # H1/8.2#2: single open. Existence was checked above
+            # (epub_db_path(...).exists() gate), so open once with
+            # create=True. A corrupt/unreadable DB raises here
+            # (sqlite3.DatabaseError on the schema script) and the
+            # year reports failed exactly as the old probe path did:
+            # create=False marked it missing, create=True raises —
+            # both land in year_failed/eligible_still_failed below.
+            # A zero-byte file was "missing" to the probe (no meta
+            # table) but create=True would mint a fresh DB; keep it
+            # failed to preserve that behavior exactly.
+            if epub_db_path(base_dir, year).stat().st_size == 0:
                 logger.error(
                     f"Recovery: year {year} has no readable database; "
                     "skipping year")
@@ -6383,7 +6634,6 @@ async def _run_recovery(args, base_dir, checkpoint):
                 if strict:
                     stopped = True
                 continue
-            probe.close()
             try:
                 store = YearEpubStore(base_dir, year, create=True)
             except Exception as e:
@@ -6724,6 +6974,15 @@ async def _run_recovery(args, base_dir, checkpoint):
                                 result = {}
                             if isinstance(result, dict) \
                                     and result.get("epub") == "created":
+                                epub_affected = True
+                            # H1/8.2#1: archive_post marks source
+                            # changes in checkpoint even when its
+                            # epub outcome is "reused"; union those
+                            # years so the book is never stale.
+                            # Conservative: marking affected is safe,
+                            # missing a rebuild is the bug.
+                            if year in (checkpoint.get(
+                                    "_epub_changed_years") or set()):
                                 epub_affected = True
                             live = (checkpoint.get("post_failures") or {}
                                     ).get(identity) or {}
@@ -7406,11 +7665,10 @@ async def run(args):
 
             epub_changed_years = set(
                 checkpoint.get("_epub_changed_years") or set())
-            if retry_counts.get("recovered"):
-                # Local image recovery changed stored media; the
-                # per-year breakdown is not tracked, so rebuild
-                # every book conservatively.
-                epub_changed_years |= set(years_posts)
+            # H1/8.2#1: only years where an image was actually
+            # recovered changed stored media; rebuild only those.
+            epub_changed_years |= set(
+                retry_counts.get("recovered_years") or set())
             for post_year in sorted(years_posts):
                 expected_ids = [
                     epub_entry_id(
