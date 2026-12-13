@@ -1611,59 +1611,59 @@ async def run(args):
         )
         return 1
 
-    # Main progress bar
-    with tqdm(total=0, desc="Initializing", unit="post") as pbar:
-        async with async_playwright() as pw:
-            browser = await pw.chromium.launch(headless=args.headless)
-            context = await browser.new_context(
-                viewport={'width': 1920, 'height': 1080},
-                user_agent='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
-            )
-            page = await context.new_page()
-            
-            # Login
-            pbar.set_description("Logging in")
-            login_success = await login(page, args.username, args.password)
-            if not login_success:
-                logger.error("Login failed. Exiting.")
-                await browser.close()
-                return 1
-            
-            # Collect posts if not done yet or checkpoint is for another range
-            if not checkpoint.get("posts") or not checkpoint_matches(
+    async with async_playwright() as pw:
+        browser = await pw.chromium.launch(headless=args.headless)
+        context = await browser.new_context(
+            viewport={'width': 1920, 'height': 1080},
+            user_agent='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
+        )
+        page = await context.new_page()
+
+        # Login (no progress bar for this short stage)
+        login_success = await login(page, args.username, args.password)
+        if not login_success:
+            logger.error("Login failed. Exiting.")
+            await browser.close()
+            return 1
+
+        # Collect posts if not done yet or checkpoint is for another range.
+        # The collecting bar is local to this stage; collect_posts keeps
+        # its own month-scanning bar internally.
+        if not checkpoint.get("posts") or not checkpoint_matches(
+            checkpoint, args.username, args.start_year, args.end_year
+        ):
+            # Refresh meta but keep per-post progress (done-lists;
+            # epub_data only for the same username) across
+            # username/range changes and upgrades from legacy
+            # checkpoints without meta.
+            checkpoint = refresh_checkpoint_meta(
                 checkpoint, args.username, args.start_year, args.end_year
-            ):
-                # Refresh meta but keep per-post progress (done-lists;
-                # epub_data only for the same username) across
-                # username/range changes and upgrades from legacy
-                # checkpoints without meta.
-                checkpoint = refresh_checkpoint_meta(
-                    checkpoint, args.username, args.start_year, args.end_year
-                )
-                try:
+            )
+            try:
+                with tqdm(total=0, desc="Collecting posts",
+                          unit="post") as collect_pbar:
                     checkpoint["posts"] = await collect_posts(
                         page, args.username,
-                        args.start_year, args.end_year, pbar,
+                        args.start_year, args.end_year, collect_pbar,
                     )
-                except RuntimeError as e:
-                    # Incomplete collection: do not persist a partial
-                    # post list as if it were complete.
-                    logger.error(f"Post collection failed: {e}")
-                    await browser.close()
-                    return 1
-                save_checkpoint(base_dir, checkpoint)
-            
-            await page.close()
-            
-            # Process posts
-            total = len(checkpoint["posts"])
-            pbar.reset(total=total)
-            pbar.set_description("Archiving posts")
-            
-            success_count = 0
-            failed_count = 0
-            epub_path = base_dir / f"{args.username}_lj_archive.epub"
+            except RuntimeError as e:
+                # Incomplete collection: do not persist a partial
+                # post list as if it were complete.
+                logger.error(f"Post collection failed: {e}")
+                await browser.close()
+                return 1
+            save_checkpoint(base_dir, checkpoint)
 
+        await page.close()
+
+        # Process posts with a dedicated bar, closed before EPUB building.
+        total = len(checkpoint["posts"])
+        success_count = 0
+        failed_count = 0
+        epub_path = base_dir / f"{args.username}_lj_archive.epub"
+
+        with tqdm(total=total, desc="Archiving posts",
+                  unit="post") as pbar:
             for idx, post_info in enumerate(checkpoint["posts"], 1):
                 success = await archive_post(
                     context, post_info, base_dir, checkpoint,
@@ -1671,12 +1671,12 @@ async def run(args):
                     pdfa=args.pdfa, read_only=args.read_only, pbar=pbar,
                     epub_path=epub_path
                 )
-                
+
                 if success:
                     success_count += 1
                 else:
                     failed_count += 1
-                
+
                 pbar.update(1)
                 # Periodic saves: EPUB entry files are durable per
                 # post and refs are tiny, so checkpoint serialization
@@ -1690,94 +1690,94 @@ async def run(args):
                 if idx < total:
                     await asyncio.sleep(DEFAULT_RATE_LIMIT)
 
-            # Final save so a completed run persists all progress.
-            save_checkpoint(base_dir, checkpoint)
+        # Final save so a completed run persists all progress.
+        save_checkpoint(base_dir, checkpoint)
 
-            # With no posts, archive_post never runs: still verify the
-            # EPUB book file itself in read-only mode.
-            if args.read_only and args.epub and total == 0 and not epub_path.exists():
-                logger.error(f"Read-only check: EPUB file missing: {epub_path}")
-                failed_count += 1
+        # With no posts, archive_post never runs: still verify the
+        # EPUB book file itself in read-only mode.
+        if args.read_only and args.epub and total == 0 and not epub_path.exists():
+            logger.error(f"Read-only check: EPUB file missing: {epub_path}")
+            failed_count += 1
 
-            await browser.close()
+        await browser.close()
 
-            # Create EPUB if requested, restricted to the requested
-            # year range (same-user range changes retain epub_data in
-            # the checkpoint, which may hold out-of-range entries).
-            if args.epub and not args.read_only:
-                if not checkpoint.get("epub_data"):
-                    # No entries at all: a book left over from a
-                    # previous run must not remain and look current.
-                    if epub_path.exists():
+        # Create EPUB if requested, restricted to the requested
+        # year range (same-user range changes retain epub_data in
+        # the checkpoint, which may hold out-of-range entries).
+        # This stage owns its progress (build_year_epub tasks/tests
+        # show per-year bars); the processing bar above is closed.
+        if args.epub and not args.read_only:
+            if not checkpoint.get("epub_data"):
+                # No entries at all: a book left over from a
+                # previous run must not remain and look current.
+                if epub_path.exists():
+                    logger.error(
+                        "EPUB data is empty; removing stale "
+                        f"EPUB file: {epub_path}"
+                    )
+                    epub_path.unlink(missing_ok=True)
+                    failed_count += 1
+            else:
+                # Refs carry url/title/date, so range filtering
+                # needs no file I/O; only in-range entries load.
+                epub_refs = [
+                    e for e in checkpoint["epub_data"]
+                    if _entry_in_range(
+                        e, args.start_year, args.end_year
+                    )
+                ]
+                excluded = (
+                    len(checkpoint["epub_data"]) - len(epub_refs)
+                )
+                if excluded:
+                    logger.warning(
+                        f"Excluded {excluded} EPUB entries outside "
+                        f"{args.start_year}-{args.end_year}"
+                    )
+                epub_entries = []
+                for ref in epub_refs:
+                    if isinstance(ref, dict) and "html" in ref:
+                        # Inline legacy entry kept by a failed
+                        # migration; usable as-is.
+                        epub_entries.append(ref)
+                        continue
+                    entry = load_epub_entry(base_dir, ref)
+                    if entry is None:
                         logger.error(
-                            "EPUB data is empty; removing stale "
-                            f"EPUB file: {epub_path}"
+                            "EPUB entry file missing/corrupt for "
+                            f"{ref.get('url') or ref.get('id')}; "
+                            "skipping it in the book"
                         )
-                        epub_path.unlink(missing_ok=True)
+                        failed_count += 1
+                        continue
+                    epub_entries.append(entry)
+                if not epub_entries:
+                    # A book from a previous run must not remain
+                    # and look like the book for this empty range.
+                    logger.error(
+                        "No EPUB entries in the requested year "
+                        f"range; removing stale EPUB: {epub_path}"
+                    )
+                    epub_path.unlink(missing_ok=True)
+                    if not epub_refs:
                         failed_count += 1
                 else:
-                    # Refs carry url/title/date, so range filtering
-                    # needs no file I/O; only in-range entries load.
-                    epub_refs = [
-                        e for e in checkpoint["epub_data"]
-                        if _entry_in_range(
-                            e, args.start_year, args.end_year
-                        )
-                    ]
-                    excluded = (
-                        len(checkpoint["epub_data"]) - len(epub_refs)
-                    )
-                    if excluded:
-                        logger.warning(
-                            f"Excluded {excluded} EPUB entries outside "
-                            f"{args.start_year}-{args.end_year}"
-                        )
-                    epub_entries = []
-                    for ref in epub_refs:
-                        if isinstance(ref, dict) and "html" in ref:
-                            # Inline legacy entry kept by a failed
-                            # migration; usable as-is.
-                            epub_entries.append(ref)
-                            continue
-                        entry = load_epub_entry(base_dir, ref)
-                        if entry is None:
-                            logger.error(
-                                "EPUB entry file missing/corrupt for "
-                                f"{ref.get('url') or ref.get('id')}; "
-                                "skipping it in the book"
-                            )
-                            failed_count += 1
-                            continue
-                        epub_entries.append(entry)
-                    if not epub_entries:
-                        # A book from a previous run must not remain
-                        # and look like the book for this empty range.
-                        logger.error(
-                            "No EPUB entries in the requested year "
-                            f"range; removing stale EPUB: {epub_path}"
-                        )
-                        epub_path.unlink(missing_ok=True)
-                        if not epub_refs:
-                            failed_count += 1
-                    else:
-                        pbar.set_description("Creating EPUB")
-                        if not create_epub(
-                            epub_entries, args.username, epub_path
-                        ):
-                            logger.error("EPUB creation failed")
-                            failed_count += 1
-        
-        # Final summary
-        pbar.close()
-        logger.info("=" * 60)
-        logger.info("Archiving completed")
-        logger.info(f"Total posts: {total}")
-        logger.info(f"Successful: {success_count}")
-        logger.info(f"Failed: {failed_count}")
-        logger.info(f"Archive location: {base_dir}")
-        logger.info("=" * 60)
-        
-        return 0 if failed_count == 0 else 1
+                    if not create_epub(
+                        epub_entries, args.username, epub_path
+                    ):
+                        logger.error("EPUB creation failed")
+                        failed_count += 1
+
+    # Final summary
+    logger.info("=" * 60)
+    logger.info("Archiving completed")
+    logger.info(f"Total posts: {total}")
+    logger.info(f"Successful: {success_count}")
+    logger.info(f"Failed: {failed_count}")
+    logger.info(f"Archive location: {base_dir}")
+    logger.info("=" * 60)
+
+    return 0 if failed_count == 0 else 1
 
 # -------------------- CLI --------------------
 def build_parser() -> argparse.ArgumentParser:

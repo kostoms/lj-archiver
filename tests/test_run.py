@@ -378,6 +378,89 @@ def test_run_allows_username_format_variant(tmp_path, monkeypatch):
     assert calls == [post["url"]]
 
 
+class _RecordingBar:
+    instances = []
+
+    def __init__(self, total=None, desc=None, **kwargs):
+        self.total = total
+        self.desc = desc
+        self.closed = False
+        self.updates = 0
+        self.description = desc
+        _RecordingBar.instances.append(self)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+    def set_description(self, desc, refresh=True):
+        self.description = desc
+
+    def update(self, n=1):
+        self.updates += n
+
+    def reset(self, total=None):
+        self.total = total
+
+    def close(self):
+        self.closed = True
+
+    def set_postfix_str(self, *a, **k):
+        pass
+
+    @staticmethod
+    def write(msg, file=None, **kwargs):
+        pass
+
+
+def test_run_processing_bar_closed_before_epub(tmp_path, monkeypatch):
+    _RecordingBar.instances = []
+    monkeypatch.setattr(lj_archiver, "tqdm", _RecordingBar)
+    _setup(tmp_path, monkeypatch, True)
+    closed_at_epub = {}
+
+    def fake_create(data, user, path):
+        closed_at_epub["all_closed"] = all(
+            b.closed for b in _RecordingBar.instances
+        )
+        return True
+
+    monkeypatch.setattr(lj_archiver, "create_epub", fake_create)
+    assert asyncio.run(lj_archiver.run(_make_args(tmp_path))) == 0
+    assert closed_at_epub["all_closed"] is True
+    processing = [b for b in _RecordingBar.instances
+                  if b.desc == "Archiving posts"]
+    assert len(processing) == 1
+
+
+def test_run_collect_bar_is_separate_and_closed(tmp_path, monkeypatch):
+    _RecordingBar.instances = []
+    monkeypatch.setattr(lj_archiver, "tqdm", _RecordingBar)
+    monkeypatch.setattr(lj_archiver, "async_playwright",
+                        _fake_async_playwright)
+    monkeypatch.setattr(lj_archiver, "login", _fake_login)
+    monkeypatch.setattr(lj_archiver, "create_epub",
+                        lambda data, user, path: True)
+    monkeypatch.setattr(lj_archiver, "DEFAULT_RATE_LIMIT", 0)
+    seen = {}
+
+    async def fake_collect(page, username, start_year, end_year, pbar):
+        seen["collect_pbar"] = pbar
+        seen["collect_closed_during"] = pbar.closed
+        return []
+
+    monkeypatch.setattr(lj_archiver, "collect_posts", fake_collect)
+    assert asyncio.run(lj_archiver.run(_make_args(tmp_path))) == 0
+    assert seen["collect_closed_during"] is False
+    assert seen["collect_pbar"].closed is True
+    processing = [b for b in _RecordingBar.instances
+                  if b.desc == "Archiving posts"]
+    assert processing and processing[0] is not seen["collect_pbar"]
+
+
 def test_run_legacy_checkpoint_without_meta_adopts_username(tmp_path, monkeypatch):
     monkeypatch.setattr(lj_archiver, "async_playwright", _fake_async_playwright)
     monkeypatch.setattr(lj_archiver, "login", _fake_login)
