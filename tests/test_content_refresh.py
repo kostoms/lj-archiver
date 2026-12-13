@@ -483,3 +483,84 @@ def test_refresh_changed_post_marks_epub_year_for_rebuild(
     monkeypatch.setattr(lj_archiver, "build_year_epub", counting_build)
     assert _run(tmp_path, [post], refresh_posts_days=90) == 0
     assert built == [year]
+
+
+# -- M3a: stale disabled formats + M5: failed due month ------------------------
+
+def _add_pdf_done(tmp_path, url):
+    cp_path = tmp_path / lj_archiver.CHECKPOINT_FILE
+    saved = json.loads(cp_path.read_text(encoding="utf-8"))
+    saved["pdf_done"] = [url]
+    cp_path.write_text(json.dumps(saved), encoding="utf-8")
+
+
+def test_refresh_changed_disabled_pdf_reports_stale_not_requested(
+        tmp_path, monkeypatch):
+    post = _post(111, RECENT_DATE, "StalePdf")
+    state = {"spec": {post["url"]: {"html": _entry_html("EDITED")}},
+             "pages": []}
+    paths = _seed_complete(tmp_path, post, [post],
+                           _capture_fp(post, _entry_html("hello")))
+    _setup_run(tmp_path, monkeypatch, [post], state)
+    _add_pdf_done(tmp_path, post["url"])
+
+    code = _run(tmp_path, [post], refresh_posts_days=90,
+                pdf=False, md=True, epub=False)
+    assert code == 0
+    assert "EDITED" in paths["post_md_path"].read_text(
+        encoding="utf-8")
+    assert "Stale (not requested): 1 posts" in _log_text(tmp_path)
+
+
+def test_refresh_unchanged_disabled_pdf_no_stale_line(
+        tmp_path, monkeypatch):
+    post = _post(112, RECENT_DATE, "SamePdf")
+    state = {"spec": {post["url"]: {"html": _entry_html("hello")}},
+             "pages": []}
+    _seed_complete(tmp_path, post, [post],
+                   _capture_fp(post, _entry_html("hello")))
+    _setup_run(tmp_path, monkeypatch, [post], state)
+    _add_pdf_done(tmp_path, post["url"])
+
+    code = _run(tmp_path, [post], refresh_posts_days=90,
+                pdf=False, md=True, epub=False)
+    assert code == 0
+    assert "Stale (not requested)" not in _log_text(tmp_path)
+
+
+def test_run_failed_due_month_exit1_despite_posts_ok(
+        tmp_path, monkeypatch):
+    post = _post(113, TODAY.replace(day=1), "MonthFail")
+    month_key = f"{TODAY.year}-{TODAY.month:02d}"
+    cal_url = f"https://livejournal.com/alice/{month_key.replace('-', '/')}/"
+    state = {"spec": {cal_url: {"status": 500}}, "pages": []}
+    _seed_complete(tmp_path, post, [post],
+                   _capture_fp(post, _entry_html("hello")))
+    cp = lj_archiver._empty_checkpoint()
+    cp["meta"] = {"username": "alice"}
+    cp["posts"] = [dict(post)]
+    for month in range(1, TODAY.month):
+        lj_archiver.merge_month_posts(
+            cp, f"{TODAY.year}-{month:02d}", [], SENTINEL_CHECKED)
+    ident = lj_archiver.post_identity_key(post)
+    cp["months"][month_key] = {
+        "known_posts": {ident: {**post, "post_id": ident}},
+        "last_success": None, "last_attempt": None}
+    (tmp_path / lj_archiver.CHECKPOINT_FILE).write_text(
+        json.dumps(cp), encoding="utf-8")
+    monkeypatch.setattr(
+        lj_archiver, "async_playwright", lambda: _AsyncCM(state))
+    monkeypatch.setattr(lj_archiver, "login", _fake_login)
+    monkeypatch.setattr(lj_archiver, "build_year_epub",
+                        lambda *a, **k: {
+                            "year": TODAY.year, "status": "SUCCESS",
+                            "chapters": 1, "images_embedded": 0,
+                            "images_unavailable": 0, "path": None,
+                            "error": None})
+    monkeypatch.setattr(lj_archiver, "DEFAULT_RATE_LIMIT", 0)
+    monkeypatch.setattr(lj_archiver, "RETRY_DELAY", 0)
+
+    assert _run(tmp_path, [post], refresh_months=0) == 1
+    text = _log_text(tmp_path)
+    assert f"Months failed: 1 ({month_key})" in text
+    assert "Fully archived: 1" in text

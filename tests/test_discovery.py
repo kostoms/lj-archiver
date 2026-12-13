@@ -1,5 +1,6 @@
 """F1b: fault-tolerant month-ledger discovery (collect_due_months)."""
 import asyncio
+import json
 from datetime import date
 
 import lj_archiver
@@ -209,3 +210,19 @@ def test_t8_backdated_post_found_only_with_rescan(
     assert any("/2024/03/" in u for u in page2.goto_calls)
     assert len(posts2) == 1
     assert posts2[0]["date"] == "2024-03-15"
+
+
+def test_collect_due_months_records_failed_months_private_key(
+        tmp_path, monkeypatch):
+    monkeypatch.setattr(lj_archiver, "RETRY_DELAY", 0)
+    cp = _empty_checkpoint()
+    page = RoutingPage({}, status_by_month={(2024, 1): 500})
+    asyncio.run(collect_due_months(
+        page, BASE, cp, tmp_path, USER, 2024, 2024,
+        today=TODAY, refresh_months=0, rescan="2024"))
+    assert cp["_failed_months"] == ["2024-01"]
+    # The private key is stripped on save like other "_" keys.
+    saved = json.loads(
+        (tmp_path / lj_archiver.CHECKPOINT_FILE).read_text(
+            encoding="utf-8"))
+    assert "_failed_months" not in saved

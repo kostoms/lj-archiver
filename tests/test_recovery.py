@@ -649,3 +649,96 @@ def test_recovery_cli_flags_defaults_env_and_help(monkeypatch):
     help_text = lj_archiver.build_parser().format_help()
     for name in ("LJ_RETRY_FAILED_ONLY", "LJ_RETRY_PERMANENT", "LJ_STRICT"):
         assert name in help_text
+
+
+# ------------------------------------------------- blocked failures (M1)
+
+def test_recovery_blocked_pdf_gated_by_retry_permanent(
+        tmp_path, monkeypatch):
+    holder = _install_browser(monkeypatch, _Holder())
+    info = _post("https://alice.livejournal.com/2024/10/01/1.html",
+                 "2024-10-01")
+    _seed_db(tmp_path, 2024, info, "<p>stored html</p>")
+    _seed_checkpoint(tmp_path, [info],
+                     [(info, "pdf", "HTTP 403 Forbidden", "blocked")])
+    _build_stub(monkeypatch, [])
+
+    code = asyncio.run(lj_archiver.run(_make_args(tmp_path)))
+    assert code == 0
+    assert list((tmp_path / "pdf" / "2024").glob("*.pdf")) == []
+    assert holder.all_gotos() == []
+    text = _run_log_text(tmp_path)
+    assert "Posts still failed: 1" in text
+    assert "kind=blocked" in text
+    assert _saved_checkpoint(tmp_path)["post_failures"] != {}
+
+    code = asyncio.run(lj_archiver.run(
+        _make_args(tmp_path, retry_permanent=True)))
+    assert code == 0
+    pdfs = list((tmp_path / "pdf" / "2024").glob("*.pdf"))
+    assert len(pdfs) == 1
+    assert pdfs[0].read_bytes().startswith(b"%PDF-")
+    assert _saved_checkpoint(tmp_path)["post_failures"] == {}
+
+
+def test_recovery_blocked_image_gated_by_retry_permanent(
+        tmp_path, monkeypatch):
+    _install_browser(monkeypatch, _Holder())
+    info = _post("https://alice.livejournal.com/2024/11/01/1.html",
+                 "2024-11-01")
+    src = "https://example.com/blocked.jpg"
+    pid = _seed_db(
+        tmp_path, 2024, info,
+        f'<p>hi <img src="{src}"></p>',
+        images=[_img_rec(1, src, status="unavailable", data=None,
+                         error="HTTP 403 Forbidden", attempts=1,
+                         kind="blocked", consumers="epub")])
+    _seed_checkpoint(tmp_path, [info])
+    with lj_archiver.YearEpubStore(
+            tmp_path, 2024, create=False) as store:
+        assert store.pending_image_retries() == []
+        pending = store.pending_image_retries(include_permanent=True)
+    assert [r["ordinal"] for r in pending] == [1]
+
+    calls = []
+    _fetch_stub(monkeypatch, calls)
+    built = []
+    _build_stub(monkeypatch, built)
+    code = asyncio.run(lj_archiver.run(_make_args(tmp_path)))
+    assert code == 0
+    assert calls == []
+    text = _run_log_text(tmp_path)
+    assert "Posts still failed: 1" in text
+    assert "EPUB images still failed: 1" in text
+    assert "kind=blocked" in text
+
+    code = asyncio.run(lj_archiver.run(
+        _make_args(tmp_path, retry_permanent=True)))
+    assert code == 0
+    assert calls == [src]
+    assert built == [2024]
+    with lj_archiver.YearEpubStore(
+            tmp_path, 2024, create=False) as store:
+        row = store.get_post(pid)["images"][0]
+    assert row["status"] == "downloaded"
+
+
+def test_recovery_summary_says_successful_outputs_untouched(
+        tmp_path, monkeypatch):
+    _install_browser(monkeypatch, _Holder())
+    info = _post("https://alice.livejournal.com/2024/12/01/1.html",
+                 "2024-12-01")
+    _seed_db(
+        tmp_path, 2024, info,
+        '<p>x <img src="https://example.com/a.jpg"></p>',
+        images=[_img_rec(1, "https://example.com/a.jpg",
+                         status="retryable_failed", data=None,
+                         error="HTTP 503", attempts=3, kind="transient",
+                         consumers="epub")])
+    _seed_checkpoint(tmp_path, [info])
+    _fetch_stub(monkeypatch, [])
+    _build_stub(monkeypatch, [])
+    assert asyncio.run(lj_archiver.run(_make_args(tmp_path))) == 0
+    text = _run_log_text(tmp_path)
+    assert "Calendar pages fetched: 0" in text
+    assert "Successful outputs untouched: yes" in text

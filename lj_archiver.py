@@ -1376,9 +1376,8 @@ def _image_row_due(row, include_permanent, now_dt) -> bool:
     """Due-for-retry predicate for one post_images row dict."""
     kind = row.get("kind")
     status = row.get("status")
-    if kind == "blocked":
-        return False
-    if kind == "permanent" or (kind is None and status == "unavailable"):
+    if kind in ("permanent", "blocked") or (
+            kind is None and status == "unavailable"):
         return bool(include_permanent)
     next_retry_at = row.get("next_retry_at")
     if not next_retry_at:
@@ -1827,8 +1826,8 @@ class YearEpubStore:
         (legacy rows with kind NULL and status 'retryable_failed'
         count as transient), and next_retry_at is reached or None.
         Permanent rows (kind 'permanent', or legacy 'unavailable'
-        rows) are included only with include_permanent=True; blocked
-        rows are never included.
+        rows) and blocked rows are included only with
+        include_permanent=True.
         """
         if self._conn is None:
             return []
@@ -3948,7 +3947,11 @@ async def collect_due_months(
     (no ``last_success``). ``checkpoint_path`` may be the archive
     directory or the checkpoint file path itself. Returns the known
     posts in range (legacy list fallback when the ledger is empty).
+    Failed month keys for this call are also recorded in the
+    private ``checkpoint['_failed_months']`` list (stripped on
+    save) so run() can surface them in its summary/exit code.
     """
+    checkpoint["_failed_months"] = []
     effective_today = today or datetime.date.today()
     due = month_keys_due(
         checkpoint, start_year, end_year, effective_today,
@@ -3974,6 +3977,9 @@ async def collect_due_months(
                     checkpoint, mk, observed, _utc_now_iso())
             except Exception as e:
                 record_month_failure(checkpoint, mk, str(e), _utc_now_iso())
+                failed = checkpoint.setdefault("_failed_months", [])
+                if mk not in failed:
+                    failed.append(mk)
                 logger.error(
                     f"Failed to collect month {mk} "
                     f"after {MAX_RETRIES} attempts: {e}")
@@ -4431,6 +4437,50 @@ def assess_post_outputs(base_dir, post_info, checkpoint, *, pdf, md, epub,
                 manifest, "warc",
                 (paths["warc_path"], paths["legacy_warc_path"])))
     return result
+
+
+def _had_disabled_format_output(base_dir, post_info, checkpoint,
+                                disabled) -> bool:
+    """True if a disabled format already has output for this post:
+    a manifest entry, a done-list entry, or a complete on-disk
+    artifact (which would now hold stale content after a refresh
+    change). Snapshot before archive_post runs."""
+    if not disabled:
+        return False
+    identity = post_identity_key(post_info)
+    url = str(post_info.get("url") or "")
+    artifacts = checkpoint.get("artifacts") \
+        if isinstance(checkpoint, dict) else None
+    manifest = artifacts.get(identity) \
+        if isinstance(artifacts, dict) else None
+    if isinstance(manifest, dict) and any(
+            isinstance(manifest.get(fmt), dict) for fmt in disabled):
+        return True
+    done_keys = {"pdf": "pdf_done", "pdfa": "pdfa_done",
+                 "md": "md_done", "warc": "warc_done",
+                 "epub": "epub_data"}
+    for fmt in disabled:
+        key = done_keys.get(fmt)
+        if not key:
+            continue
+        for entry in checkpoint.get(key) or []:
+            entry_url = entry.get("url") \
+                if isinstance(entry, dict) else entry
+            entry_url = str(entry_url or "")
+            if entry_url and url and (
+                    entry_url == url
+                    or normalize_url(entry_url) == normalize_url(url)):
+                return True
+    try:
+        assessed = assess_post_outputs(
+            base_dir, post_info, checkpoint,
+            pdf="pdf" in disabled, md="md" in disabled,
+            epub="epub" in disabled, warc="warc" in disabled,
+            pdfa="pdfa" in disabled,
+            manifest=manifest if isinstance(manifest, dict) else None)
+    except Exception:
+        return False
+    return any(assessed.values())
 
 
 class _GotoStatusError(RuntimeError):
@@ -5385,9 +5435,7 @@ class _RecoveryBrowser:
 
 
 def _format_eligible(kind, fmt_rec, retry_permanent) -> bool:
-    if kind == "blocked":
-        return False
-    if kind == "permanent":
+    if kind in ("permanent", "blocked"):
         return bool(retry_permanent)
     return failure_retry_due(fmt_rec)
 
@@ -5615,7 +5663,8 @@ async def _run_recovery(args, base_dir, checkpoint):
                                 _still(identity, f"{furl} format="
                                        f"{fmt_key} kind={now_kind}")
                                 if now_kind in ("transient", "suspect") \
-                                        or (now_kind == "permanent"
+                                        or (now_kind in ("permanent",
+                                                         "blocked")
                                             and retry_permanent):
                                     eligible_still_failed = True
                                     post_still_eligible = True
@@ -5813,7 +5862,8 @@ async def _run_recovery(args, base_dir, checkpoint):
                                 _still(identity, f"{url} format={fmt_key}"
                                        f" kind={now_kind}")
                                 if now_kind in ("transient", "suspect") \
-                                        or (now_kind == "permanent"
+                                        or (now_kind in ("permanent",
+                                                         "blocked")
                                             and retry_permanent):
                                     eligible_still_failed = True
                                     post_still_eligible = True
@@ -5854,7 +5904,8 @@ async def _run_recovery(args, base_dir, checkpoint):
                         == "unavailable" and not retry_permanent
                     src = row.get("source_url") or ""
                     if is_permanent and not retry_permanent \
-                            or source_gone or kind == "blocked":
+                            or source_gone or (
+                                kind == "blocked" and not retry_permanent):
                         eff_kind = "permanent" if is_permanent \
                             or source_gone else str(kind)
                         if "epub" in consumers:
@@ -5924,7 +5975,8 @@ async def _run_recovery(args, base_dir, checkpoint):
                         _still(identity, f"{url} image"
                                f" ordinal={row['ordinal']} kind={kind2}")
                         if kind2 in ("transient", "suspect") or (
-                                kind2 == "permanent" and retry_permanent):
+                                kind2 in ("permanent", "blocked")
+                                and retry_permanent):
                             eligible_still_failed = True
                             if strict:
                                 stopped = True
@@ -5962,6 +6014,7 @@ async def _run_recovery(args, base_dir, checkpoint):
     rebuilt_text = ", ".join(str(y) for y in books_rebuilt) or "none"
     logger.info(f"  Books rebuilt: {rebuilt_text}")
     logger.info("  Calendar pages fetched: 0")
+    logger.info("  Successful outputs untouched: yes")
     for detail in still_detail:
         logger.info(f"  Still failed: {detail}")
     if stopped:
@@ -6099,6 +6152,8 @@ async def run(args):
     refresh_checked = refresh_unchanged = refresh_changed = 0
     refresh_failed = refresh_unavailable = 0
     strict_abort = False
+    failed_months = []
+    stale_not_requested_posts = set()
 
     # Legacy EPUB migration (normal mode only): move checkpoint
     # refs/inline entries into the yearly SQLite stores before the
@@ -6198,6 +6253,7 @@ async def run(args):
                 logger.error(f"Post collection failed: {e}")
                 await browser.close()
                 return 1
+            failed_months = list(checkpoint.get("_failed_months") or [])
             checkpoint["posts"] = posts
 
             await page.close()
@@ -6233,6 +6289,12 @@ async def run(args):
                         <= refresh_posts_days)
             if is_refresh_candidate:
                 refresh_checked += 1
+            stale_disabled_before = False
+            if is_refresh_candidate:
+                stale_disabled_before = _had_disabled_format_output(
+                    base_dir, post_info, checkpoint,
+                    [f for f in FormatStats.FORMATS
+                     if f not in enabled_formats])
             result = await archive_post(
                 context, post_info, base_dir, checkpoint,
                 pdf=args.pdf, md=args.md, epub=args.epub, warc=args.warc,
@@ -6260,6 +6322,9 @@ async def run(args):
                     refresh_unchanged += 1
                 elif refresh_outcome == "changed":
                     refresh_changed += 1
+                    if stale_disabled_before:
+                        stale_not_requested_posts.add(
+                            post_identity_key(post_info))
                     if not _post_fully_archived(result):
                         refresh_failed += 1
                         refresh_post_failed = True
@@ -6480,10 +6545,19 @@ async def run(args):
             f"unchanged={refresh_unchanged} changed={refresh_changed} "
             f"failed={refresh_failed} "
             f"source_unavailable={refresh_unavailable}")
+    if failed_months:
+        logger.info(
+            f"Months failed: {len(failed_months)} "
+            f"({', '.join(failed_months)})")
+    if stale_not_requested_posts:
+        logger.info(
+            f"Stale (not requested): "
+            f"{len(stale_not_requested_posts)} posts")
     logger.info("=" * 60)
 
     return 0 if (stats.exit_ok() and failed_count == 0
-                 and not book_failed and not strict_abort) else 1
+                 and not book_failed and not strict_abort
+                 and not failed_months) else 1
 
 # -------------------- CLI --------------------
 def _refresh_months_type(value) -> int:
