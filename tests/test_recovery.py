@@ -485,10 +485,12 @@ def test_recovery_md_image_rewrites_markdown(tmp_path, monkeypatch):
     assert calls == [src]
     assert built == []  # md-only image: no EPUB rebuild
     content = md_path.read_text(encoding="utf-8")
-    assert f"![My Alt](./{base}/images/2024-03-02-1.jpg)" in content
+    # H5/9.2 #4: fetched bytes are PNG (magic), so the MD copy
+    # uses the canonical stored extension .png, not the .jpg URL.
+    assert f"![My Alt](./{base}/images/2024-03-02-1.png)" in content
     assert src not in content
     assert "Hi there." in content and "Tail text." in content
-    img = tmp_path / "md" / "2024" / base / "images" / "2024-03-02-1.jpg"
+    img = tmp_path / "md" / "2024" / base / "images" / "2024-03-02-1.png"
     assert img.read_bytes() == b"\x89PNG\r\n\x1a\nRECOVERED"
     with lj_archiver.YearEpubStore(
             tmp_path, 2024, create=False) as store:

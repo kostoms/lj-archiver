@@ -848,7 +848,9 @@ async def _fetch_image(src: str) -> dict:
 async def embed_images_and_save(soup: BeautifulSoup, md_post_dir: Path,
                               date_str: str, write_files: bool = True,
                               post_url: str = "",
-                              comments_soup=None) -> tuple[int, list[dict]]:
+                              comments_soup=None,
+                              epub_enabled=None,
+                              md_enabled=None) -> tuple[int, list[dict]]:
     """Download images for a post and rewrite img srcs locally.
 
     Source candidate per <img> (see _image_candidate_url): srcset
@@ -863,7 +865,20 @@ async def embed_images_and_save(soup: BeautifulSoup, md_post_dir: Path,
         (downloaded_count, records) where each record is
         {"ordinal", "source_url", "local_name",
          "status": "downloaded"|"retryable_failed"|"unavailable",
-         "data": bytes|None, "error": str, "attempts": int}.
+         "data": bytes|None, "error": str, "attempts": int,
+         "md_status": "downloaded"|"failed"|None,
+         "epub_status": "downloaded"|"failed"|None}.
+
+    H5: exactly ONE record is built per ordinal and appended once,
+    however the attempt ends. Per-consumer status is carried
+    separately: ``epub_status`` says whether validated bytes exist
+    for the canonical EPUB store, ``md_status`` whether the MD-dir
+    copy was written (None when that consumer is not enabled for
+    this capture; defaults derive from ``write_files`` for MD and
+    enabled for EPUB). An MD copy write failure does not poison
+    the record: status stays "downloaded", md_status="failed" and
+    error="md write failed: ..." (the DB encoding consumed by
+    recovery, which recreates the MD copy from the store).
 
     Only downloaded images get their <img src> rewritten to
     ./images/<local_name>; failed images keep the original src so
@@ -894,6 +909,13 @@ async def embed_images_and_save(soup: BeautifulSoup, md_post_dir: Path,
         candidates += _image_candidates(
             comments_soup, post_url, start=offset + 1)
 
+    # Consumer enablement for per-consumer status (H5): MD follows
+    # write_files unless stated; EPUB defaults to enabled (this
+    # pipeline only runs when some image consumer needs bytes).
+    md_on = bool(write_files) if md_enabled is None else bool(
+        md_enabled and write_files)
+    epub_on = True if epub_enabled is None else bool(epub_enabled)
+
     for idx, img_tag, src in candidates:
         ext = Path(urlparse(src).path).suffix or ".jpg"
         local_name = f"{date_str}-{idx}{ext}"
@@ -903,10 +925,15 @@ async def embed_images_and_save(soup: BeautifulSoup, md_post_dir: Path,
             "error": "", "attempts": 0,
             "alt_text": img_tag.get("alt") or "",
             "kind": None, "next_retry_at": None,
+            "md_status": None, "epub_status": None,
         }
         try:
             outcome = await _fetch_image(src)
             record.update(outcome)
+            # A fetch outcome never carries per-consumer fields;
+            # restore them if a stub outcome happened to.
+            record.setdefault("md_status", None)
+            record.setdefault("epub_status", None)
             if record.get("status") == "downloaded":
                 declared = (outcome.get("declared_mime")
                             or outcome.get("mime_type"))
@@ -920,28 +947,62 @@ async def embed_images_and_save(soup: BeautifulSoup, md_post_dir: Path,
                     record["error"] = "invalid image content"
                 else:
                     record["mime_type"] = mime
-            kind, nxt = _image_kind_and_retry(
-                record["status"], record["error"], record["attempts"])
-            record["kind"] = kind
-            record["next_retry_at"] = nxt
-            records.append(record)
-            if record["status"] == "downloaded":
-                if write_files:
-                    _atomic_write_bytes(images_dir / local_name,
-                                        record["data"])
+            if record.get("status") == "downloaded" \
+                    and record.get("data") is not None:
+                # Validated bytes exist for the canonical store.
+                record["epub_status"] = "downloaded" if epub_on \
+                    else None
+                record["status"] = "downloaded"
+                record["error"] = ""
+                if md_on:
+                    try:
+                        _atomic_write_bytes(
+                            images_dir / local_name, record["data"])
+                        record["md_status"] = "downloaded"
+                    except Exception as md_exc:
+                        # Bytes are safe in the canonical store;
+                        # only the MD-dir copy failed. Record it
+                        # per-consumer and continue (no duplicate
+                        # record, no poisoned overall status).
+                        record["md_status"] = "failed"
+                        record["error"] = (
+                            f"md write failed: {md_exc}")
+                        logger.error(
+                            f"MD image write failed for {src}: "
+                            f"{md_exc}", exc_info=True)
                 img_tag['src'] = f"./images/{local_name}"
                 downloaded += 1
                 logger.debug(f"Downloaded image: {local_name}")
+            else:
+                record["epub_status"] = "failed" if epub_on else None
+                record["md_status"] = "failed" if md_on else None
+            # No remote srcset survives (H5/9.2 #3): the picked
+            # candidate is in img[src] (or, on failure, src stays
+            # remote as the visible gap, but srcset still goes).
+            _strip_img_srcset(img_tag, local_name)
         except Exception as e:
             logger.error(f"Error processing image {src}: {e}",
                          exc_info=True)
             record["error"] = str(e)
-            kind, nxt = _image_kind_and_retry(
-                record["status"], str(e), record["attempts"])
-            record["kind"] = kind
-            record["next_retry_at"] = nxt
-            records.append(record)
-            continue
+            record["data"] = None
+            record["epub_status"] = "failed" if epub_on else None
+            record["md_status"] = "failed" if md_on else None
+            try:
+                _strip_img_srcset(img_tag, local_name)
+            except Exception:
+                pass
+        kind, nxt = _image_kind_and_retry(
+            record["status"], record["error"], record["attempts"])
+        record["kind"] = kind
+        record["next_retry_at"] = nxt
+        # Overall status: downloaded whenever validated bytes exist
+        # (epub_status, or the MD consumer's bytes); the detailed
+        # retryable/unavailable otherwise. MD-write failure alone
+        # never downgrades it (see md_status/error above).
+        if record.get("epub_status") == "downloaded" \
+                or record.get("md_status") == "downloaded":
+            record["status"] = "downloaded"
+        records.append(record)
 
     return downloaded, records
 
@@ -1185,7 +1246,8 @@ CREATE TABLE IF NOT EXISTS posts (
     pending_fingerprint TEXT,
     pending_captured_at TEXT,
     comments_status TEXT,
-    pending_comments_status TEXT
+    pending_comments_status TEXT,
+    pending_images_captured INTEGER
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_posts_url
     ON posts(url) WHERE url IS NOT NULL;
@@ -1234,6 +1296,10 @@ _SCHEMA_V2_POSTS_COLUMNS = (
     # revision and promotion copies it to comments_status.
     ("comments_status", "TEXT"),
     ("pending_comments_status", "TEXT"),
+    # H5: pending capture's image state (1 = captured, incl. zero
+    # images; NULL/0 = unknown). Promotion clears on 1, preserves
+    # (legacy) on falsy. Same guarded ALTER pattern; version stays '2'.
+    ("pending_images_captured", "INTEGER"),
 )
 _SCHEMA_V2_POST_IMAGES_COLUMNS = (
     ("alt_text", "TEXT"),
@@ -1394,6 +1460,146 @@ def _image_candidate_urls(container, post_url=""):
     """Ordered resolved candidate URLs (fingerprint image list)."""
     return [src for _idx, _tag, src in _image_candidates(container,
                                                          post_url)]
+
+
+def _srcset_urls(value) -> list:
+    if isinstance(value, list):
+        value = " ".join(str(v) for v in value)
+    urls = []
+    for part in str(value or "").split(","):
+        tokens = part.split()
+        if tokens:
+            urls.append(tokens[0])
+    return urls
+
+
+def _strip_img_srcset(img_tag, local_name=None) -> None:
+    """Drop srcset (and remote/unchosen source src) from one <img>.
+
+    The picked candidate is already reflected in img[src]; keeping
+    srcset would leak the unpicked remote URLs into MD/EPUB/DB html.
+    <source src> is kept only when it is the chosen local file.
+    """
+    img_tag.attrs.pop("srcset", None)
+    parent = getattr(img_tag, "parent", None)
+    if getattr(parent, "name", None) != "picture":
+        return
+    chosen = f"./images/{local_name}" if local_name else None
+    for source in parent.find_all("source"):
+        source.attrs.pop("srcset", None)
+        src = source.get("src") or ""
+        if src and src != chosen and not src.startswith("./images/"):
+            source.attrs.pop("src", None)
+
+
+def _match_image_record(value, norm_rows):
+    """Record matching one URL-ish value, or None.
+
+    Exact source_url / relative_path / local_name basename first,
+    then a unique stem fallback (canonical ext may differ from the
+    URL/local ext for the same bytes).
+    """
+    value = str(value or "").strip()
+    if not value:
+        return None
+    norm = value[2:] if value.startswith("./") else value
+    base = Path(urlparse(value).path).name
+    for rec in norm_rows:
+        if value == rec["source_url"] or norm == rec["relative_path"] \
+                or norm == f"images/{rec['local_name']}" \
+                or (base and base == rec["local_name"]) \
+                or (base and base == rec["stored_name"]):
+            return rec
+    if base:
+        stem = base.rsplit(".", 1)[0]
+        stem_hits = [
+            rec for rec in norm_rows
+            if stem and stem in {
+                Path(rec["local_name"]).stem, rec["stored_name"].rsplit(
+                    ".", 1)[0]}]
+        if len(stem_hits) == 1:
+            return stem_hits[0]
+    return None
+
+
+def _img_candidate_values(img_tag) -> list:
+    """URL values of one <img> in candidate-priority order."""
+    values = []
+    parent = getattr(img_tag, "parent", None)
+    if getattr(parent, "name", None) == "picture":
+        for source in parent.find_all("source"):
+            values += _srcset_urls(source.get("srcset"))
+            if source.get("src"):
+                values.append(source.get("src"))
+    values += _srcset_urls(img_tag.get("srcset"))
+    for attr in ("src", "data-src", "data-original"):
+        if img_tag.get(attr):
+            values.append(img_tag.get(attr))
+    return values
+
+
+def _rewrite_stored_image_srcs(html_text, rows) -> str:
+    """DOM-rewrite stored html srcs to content-addressed names.
+
+    ``rows`` are normalized image records carrying source_url,
+    local_name and relative_path (images/<sha>.<ext>). Every
+    <img>/<source> whose src/srcset/data candidate matches a row
+    gets src=./<relative_path>; srcset is removed from all img and
+    source tags (H5/9.2: no remote srcset survives into stored
+    html). Rows without a relative_path (failed downloads) never
+    match, so their tags keep the downstream placeholder logic.
+    Returns the input unchanged when nothing matches.
+    """
+    if not html_text:
+        return html_text or ""
+    norm_rows = []
+    for row in rows or []:
+        rel = row.get("relative_path") or ""
+        if not rel:
+            continue
+        if not rel.startswith("images/"):
+            rel = f"images/{Path(rel).name}"
+        norm_rows.append({
+            "source_url": row.get("source_url") or "",
+            "local_name": Path(row.get("local_name") or "").name,
+            "relative_path": rel,
+            "stored_name": Path(rel).name,
+        })
+    if not norm_rows:
+        return html_text
+    soup = BeautifulSoup(str(html_text), "html.parser")
+    had_srcset = any(
+        t.get("srcset") for t in soup.find_all(["img", "source"]))
+    changed = False
+    for img_tag in soup.find_all("img"):
+        rec = None
+        for value in _img_candidate_values(img_tag):
+            rec = _match_image_record(value, norm_rows)
+            if rec is not None:
+                break
+        if rec is not None:
+            img_tag["src"] = f"./{rec['relative_path']}"
+            changed = True
+        _strip_img_srcset(
+            img_tag, Path(rec["local_name"]).name if rec else None)
+        if rec is not None and "srcset" in (img_tag.attrs or {}):
+            changed = True
+    for source in soup.find_all("source"):
+        src = source.get("src") or ""
+        rec = _match_image_record(src, norm_rows) if src else None
+        if rec is not None:
+            # A <source src> naming the picked image follows it.
+            if f"./{rec['relative_path']}" != src:
+                source["src"] = f"./{rec['relative_path']}"
+                changed = True
+        if "srcset" in (source.attrs or {}):
+            source.attrs.pop("srcset", None)
+            changed = True
+    if not changed and not had_srcset:
+        # Nothing matched and nothing to strip: preserve the input
+        # byte-for-byte instead of a re-serialized soup.
+        return html_text
+    return str(soup)
 
 
 def _sniff_image_ext(data: bytes) -> str | None:
@@ -1635,6 +1841,49 @@ def record_image_result(store, post_id, ordinal, **fields):
         fields.pop("relative_path", None), **fields)
 
 
+_MD_WRITE_FAILED_PREFIX = "md write failed:"
+
+
+def _consumer_status_and_error(rec):
+    """Map an embed/manual record to (row_status, row_error).
+
+    H5 split-consumer encoding (no new DB column): when validated
+    bytes exist for the canonical store the row status is
+    "downloaded" (EPUB uses the image, pending retries skip it),
+    and an MD-copy failure is encoded in the error text as
+    "md write failed: ..." with consumers still naming md, so
+    recovery can recreate the MD copy from the store with no
+    refetch and then clear the marker. Failed fetches keep their
+    detailed status (retryable_failed/unavailable) unchanged.
+    """
+    status = rec.get("status") or "unavailable"
+    error = rec.get("error") or rec.get("last_error") or ""
+    bytes_ok = status == "downloaded" \
+        or rec.get("epub_status") == "downloaded" \
+        or rec.get("md_status") == "downloaded"
+    if bytes_ok and (rec.get("data") is not None
+                     or rec.get("sha256") or rec.get("image_sha256")
+                     or status == "downloaded"):
+        status = "downloaded"
+    if status == "downloaded" and rec.get("md_status") == "failed":
+        if error and not error.startswith(_MD_WRITE_FAILED_PREFIX):
+            error = f"{_MD_WRITE_FAILED_PREFIX} {error}"
+        elif not error:
+            error = _MD_WRITE_FAILED_PREFIX
+    return status, error
+
+
+def _is_md_write_failed_row(row) -> bool:
+    """True for downloaded rows whose MD copy must be recreated
+    from the canonical store (H5 error-marker encoding)."""
+    if not isinstance(row, dict):
+        return False
+    if row.get("status") != "downloaded" or not row.get("image_sha256"):
+        return False
+    error = row.get("last_error") or row.get("error") or ""
+    return str(error).startswith(_MD_WRITE_FAILED_PREFIX)
+
+
 class YearEpubStore:
     """Per-year SQLite EPUB source store (stdlib sqlite3 only).
 
@@ -1790,6 +2039,7 @@ class YearEpubStore:
         image_sha256 keys, no data) are accepted as-is."""
         rows = []
         for rec in images or []:
+            _status, _error = _consumer_status_and_error(rec)
             row = {
                 "post_id": None,  # filled by caller
                 "fingerprint": fingerprint,
@@ -1801,8 +2051,8 @@ class YearEpubStore:
                 "mime_type": rec.get("mime_type"),
                 "local_name": rec.get("local_name") or "",
                 "alt_text": rec.get("alt_text") or "",
-                "status": rec.get("status") or "unavailable",
-                "error": rec.get("error") or rec.get("last_error") or "",
+                "status": _status,
+                "error": _error,
                 "attempts": int(rec.get("attempts")
                                 or rec.get("attempt_count") or 0),
                 "kind": rec.get("kind"),
@@ -1880,56 +2130,52 @@ class YearEpubStore:
         ``comments_status`` is the pending capture's own status,
         carried in pending_comments_status until promotion.
 
-        ``images``, when given (not None), replaces this post's
-        pending_post_images rows in the same transaction as the
-        pending_* update, and downloaded srcs in ``html`` are
-        rewritten to their content-addressed names (as upsert_post
-        does for the main revision). ``images=None`` leaves any
-        pending image rows untouched (legacy callers).
+        Image state (H5) is tri-state via pending_images_captured:
+        ``images`` a list (incl. []) means captured (1): pending
+        rows are replaced in the same transaction (zero rows =
+        confirmed zero) and downloaded srcs are DOM-rewritten to
+        content-addressed names. ``images=None`` means unknown (0):
+        stale pending rows of the superseded revision are cleared
+        (they must not pair with this html) but promotion will
+        preserve the main post_images.
         """
         if self._conn is None:
             return False
+        captured = 1 if images is not None else 0
         rows = None
         if images is not None:
             rows = self._prepare_pending_image_rows(images, fingerprint)
-            for row in rows:
-                if row["image_sha256"] and row["local_name"] \
-                        and row["relative_path"]:
-                    stored = row["relative_path"].split("/", 1)[-1]
-                    html = html.replace(
-                        f"./images/{row['local_name']}",
-                        f"./images/{stored}")
+            html = _rewrite_stored_image_srcs(html, rows)
         has_table = self._pending_images_table_exists()
+        try:
+            cols = self._table_columns("posts")
+        except sqlite3.Error:
+            cols = set()
+        sets = ["pending_html = ?", "pending_fingerprint = ?",
+                "pending_captured_at = ?"]
+        params = [html, fingerprint, captured_at]
+        if "pending_comments_status" in cols:
+            sets.append("pending_comments_status = ?")
+            params.append(comments_status)
+        if "pending_images_captured" in cols:
+            sets.append("pending_images_captured = ?")
+            params.append(captured)
+        params.append(post_id)
         try:
             with self._conn:
                 cur = self._conn.execute(
-                    "UPDATE posts SET pending_html = ?,"
-                    " pending_fingerprint = ?, pending_captured_at = ?,"
-                    " pending_comments_status = ?"
-                    " WHERE id = ?",
-                    (html, fingerprint, captured_at, comments_status,
-                     post_id))
-                if rows is not None and has_table \
-                        and cur.rowcount > 0:
-                    self._insert_pending_image_rows(
-                        self._conn, post_id, rows)
-        except sqlite3.Error:
-            # DB predates pending_comments_status (read-only open of
-            # an old DB): fall back to the original pending columns.
-            try:
-                with self._conn:
-                    cur = self._conn.execute(
-                        "UPDATE posts SET pending_html = ?,"
-                        " pending_fingerprint = ?,"
-                        " pending_captured_at = ?"
-                        " WHERE id = ?",
-                        (html, fingerprint, captured_at, post_id))
-                    if rows is not None and has_table \
-                            and cur.rowcount > 0:
+                    f"UPDATE posts SET {', '.join(sets)} WHERE id = ?",
+                    params)
+                if has_table and cur.rowcount > 0:
+                    if rows is not None:
                         self._insert_pending_image_rows(
                             self._conn, post_id, rows)
-            except sqlite3.Error:
-                return False
+                    else:
+                        self._conn.execute(
+                            "DELETE FROM pending_post_images"
+                            " WHERE post_id = ?", (post_id,))
+        except sqlite3.Error:
+            return False
         return cur.rowcount > 0
 
     def get_pending_revision(self, post_id) -> dict | None:
@@ -1943,44 +2189,60 @@ class YearEpubStore:
         if self._conn is None:
             return None
         try:
-            row = self._conn.execute(
-                "SELECT pending_html, pending_fingerprint,"
-                " pending_captured_at, pending_comments_status"
-                " FROM posts WHERE id = ?",
-                (post_id,)).fetchone()
-            status_idx = 3
+            cols = self._table_columns("posts")
         except sqlite3.Error:
-            try:
-                row = self._conn.execute(
-                    "SELECT pending_html, pending_fingerprint,"
-                    " pending_captured_at FROM posts WHERE id = ?",
-                    (post_id,)).fetchone()
-            except sqlite3.Error:
-                return None
-            status_idx = None
+            cols = set()
+        select_cols = ["pending_html", "pending_fingerprint",
+                       "pending_captured_at"]
+        if "pending_comments_status" in cols:
+            select_cols.append("pending_comments_status")
+        if "pending_images_captured" in cols:
+            select_cols.append("pending_images_captured")
+        try:
+            row = self._conn.execute(
+                f"SELECT {', '.join(select_cols)} FROM posts"
+                " WHERE id = ?", (post_id,)).fetchone()
+        except sqlite3.Error:
+            return None
         if row is None or not row[1]:
             return None
+        values = dict(row) if isinstance(row, sqlite3.Row) else {}
+        # Dict shape is a pinned contract (no images_captured key);
+        # promote reads that column directly before clearing it.
         return {"html": row[0], "fingerprint": row[1],
                 "captured_at": row[2],
-                "comments_status": row[status_idx]
-                if status_idx is not None else None}
+                "comments_status": values.get("pending_comments_status")}
 
-    def _swap_pending_images(self, conn, post_id) -> None:
+    def _swap_pending_images(self, conn, post_id,
+                             captured=_UNSET_SENTINEL) -> None:
         """Swap post_images to the pending capture's own rows, in the
-        caller's transaction. No pending rows (legacy pending stored
-        before pending image rows existed, or images=None at store
-        time) keeps the existing main rows, per pinned behavior."""
+        caller's transaction (H5 tri-state).
+
+        pending_images_captured truthy (list incl. [] was stored):
+        DELETE main rows and INSERT from pending rows — zero
+        pending rows therefore CLEARS main images. Falsy/NULL
+        (unknown, legacy, or a DB predating the column): preserve
+        main rows untouched. Either way pending rows are consumed.
+        """
         if not self._pending_images_table_exists():
+            return
+        if captured is _UNSET_SENTINEL:
+            try:
+                captured_row = conn.execute(
+                    "SELECT pending_images_captured FROM posts"
+                    " WHERE id = ?", (post_id,)).fetchone()
+                captured = captured_row[0] if captured_row else None
+            except sqlite3.Error:
+                captured = None
+        if not captured:
+            conn.execute(
+                "DELETE FROM pending_post_images WHERE post_id = ?",
+                (post_id,))
             return
         rows = conn.execute(
             "SELECT image_sha256, relative_path, mime_type"
             " FROM pending_post_images WHERE post_id = ?"
             " AND image_sha256 IS NOT NULL", (post_id,)).fetchall()
-        count = conn.execute(
-            "SELECT COUNT(*) FROM pending_post_images"
-            " WHERE post_id = ?", (post_id,)).fetchone()[0]
-        if not count:
-            return
         for sha, rel, mime in rows:
             if rel and mime:
                 media = self.media_dir / Path(rel).name
@@ -2031,43 +2293,45 @@ class YearEpubStore:
         sha = hashlib.sha256(
             (pending["html"] or "").encode("utf-8")).hexdigest()
         has_table = self._pending_images_table_exists()
+        # Read the captured flag BEFORE clearing it below: the
+        # swap decision must use the pending capture's own state.
+        try:
+            _cap_row = self._conn.execute(
+                "SELECT pending_images_captured FROM posts"
+                " WHERE id = ?", (post_id,)).fetchone()
+            captured_flag = _cap_row[0] if _cap_row else None
+        except sqlite3.Error:
+            captured_flag = None
+        try:
+            cols = self._table_columns("posts")
+        except sqlite3.Error:
+            cols = set()
+        sets = ["html = ?", "fingerprint = ?", "content_sha256 = ?",
+                "captured_at = ?", "pending_html = NULL",
+                "pending_fingerprint = NULL",
+                "pending_captured_at = NULL"]
+        params = [pending["html"], pending["fingerprint"], sha,
+                  pending["captured_at"] or _utc_now_iso()]
+        if "comments_status" in cols:
+            sets.append("comments_status = COALESCE(?, comments_status)")
+            params.append(pending.get("comments_status"))
+        if "pending_comments_status" in cols:
+            sets.append("pending_comments_status = NULL")
+        if "pending_images_captured" in cols:
+            sets.append("pending_images_captured = NULL")
+        sets.append("last_checked_at = COALESCE(?, last_checked_at)")
+        params.append(checked_at)
+        params.append(post_id)
         try:
             with self._conn:
                 cur = self._conn.execute(
-                    "UPDATE posts SET html = ?, fingerprint = ?,"
-                    " content_sha256 = ?, captured_at = ?,"
-                    " comments_status = COALESCE(?, comments_status),"
-                    " pending_html = NULL, pending_fingerprint = NULL,"
-                    " pending_captured_at = NULL,"
-                    " pending_comments_status = NULL,"
-                    " last_checked_at = COALESCE(?, last_checked_at)"
-                    " WHERE id = ?",
-                    (pending["html"], pending["fingerprint"], sha,
-                     pending["captured_at"] or _utc_now_iso(),
-                     pending.get("comments_status"),
-                     checked_at, post_id))
+                    f"UPDATE posts SET {', '.join(sets)} WHERE id = ?",
+                    params)
                 if has_table and cur.rowcount > 0:
-                    self._swap_pending_images(self._conn, post_id)
+                    self._swap_pending_images(
+                        self._conn, post_id, captured=captured_flag)
         except sqlite3.Error:
-            # DB predates the comments_status columns: promote the
-            # revision fields only, leaving any main status alone.
-            try:
-                with self._conn:
-                    cur = self._conn.execute(
-                        "UPDATE posts SET html = ?, fingerprint = ?,"
-                        " content_sha256 = ?, captured_at = ?,"
-                        " pending_html = NULL,"
-                        " pending_fingerprint = NULL,"
-                        " pending_captured_at = NULL,"
-                        " last_checked_at = COALESCE(?, last_checked_at)"
-                        " WHERE id = ?",
-                        (pending["html"], pending["fingerprint"], sha,
-                         pending["captured_at"] or _utc_now_iso(),
-                         checked_at, post_id))
-                    if has_table and cur.rowcount > 0:
-                        self._swap_pending_images(self._conn, post_id)
-            except sqlite3.Error:
-                return False
+            return False
         return cur.rowcount > 0
 
     def clear_pending_revision(self, post_id) -> bool:
@@ -2076,31 +2340,26 @@ class YearEpubStore:
             return False
         has_table = self._pending_images_table_exists()
         try:
+            cols = self._table_columns("posts")
+        except sqlite3.Error:
+            cols = set()
+        sets = ["pending_html = NULL", "pending_fingerprint = NULL",
+                "pending_captured_at = NULL"]
+        if "pending_comments_status" in cols:
+            sets.append("pending_comments_status = NULL")
+        if "pending_images_captured" in cols:
+            sets.append("pending_images_captured = NULL")
+        try:
             with self._conn:
                 cur = self._conn.execute(
-                    "UPDATE posts SET pending_html = NULL,"
-                    " pending_fingerprint = NULL,"
-                    " pending_captured_at = NULL,"
-                    " pending_comments_status = NULL WHERE id = ?",
+                    f"UPDATE posts SET {', '.join(sets)} WHERE id = ?",
                     (post_id,))
                 if has_table:
                     self._conn.execute(
                         "DELETE FROM pending_post_images"
                         " WHERE post_id = ?", (post_id,))
         except sqlite3.Error:
-            try:
-                with self._conn:
-                    cur = self._conn.execute(
-                        "UPDATE posts SET pending_html = NULL,"
-                        " pending_fingerprint = NULL,"
-                        " pending_captured_at = NULL WHERE id = ?",
-                        (post_id,))
-                    if has_table:
-                        self._conn.execute(
-                            "DELETE FROM pending_post_images"
-                            " WHERE post_id = ?", (post_id,))
-            except sqlite3.Error:
-                return False
+            return False
         return cur.rowcount > 0
 
     def pending_revision_posts(self) -> list[dict]:
@@ -2188,7 +2447,12 @@ class YearEpubStore:
         ({"ordinal", "source_url", "local_name", "status", "data",
         "error", "attempts"}); downloaded records have their media
         stored (atomically, before the DB transaction) and their
-        html src rewritten ./images/<local> -> ./images/<sha><ext>.
+        html src DOM-rewritten to ./images/<sha><ext>.
+
+        H5 tri-state: ``image_records=None`` preserves existing
+        post_images rows untouched (metadata-only re-upsert);
+        ``[]`` confirms zero images and clears them; a list
+        replaces them (capture upserts pass explicit lists).
         """
         url = entry.get("url") or ""
         title = entry.get("title") or ""
@@ -2202,13 +2466,15 @@ class YearEpubStore:
 
         # Media first: binary files are durable before any DB row
         # references them; one shared implementation for dedup.
+        preserve_images = image_records is None
         per_record = []
-        for rec in image_records or []:
+        for rec in (image_records or []):
+            _status, _error = _consumer_status_and_error(rec)
             row = {
                 "ordinal": int(rec.get("ordinal") or 0),
                 "source_url": rec.get("source_url") or "",
-                "status": rec.get("status") or "unavailable",
-                "error": rec.get("error") or "",
+                "status": _status,
+                "error": _error,
                 "attempts": int(rec.get("attempts") or 0),
                 "sha256": None, "relative_path": None,
                 "mime_type": None, "size_bytes": None,
@@ -2218,21 +2484,24 @@ class YearEpubStore:
                 "next_retry_at": rec.get("next_retry_at"),
                 "consumers": rec.get("consumers") or "epub,md",
             }
-            if row["status"] == "downloaded" and rec.get("data") is not None:
+            if row["status"] == "downloaded" \
+                    and rec.get("data") is not None:
                 info = self.store_image_bytes(
                     rec["data"], row["local_name"], row["source_url"])
                 row.update(info)
                 row["sha256"] = info["sha256"]
+            elif row["status"] == "downloaded" and (
+                    rec.get("sha256") or rec.get("image_sha256")):
+                row["sha256"] = rec.get("sha256") \
+                    or rec.get("image_sha256")
+                row["relative_path"] = rec.get("relative_path")
+                row["mime_type"] = rec.get("mime_type")
+                row["size_bytes"] = rec.get("size_bytes")
             per_record.append(row)
 
-        # Rewrite downloaded srcs to content-addressed media names.
-        for row in per_record:
-            if row["sha256"] and row["local_name"] and row["relative_path"]:
-                stored_name = row["relative_path"].split("/", 1)[-1]
-                html_text = html_text.replace(
-                    f"./images/{row['local_name']}",
-                    f"./images/{stored_name}",
-                )
+        # DOM-rewrite downloaded srcs to content-addressed names
+        # (also strips srcset; failed rows keep placeholder logic).
+        html_text = _rewrite_stored_image_srcs(html_text, per_record)
 
         content_sha = hashlib.sha256(html_text.encode("utf-8")).hexdigest()
         conn = self._conn
@@ -2270,8 +2539,13 @@ class YearEpubStore:
                  (comments_status if comments_status is not None
                   else entry.get("comments_status"))),
             )
-            conn.execute(
-                "DELETE FROM post_images WHERE post_id = ?", (post_id,))
+            if preserve_images:
+                # Metadata-only re-upsert: existing rows untouched.
+                per_record = []
+            else:
+                conn.execute(
+                    "DELETE FROM post_images WHERE post_id = ?",
+                    (post_id,))
             for row in per_record:
                 if row["sha256"]:
                     conn.execute(
@@ -2398,6 +2672,35 @@ class YearEpubStore:
             if _image_row_due(row, include_permanent, now_dt):
                 due.append(row)
         return due
+
+    def downloaded_md_failed_rows(self, post_id=None) -> list:
+        """Downloaded rows whose MD copy failed (H5 marker).
+
+        These are NOT pending_image_retries (bytes are canonical);
+        recovery recreates their MD copies from the store with no
+        refetch. Rows carry the images-join relative_path/mime.
+        """
+        if self._conn is None:
+            return []
+        sql = (
+            "SELECT pi.*, im.relative_path, im.mime_type"
+            " FROM post_images pi"
+            " LEFT JOIN images im ON im.sha256 = pi.image_sha256"
+            " WHERE pi.status = 'downloaded'"
+            " AND pi.image_sha256 IS NOT NULL"
+            " AND pi.last_error LIKE ?")
+        params = [f"{_MD_WRITE_FAILED_PREFIX}%"]
+        if post_id is not None:
+            sql += " AND pi.post_id = ?"
+            params.append(post_id)
+        sql += " ORDER BY pi.post_id, pi.ordinal"
+        try:
+            rows = self._conn.execute(sql, params).fetchall()
+        except sqlite3.Error:
+            return []
+        return [dict(r) for r in rows
+                if _is_md_write_failed_row(dict(r))
+                and "md" in _consumers_list(dict(r))]
 
     def record_image_result(self, post_id, ordinal, sha256_or_None=None,
                             status=None, error=None, attempts=None,
@@ -2811,6 +3114,8 @@ def sanitize_xhtml(html_str) -> str:
 
     Removes script/style/iframe/form/object/embed/link/meta elements,
     ``on*`` handlers, ``srcdoc`` and ``javascript:`` URL attributes,
+    and every ``srcset`` attribute (H5 defense in depth: legacy
+    stored HTML must not leak remote srcset URLs into a chapter),
     then serializes the body content. The stored original is never
     modified (this is a pure string transform).
     """
@@ -2823,7 +3128,8 @@ def sanitize_xhtml(html_str) -> str:
     for tag in soup.find_all(True):
         for attr in list(tag.attrs.keys()):
             lowered = attr.lower()
-            if lowered.startswith("on") or lowered == "srcdoc":
+            if lowered.startswith("on") or lowered == "srcdoc" \
+                    or lowered == "srcset":
                 del tag.attrs[attr]
             elif lowered in ("href", "src", "action", "xlink:href"):
                 value = tag.get(attr)
@@ -2973,6 +3279,18 @@ def build_year_epub(base_dir, username, year, expected_post_ids) -> dict:
                             return f'src={quote}images/{canonical}{quote}'
                         return match.group(0)
 
+                    # Failed candidates may have arrived via srcset
+                    # only: collect the carrying <img> srcs from the
+                    # pre-sanitize html so they placeholder too.
+                    failed_set = set(failed_refs)
+                    if failed_refs:
+                        _orig = BeautifulSoup(
+                            post.get("html") or "", "html.parser")
+                        for _tag in _orig.find_all("img"):
+                            if failed_set.intersection(
+                                    _img_candidate_values(_tag)) \
+                                    and _tag.get("src"):
+                                failed_set.add(_tag.get("src"))
                     post_html = re.sub(
                         r'''src\s*=\s*(["'])(?:\./)?images/([^"\']+)\1''',
                         _rewrite,
@@ -2983,8 +3301,24 @@ def build_year_epub(base_dir, username, year, expected_post_ids) -> dict:
                     # DOM-based: serialized html contains &amp; for
                     # '&' in attribute values, so string-replacing
                     # the raw URL would silently miss query URLs.
-                    if failed_refs:
-                        if not placeholder_added:
+                    # Any remaining remote <img>/<source> src goes
+                    # too (placeholder / attribute removal), so no
+                    # remote reference survives into the chapter.
+                    dom = BeautifulSoup(post_html, "html.parser")
+
+                    def _remote(value):
+                        return str(value or "").startswith(
+                            ("http://", "https://"))
+
+                    _fix_imgs = [
+                        t for t in dom.find_all("img")
+                        if t.get("src") in failed_set
+                        or _remote(t.get("src"))]
+                    _fix_sources = [
+                        t for t in dom.find_all("source")
+                        if _remote(t.get("src")) or t.get("srcset")]
+                    if _fix_imgs or _fix_sources or failed_refs:
+                        if _fix_imgs and not placeholder_added:
                             item = epub.EpubImage()
                             item.file_name = (
                                 f"images/{PLACEHOLDER_IMAGE_NAME}")
@@ -2992,12 +3326,14 @@ def build_year_epub(base_dir, username, year, expected_post_ids) -> dict:
                                 _PLACEHOLDER_PNG_B64)
                             book.add_item(item)
                             placeholder_added = True
-                        failed_set = set(failed_refs)
-                        dom = BeautifulSoup(post_html, "html.parser")
-                        for img_tag in dom.find_all("img"):
-                            if img_tag.get("src") in failed_set:
-                                img_tag["src"] = (
-                                    f"images/{PLACEHOLDER_IMAGE_NAME}")
+                        for img_tag in _fix_imgs:
+                            img_tag["src"] = (
+                                f"images/{PLACEHOLDER_IMAGE_NAME}")
+                            img_tag.attrs.pop("srcset", None)
+                        for src_tag in _fix_sources:
+                            src_tag.attrs.pop("srcset", None)
+                            if _remote(src_tag.get("src")):
+                                src_tag.attrs.pop("src", None)
                         post_html = str(dom)
                     chapter.content = f"""
                         <h1>{html.escape(post.get('title') or '')}</h1>
@@ -5852,6 +6188,15 @@ async def archive_post(
     elif ckpt_pending:
         pending_fp = ckpt_pending_fp
 
+    def _save_checkpoint_now():
+        # H5: checkpoint pending_revisions are persisted the
+        # moment they change (store/replace/clear), not only at
+        # run()'s periodic saves, so a kill loses nothing held
+        # solely in memory. save_checkpoint never mutates the
+        # dict, so a failure cannot corrupt in-memory state.
+        if not read_only:
+            save_checkpoint(base_dir, checkpoint)
+
     def _clear_ckpt_pending():
         nonlocal ckpt_pending, ckpt_pending_fp, pending_fp
         if ckpt_pending is None:
@@ -5864,6 +6209,7 @@ async def archive_post(
         ckpt_pending_fp = None
         if pending_fp == _fp:
             pending_fp = None
+        _save_checkpoint_now()
 
     def _assess():
         pid = post_identity_key(post_info)
@@ -6399,6 +6745,12 @@ async def archive_post(
                             p.kind == inspect.Parameter.VAR_KEYWORD
                             for p in _params.values()):
                         _embed_kwargs["comments_soup"] = comments_soup
+                    # H5 per-consumer status: only explicit params
+                    # (legacy stubs stay on the old call shape).
+                    if "epub_enabled" in _params:
+                        _embed_kwargs["epub_enabled"] = need_epub
+                    if "md_enabled" in _params:
+                        _embed_kwargs["md_enabled"] = need_md
                 except (TypeError, ValueError):
                     _embed_kwargs = {}
                 img_count, image_records = await _embed(
@@ -6534,6 +6886,12 @@ async def archive_post(
                 with YearEpubStore(base_dir, int(year)) as store:
                     _pid_epub = epub_entry_id(url, stored_title, epub_date)
                     _old_fp = store.get_post_fingerprint(_pid_epub)
+                    # H5 caller audit: embed ran -> explicit list
+                    # (incl. [] = confirmed zero); embed did not
+                    # run (PDF/WARC-only or already-complete
+                    # md/epub) -> None preserves stored rows.
+                    _capture_images = image_records if need_images \
+                        else None
                     store.upsert_post({
                         "url": url, "title": capture_title,
                         "date": epub_date,
@@ -6544,7 +6902,7 @@ async def archive_post(
                         "source_status": "ok",
                         "comment_count": comment_count,
                         "comments_status": comments_status,
-                    }, image_records,
+                    }, _capture_images,
                         comments_status=comments_status)
                     # Full success: any pending revision is promoted
                     # by this upsert, so drop it.
@@ -6585,6 +6943,11 @@ async def archive_post(
                 _combined = _entry_html_with_comments(
                     str(entry_div), comments_html)
                 _pid_epub = epub_entry_id(url, stored_title, epub_date)
+                # H5: unknown-images capture (embed did not run)
+                # stores pending images=None so promotion
+                # preserves main rows.
+                _capture_images = image_records if need_images \
+                    else None
                 with YearEpubStore(base_dir, int(year)) as store:
                     if store.get_post(_pid_epub) is None:
                         # Row must exist for the pending UPDATE; park
@@ -6597,7 +6960,7 @@ async def archive_post(
                             "source_status": "ok",
                             "comment_count": comment_count,
                             "comments_status": comments_status,
-                        }, image_records,
+                        }, _capture_images,
                             comments_status=comments_status)
                     # H1/8.1: the pending revision carries the SAME
                     # structured image records as the main upsert, so
@@ -6606,7 +6969,7 @@ async def archive_post(
                         _pid_epub, _combined, capture_fingerprint,
                         _utc_now_iso(),
                         comments_status=comments_status,
-                        images=image_records)
+                        images=_capture_images)
                 pending_revision = {
                     "html": _combined,
                     "fingerprint": capture_fingerprint,
@@ -6639,6 +7002,11 @@ async def archive_post(
                 ckpt_pending = dict(_entry)
                 ckpt_pending_fp = capture_fingerprint
                 pending_fp = capture_fingerprint
+                # H5: persist immediately (a kill -9 before the
+                # next periodic save must not lose this revision).
+                # A save failure is logged by this site's except
+                # below; the in-memory entry is untouched either way.
+                _save_checkpoint_now()
             except Exception as e:
                 logger.error(
                     f"Could not store checkpoint pending revision: {e}")
@@ -6772,12 +7140,35 @@ async def _generate_pdf_from_html(page, html, out_path_tmp) -> bool:
     return _pdf_file_present(Path(out_path_tmp))
 
 
+def _canonical_md_ext(relative_path="", mime_type="") -> str:
+    """Canonical MD image extension from a stored DB record.
+
+    The stored relative_path suffix (content-sniffed at store
+    time) wins; mime_type is the fallback. A URL suffix must
+    never name MD bytes of a different actual format (H5/9.2).
+    """
+    ext = Path(str(relative_path or "")).suffix.lower()
+    if re.fullmatch(r"\.[a-z0-9]{1,5}", ext):
+        return ext
+    guessed = mimetypes.guess_extension(str(mime_type or ""))
+    if guessed and re.fullmatch(r"\.[a-z0-9]{1,5}", guessed):
+        return ".jpg" if guessed == ".jpeg" else guessed
+    return ""
+
+
 def _derived_md_local_name(date_str, ordinal, source_url,
                            fallback_ext="") -> str:
-    """MD image filename for one ordinal (embed_images_and_save rule)."""
-    ext = Path(urlparse(source_url or "").path).suffix
+    """MD image filename for one ordinal.
+
+    ``fallback_ext`` is the canonical stored extension (see
+    _canonical_md_ext) and WINS over the URL suffix when given:
+    a .png URL serving JPEG bytes must materialize as .jpg.
+    """
+    ext = str(fallback_ext or "").lower()
+    if not re.fullmatch(r"\.[a-z0-9]{1,5}", ext):
+        ext = Path(urlparse(source_url or "").path).suffix.lower()
     if not ext:
-        ext = fallback_ext or ".jpg"
+        ext = ".jpg"
     return f"{date_str}-{ordinal}{ext}"
 
 
@@ -6842,13 +7233,14 @@ def _regenerate_md_from_db(store, db_row, post_info, base_dir,
     for img in soup.find_all("img"):
         src = img.get("src") or ""
         row = by_sha.get(Path(src).name) \
-            if src.startswith("./images/") else by_url.get(src)
+            if src.startswith(("./images/", "images/")) \
+            else by_url.get(src)
         if row is None or row.get("status") != "downloaded":
             continue
         rel = row.get("relative_path") or ""
         local_name = _derived_md_local_name(
             date_str, row["ordinal"], row.get("source_url") or "",
-            Path(rel).suffix)
+            _canonical_md_ext(rel, row.get("mime_type") or ""))
         media = store.media_dir / Path(rel).name
         try:
             if media.is_file():
@@ -7685,7 +8077,58 @@ async def _run_recovery(args, base_dir, checkpoint):
                             eligible_still_failed = True
                             if strict:
                                 stopped = True
-                if rows:
+                # ---- (b2) MD copies for downloaded rows (H5) ----
+                # Canonical bytes exist; only the MD-dir copy
+                # failed at capture ("md write failed:" marker).
+                # Recreate it from the store with NO fetch; clear
+                # the marker only after the copy lands.
+                md_rows = [] if stopped else \
+                    store.downloaded_md_failed_rows()
+                for row in md_rows:
+                    if stopped:
+                        break
+                    db_row = db_by_id.get(row["post_id"])
+                    if db_row is None:
+                        continue
+                    post_info = ledger_by_url.get(normalize_url(
+                        str(db_row.get("url") or ""))) \
+                        or _post_info_from_db_row(db_row)
+                    identity = post_identity_key(post_info)
+                    url = str(db_row.get("url") or "")
+                    pending_posts.add(identity)
+                    try:
+                        rel = row.get("relative_path") or ""
+                        media = store.media_dir / Path(rel).name \
+                            if rel else None
+                        if media is None or not media.is_file():
+                            raise OSError(
+                                f"canonical media missing: {rel}")
+                        data = media.read_bytes()
+                        _materialize_recovered_md_image(
+                            store, db_row, post_info, base_dir,
+                            checkpoint, row, data,
+                            {"relative_path": rel,
+                             "mime_type": row.get("mime_type") or "",
+                             "sha256": row.get("image_sha256")})
+                    except Exception as e:
+                        md_img_still += 1
+                        eligible_still_failed = True
+                        logger.error(
+                            f"MD copy recreation failed for {url}"
+                            f" ordinal={row['ordinal']}: {e}")
+                        _still(identity, f"{url} image"
+                               f" ordinal={row['ordinal']}"
+                               " kind=transient")
+                        continue
+                    store.record_image_result(
+                        row["post_id"], row["ordinal"],
+                        row.get("image_sha256"), "downloaded", "",
+                        int(row.get("attempt_count") or 0),
+                        row.get("mime_type") or "", len(data), rel,
+                        kind=None, next_retry_at=None,
+                        consumers=row.get("consumers"))
+                    md_img_recovered += 1
+                if rows or md_rows:
                     _save()
             finally:
                 store.close()
@@ -7875,10 +8318,11 @@ def _materialize_recovered_md_image(store, db_row, post_info, base_dir,
         base_name = paths["legacy_base"]
     date_str = str(post_info.get("date") or "")[:10] \
         or str(db_row.get("date") or "")[:10]
-    rel = info.get("relative_path") or ""
+    rel = info.get("relative_path") or row.get("relative_path") or ""
     local_name = _derived_md_local_name(
         date_str, row["ordinal"], row.get("source_url") or "",
-        Path(rel).suffix)
+        _canonical_md_ext(
+            rel, info.get("mime_type") or row.get("mime_type") or ""))
     if "md" not in _consumers_list(row):
         return
     images_dir = post_dir / "images"
