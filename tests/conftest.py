@@ -31,6 +31,7 @@ for _key, _value in {
     "LJ_VERBOSE": "0",
     "LJ_MAX_RETRIES": "3",
     "LJ_RETRY_DELAY": "5.0",
+    "LJ_IMAGE_PROXY": "auto",
 }.items():
     os.environ[_key] = _value
 

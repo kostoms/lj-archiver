@@ -209,6 +209,7 @@ def test_private_ip_blocked_without_request(tmp_path, monkeypatch):
 
 
 def test_redirect_to_link_local_blocked(tmp_path, monkeypatch):
+    monkeypatch.setenv("LJ_IMAGE_PROXY", "system")
     def fake_dns(host, port, *a, **k):
         ip = "169.254.169.254" if "169" in str(host) or host == "metadata" else "93.184.216.34"
         return [(_socket.AF_INET, _socket.SOCK_STREAM, 6, "", (ip, port or 443))]
@@ -238,6 +239,7 @@ def test_redirect_to_link_local_blocked(tmp_path, monkeypatch):
 
 
 def test_public_redirect_followed(tmp_path, monkeypatch):
+    monkeypatch.setenv("LJ_IMAGE_PROXY", "system")
     calls = []
 
     def fake_get(url, **kw):
@@ -256,6 +258,7 @@ def test_public_redirect_followed(tmp_path, monkeypatch):
 
 
 def test_too_many_redirects_unavailable(tmp_path, monkeypatch):
+    monkeypatch.setenv("LJ_IMAGE_PROXY", "system")
     calls = []
 
     def fake_get(url, **kw):
@@ -272,6 +275,7 @@ def test_too_many_redirects_unavailable(tmp_path, monkeypatch):
 
 
 def test_oversize_image_blocked(tmp_path, monkeypatch):
+    monkeypatch.setenv("LJ_IMAGE_PROXY", "system")
     monkeypatch.setattr(lj_archiver, "MAX_IMAGE_BYTES", 10)
     monkeypatch.setattr(lj_archiver.requests, "get",
                         lambda url, **kw: _Resp(200, b"0123456789ABCDEF"))
@@ -424,6 +428,211 @@ def test_image_counters_error_not_double_counted(tmp_path, monkeypatch, capsys):
     err = capsys.readouterr().err
     assert "1 downloaded" in err
     assert "2 downloaded" not in err
+
+
+# --- Group E: pinned-IP fetch (direct + pinned-proxy CONNECT) ---------------
+
+class _FakePinnedResp:
+    def __init__(self, status=200, headers=None, chunks=(b"IMG",)):
+        self.status = status
+        self.headers = headers or {}
+        self._chunks = list(chunks)
+
+    def stream(self, amt=65536, decode_content=None):
+        yield from self._chunks
+
+    def read(self, amt=-1, **kw):
+        data = b"".join(self._chunks)
+        self._chunks = []
+        return data
+
+    def close(self):
+        pass
+
+
+class _FakePoolBase:
+    instances = []
+    handler = None
+
+    def __init__(self, *a, **kw):
+        self.args = a
+        self.kwargs = kw
+        self.closed = False
+        type(self).instances.append(self)
+
+    def urlopen(self, method, url, **kw):
+        self.last_method = method
+        self.last_url = url
+        self.last_kw = kw
+        return type(self).handler(method, url, kw.get("headers"))
+
+    def close(self):
+        self.closed = True
+
+
+class _FakeHTTPSPool(_FakePoolBase):
+    instances = []
+
+
+class _FakeHTTPPool(_FakePoolBase):
+    instances = []
+
+
+class _FakeProxyManager(_FakePoolBase):
+    instances = []
+
+    def clear(self):
+        self.closed = True
+
+
+def _install_fake_pools(monkeypatch, handler):
+    for cls in (_FakeHTTPSPool, _FakeHTTPPool, _FakeProxyManager):
+        cls.instances = []
+        cls.handler = handler
+    monkeypatch.setattr(lj_archiver.urllib3, "HTTPSConnectionPool",
+                        _FakeHTTPSPool)
+    monkeypatch.setattr(lj_archiver.urllib3, "HTTPConnectionPool",
+                        _FakeHTTPPool)
+    monkeypatch.setattr(lj_archiver.urllib3, "ProxyManager",
+                        _FakeProxyManager)
+
+
+def _embed(soup, md_dir):
+    return asyncio.run(
+        lj_archiver.embed_images_and_save(soup, md_dir, "2024-01-01"))
+
+
+def test_pinned_direct_https_kwargs_and_ip_url(tmp_path, monkeypatch):
+    _install_fake_pools(
+        monkeypatch,
+        lambda m, u, h: _FakePinnedResp(200, {}, (b"IMG",)))
+    soup, md_dir = _embed_one(tmp_path)
+    downloaded, records = _embed(soup, md_dir)
+    assert downloaded == 1
+    assert records[0]["data"] == b"IMG"
+    assert _FakeProxyManager.instances == []
+    (pool,) = _FakeHTTPSPool.instances
+    assert pool.kwargs["host"] == "93.184.216.34"  # conftest fake DNS
+    assert pool.kwargs["server_hostname"] == "example.com"
+    assert pool.kwargs["assert_hostname"] == "example.com"
+    assert pool.kwargs["cert_reqs"] == "CERT_REQUIRED"
+    assert pool.last_url == "https://93.184.216.34:443/a.jpg"
+    assert pool.last_kw["headers"]["Host"] == "example.com"
+
+
+def test_pinned_dns_rebinding_second_resolution_ignored(tmp_path, monkeypatch):
+    _install_fake_pools(
+        monkeypatch,
+        lambda m, u, h: _FakePinnedResp(200, {}, (b"IMG",)))
+    calls = {"n": 0}
+
+    def flaky_dns(host, port, *a, **k):
+        calls["n"] += 1
+        ip = "93.184.216.34" if calls["n"] == 1 else "127.0.0.1"
+        return [(_socket.AF_INET, _socket.SOCK_STREAM, 6, "", (ip, port or 443))]
+
+    monkeypatch.setattr(lj_archiver.socket, "getaddrinfo", flaky_dns)
+    soup, md_dir = _embed_one(tmp_path)
+    downloaded, records = _embed(soup, md_dir)
+    assert downloaded == 1
+    assert calls["n"] == 1  # resolved once, pinned to the checked IP
+    assert _FakeHTTPSPool.instances[0].kwargs["host"] == "93.184.216.34"
+
+
+def test_pinned_proxy_connect_uses_ip_literal(tmp_path, monkeypatch):
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:8888")
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+    _install_fake_pools(
+        monkeypatch,
+        lambda m, u, h: _FakePinnedResp(200, {}, (b"IMG",)))
+    soup, md_dir = _embed_one(tmp_path)
+    downloaded, records = _embed(soup, md_dir)
+    assert downloaded == 1
+    assert _FakeHTTPSPool.instances == []
+    (manager,) = _FakeProxyManager.instances
+    assert manager.args[0] == "http://127.0.0.1:8888"
+    assert manager.kwargs["server_hostname"] == "example.com"
+    assert manager.kwargs["assert_hostname"] == "example.com"
+    assert manager.kwargs["cert_reqs"] == "CERT_REQUIRED"
+    assert manager.last_url == "https://93.184.216.34:443/a.jpg"
+    assert manager.last_kw["headers"]["Host"] == "example.com"
+
+
+def test_pinned_direct_mode_ignores_proxy_env(tmp_path, monkeypatch):
+    # Explicit LJ_IMAGE_PROXY=direct is the consent to bypass.
+    monkeypatch.setenv("LJ_IMAGE_PROXY", "direct")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:8888")
+    _install_fake_pools(
+        monkeypatch,
+        lambda m, u, h: _FakePinnedResp(200, {}, (b"IMG",)))
+    soup, md_dir = _embed_one(tmp_path)
+    downloaded, _records = _embed(soup, md_dir)
+    assert downloaded == 1
+    assert _FakeProxyManager.instances == []
+    assert len(_FakeHTTPSPool.instances) == 1
+
+
+def test_pinned_no_proxy_bypasses_proxy_to_direct(tmp_path, monkeypatch):
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:8888")
+    monkeypatch.setenv("NO_PROXY", "example.com")
+    monkeypatch.delenv("no_proxy", raising=False)
+    _install_fake_pools(
+        monkeypatch,
+        lambda m, u, h: _FakePinnedResp(200, {}, (b"IMG",)))
+    soup, md_dir = _embed_one(tmp_path)
+    downloaded, _records = _embed(soup, md_dir)
+    assert downloaded == 1
+    assert _FakeProxyManager.instances == []
+    assert len(_FakeHTTPSPool.instances) == 1
+
+
+def test_pinned_redirect_to_private_blocked(tmp_path, monkeypatch):
+    _install_fake_pools(
+        monkeypatch,
+        lambda m, u, h: _FakePinnedResp(
+            302, {"Location": "http://127.0.0.1:5000/secret"}, ()))
+
+    def dns(host, port, *a, **k):
+        ip = "127.0.0.1" if host == "127.0.0.1" else "93.184.216.34"
+        return [(_socket.AF_INET, _socket.SOCK_STREAM, 6, "", (ip, port or 443))]
+
+    monkeypatch.setattr(lj_archiver.socket, "getaddrinfo", dns)
+    soup, md_dir = _embed_one(tmp_path)
+    downloaded, records = _embed(soup, md_dir)
+    assert downloaded == 0
+    assert records[0]["status"] == "unavailable"
+    assert "blocked" in records[0]["error"]
+    assert len(_FakeHTTPSPool.instances) == 1  # second hop never fetched
+
+
+def test_pinned_oversize_blocked(tmp_path, monkeypatch):
+    monkeypatch.setattr(lj_archiver, "MAX_IMAGE_BYTES", 10)
+    _install_fake_pools(
+        monkeypatch,
+        lambda m, u, h: _FakePinnedResp(200, {}, (b"0123456789ABCDEF",)))
+    soup, md_dir = _embed_one(tmp_path)
+    downloaded, records = _embed(soup, md_dir)
+    assert downloaded == 0
+    assert records[0]["status"] == "unavailable"
+    assert "too large" in records[0]["error"]
+
+
+def test_pinned_ipv6_literal_url(tmp_path, monkeypatch):
+    _install_fake_pools(
+        monkeypatch,
+        lambda m, u, h: _FakePinnedResp(200, {}, (b"IMG",)))
+    v6 = "2606:2800:220:1:248:1893:25c8:1946"
+    monkeypatch.setattr(
+        lj_archiver.socket, "getaddrinfo",
+        lambda *a, **k: [(_socket.AF_INET6, _socket.SOCK_STREAM, 6, "",
+                          (v6, 443))])
+    soup, md_dir = _embed_one(tmp_path)
+    downloaded, _records = _embed(soup, md_dir)
+    assert downloaded == 1
+    (pool,) = _FakeHTTPSPool.instances
+    assert pool.kwargs["host"] == v6
+    assert pool.last_url == f"https://[{v6}]:443/a.jpg"
 
 
 # --- Group D: review3 pass (CGNAT, placeholder DOM, DB-only years) ---------

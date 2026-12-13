@@ -254,6 +254,7 @@ All options can be set via environment variables:
 | `LJ_RENDER_PAUSE` | Render pause (seconds) | `2.0` |
 | `LJ_MAX_RETRIES` | Max retries for failed operations | `3` |
 | `LJ_RETRY_DELAY` | Initial retry delay (seconds) | `5.0` |
+| `LJ_IMAGE_PROXY` | Image download routing: `auto` (pinned-proxy when a proxy env is configured, else pinned-direct), `direct` (ignore proxy env — explicit consent), `pinned` (pinned-proxy when configured, else pinned-direct), `system` (legacy hostname-based requests, DNS-rebinding TOCTOU remains) | `auto` |
 
 ## Format Comparison
 

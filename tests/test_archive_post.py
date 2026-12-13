@@ -1,7 +1,14 @@
 import asyncio
 from pathlib import Path
 
+import pytest
+
 import lj_archiver
+
+
+@pytest.fixture(autouse=True)
+def _system_image_fetch(monkeypatch):
+    monkeypatch.setenv("LJ_IMAGE_PROXY", "system")
 
 URL = "https://u.livejournal.com/2020/01/01/1.html"
 POST_INFO = {

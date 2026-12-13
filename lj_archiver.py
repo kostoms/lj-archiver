@@ -59,9 +59,10 @@ import uuid
 import zipfile
 from pathlib import Path
 from typing import Optional
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin, urlparse, urlunsplit
 
 import requests
+import urllib3
 from playwright.async_api import async_playwright, Page, BrowserContext
 from bs4 import BeautifulSoup
 from markdownify import markdownify
@@ -382,13 +383,17 @@ class _ImageBlockedError(ValueError):
     """Image URL refused by policy (scheme/host/IP/size/redirects)."""
 
 
-def _validate_image_url(url: str) -> None:
+def _validate_image_url(url: str) -> list[str]:
     """Refuse non-http(s) URLs and hosts resolving to non-public IPs.
 
-    SSRF hardening for a local single-user tool: every hop
-    (including each redirect target) is validated. Residual risk:
-    DNS answers can change between this check and the connect
-    (rebinding TOCTOU) — accepted and documented, not claimed fixed.
+    Returns the validated IPs (deduplicated, in resolver order) so
+    pinned modes can connect to exactly a checked address without
+    resolving again. SSRF hardening for a local single-user tool:
+    every hop (including each redirect target) is validated.
+    In pinned modes (default) the connection destination is one of
+    these IPs — no re-resolution, no rebinding window. The legacy
+    "system" mode connects by hostname and keeps the documented
+    DNS-rebinding TOCTOU residual.
     """
     parsed = urlparse(url)
     if parsed.scheme not in ("http", "https"):
@@ -402,6 +407,7 @@ def _validate_image_url(url: str) -> None:
         infos = socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
     except socket.gaierror as e:
         raise requests.ConnectionError(str(e)) from e
+    validated: list[str] = []
     for info in infos:
         ip_text = info[4][0]
         try:
@@ -418,6 +424,9 @@ def _validate_image_url(url: str) -> None:
                 or ip.is_unspecified or not ip.is_global):
             raise _ImageBlockedError(
                 f"blocked non-public address {ip} for host {host}")
+        if ip_text not in validated:
+            validated.append(ip_text)
+    return validated
 
 
 def _close_response(resp) -> None:
@@ -429,13 +438,12 @@ def _close_response(resp) -> None:
             pass
 
 
-def _http_get_image(src: str):
-    """One HTTP fetch (all redirects) -> (status, headers, data|None).
+def _http_get_image_system(src: str):
+    """Legacy "system" fetch: requests by hostname (LJ_IMAGE_PROXY=system).
 
-    Sync helper run via asyncio.to_thread by _fetch_image. Raises
-    _ImageBlockedError for policy refusals and requests exceptions
-    for transport failures. Redirects are followed manually (<=5)
-    with per-hop validation; bodies are streamed with a size cap.
+    Validates resolved IPs first, but requests re-resolves at
+    connect time, so a DNS-rebinding TOCTOU window remains in this
+    mode only. Not the default; pinned modes are preferred.
     """
     url = src
     for hop in range(MAX_IMAGE_REDIRECTS + 1):
@@ -476,6 +484,173 @@ def _http_get_image(src: str):
             _close_response(r)
         return status, resp_headers, b"".join(chunks)
     return 508, {}, None
+
+
+def _image_proxy_mode() -> str:
+    mode = (os.getenv("LJ_IMAGE_PROXY") or "auto").strip().lower()
+    if mode not in ("auto", "direct", "pinned", "system"):
+        logger.warning(
+            f"Unknown LJ_IMAGE_PROXY={mode!r}; using 'auto'")
+        return "auto"
+    return mode
+
+
+def _proxy_for_url(url: str):
+    """Configured proxy for url, or None for a direct connection.
+
+    Explicit LJ_IMAGE_PROXY=direct is the user's consent to bypass
+    proxy env vars; auto/pinned honor env proxies (incl. NO_PROXY
+    semantics via requests' public helper) by CONNECTing to the
+    validated IP literal, so the proxy never resolves the origin
+    hostname itself. No silent fallback to unpinned fetching.
+    """
+    if _image_proxy_mode() == "direct":
+        return None
+    proxies = requests.utils.get_environ_proxies(url)
+    scheme = urlparse(url).scheme
+    return proxies.get(scheme) or proxies.get("all")
+
+
+def _host_header_value(parsed, port) -> str:
+    host = parsed.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    default_port = 443 if parsed.scheme == "https" else 80
+    if port and port != default_port:
+        return f"{host}:{port}"
+    return host
+
+
+def _pinned_fetch_once(url: str, ips: list[str], proxy_url):
+    """One pinned hop: TCP to a validated IP, TLS identity = hostname.
+
+    Returns (status, headers, data|None). Raises _ImageBlockedError
+    for policy/size refusals, requests.ConnectionError when every
+    validated IP fails at transport level.
+    """
+    parsed = urlparse(url)
+    scheme = parsed.scheme
+    hostname = parsed.hostname or ""
+    port = parsed.port or (443 if scheme == "https" else 80)
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+    headers = {
+        "Host": _host_header_value(parsed, port),
+        "User-Agent": _IMAGE_USER_AGENT,
+    }
+    timeout = urllib3.Timeout(connect=10, read=15)
+    retries = urllib3.Retry(total=0, redirect=0)
+    last_exc = None
+    for ip in ips:
+        netloc_ip = f"[{ip}]" if ":" in ip else ip
+        ip_url = urlunsplit((scheme, f"{netloc_ip}:{port}", path, "", ""))
+        pool = None
+        manager = None
+        try:
+            if proxy_url:
+                manager_kwargs = {"timeout": timeout, "retries": retries}
+                if scheme == "https":
+                    manager_kwargs.update({
+                        "server_hostname": hostname,
+                        "assert_hostname": hostname,
+                        "cert_reqs": "CERT_REQUIRED",
+                    })
+                manager = urllib3.ProxyManager(proxy_url, **manager_kwargs)
+                resp = manager.urlopen(
+                    "GET", ip_url, headers=headers, redirect=False,
+                    preload_content=False, retries=retries)
+            elif scheme == "https":
+                pool = urllib3.HTTPSConnectionPool(
+                    host=ip, port=port, server_hostname=hostname,
+                    assert_hostname=hostname, cert_reqs="CERT_REQUIRED",
+                    timeout=timeout, retries=retries, maxsize=1)
+                resp = pool.urlopen(
+                    "GET", ip_url, headers=headers, redirect=False,
+                    preload_content=False, retries=retries)
+            else:
+                pool = urllib3.HTTPConnectionPool(
+                    host=ip, port=port, timeout=timeout,
+                    retries=retries, maxsize=1)
+                resp = pool.urlopen(
+                    "GET", ip_url, headers=headers, redirect=False,
+                    preload_content=False, retries=retries)
+            status = getattr(resp, "status", None)
+            if status is None:
+                status = getattr(resp, "status_code")
+            resp_headers = getattr(resp, "headers", None) or {}
+            if status != 200:
+                return status, resp_headers, None
+            chunks: list[bytes] = []
+            total = 0
+            stream = getattr(resp, "stream", None)
+            parts = (stream(65536) if callable(stream)
+                     else [resp.read() or b""])
+            for chunk in parts:
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > MAX_IMAGE_BYTES:
+                    raise _ImageBlockedError(
+                        f"image too large (> {MAX_IMAGE_BYTES} bytes): {url}")
+                chunks.append(chunk)
+            return status, resp_headers, b"".join(chunks)
+        except _ImageBlockedError:
+            raise
+        except urllib3.exceptions.HTTPError as e:
+            last_exc = e
+            continue
+        finally:
+            if pool is not None:
+                try:
+                    pool.close()
+                except Exception:
+                    pass
+            if manager is not None:
+                try:
+                    manager.clear()
+                except Exception:
+                    pass
+    raise requests.ConnectionError(
+        f"pinned connection failed for {url}: {last_exc}") from last_exc
+
+
+def _http_get_image_pinned(src: str):
+    """Pinned fetch (default): validated IP + original TLS identity.
+
+    Direct mode connects TCP to a validated IP with SNI/Host from
+    the original hostname. When a proxy is configured (env), the
+    proxy CONNECTs to the IP literal and TLS runs inside the tunnel
+    with the original hostname — the proxy never resolves the
+    origin hostname. Redirects are re-validated and re-pinned
+    per hop; failures never fall back to hostname-based fetching.
+    """
+    url = src
+    for hop in range(MAX_IMAGE_REDIRECTS + 1):
+        ips = _validate_image_url(url)
+        status, resp_headers, data = _pinned_fetch_once(
+            url, ips, _proxy_for_url(url))
+        if status in (301, 302, 303, 307, 308):
+            location = (resp_headers.get("Location")
+                        if hasattr(resp_headers, "get") else None)
+            if not location or hop == MAX_IMAGE_REDIRECTS:
+                return status, resp_headers, None
+            url = urljoin(url, location)
+            continue
+        return status, resp_headers, data
+    return 508, {}, None
+
+
+def _http_get_image(src: str):
+    """One HTTP fetch (all redirects) -> (status, headers, data|None).
+
+    Dispatches on LJ_IMAGE_PROXY: "system" uses the legacy
+    hostname-based requests path (documented TOCTOU); every other
+    mode uses pinned-IP fetching (direct or pinned-proxy).
+    """
+    if _image_proxy_mode() == "system":
+        return _http_get_image_system(src)
+    return _http_get_image_pinned(src)
 
 
 def _parse_retry_after(value) -> float | None:

@@ -6,6 +6,16 @@ from bs4 import BeautifulSoup
 
 import lj_archiver
 
+import pytest as _pytest
+
+
+@_pytest.fixture(autouse=True)
+def _system_image_fetch(monkeypatch):
+    # These tests stub requests.get: exercise the legacy system
+    # fetch path (pinned modes are covered in test_review_fixes).
+    monkeypatch.setenv("LJ_IMAGE_PROXY", "system")
+
+
 DATE = "2020-01-01"
 
 

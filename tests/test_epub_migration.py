@@ -110,6 +110,7 @@ def test_migrate_preserves_old_global_epub(tmp_path):
 
 
 def test_retry_pending_images_recovers(tmp_path, monkeypatch):
+    monkeypatch.setenv("LJ_IMAGE_PROXY", "system")
     monkeypatch.setattr(lj_archiver, "RETRY_DELAY", 0)
     store = lj_archiver.YearEpubStore(tmp_path, 2020)
     pid = store.upsert_post(
@@ -150,6 +151,7 @@ def test_retry_pending_images_recovers(tmp_path, monkeypatch):
 
 
 def test_retry_pending_images_still_failing(tmp_path, monkeypatch):
+    monkeypatch.setenv("LJ_IMAGE_PROXY", "system")
     monkeypatch.setattr(lj_archiver, "RETRY_DELAY", 0)
     store = lj_archiver.YearEpubStore(tmp_path, 2020)
     pid = store.upsert_post(
