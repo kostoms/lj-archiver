@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed (external review pass)
+- Yearly EPUB builds now include every valid stored post of the year (union of the checkpoint post list and the yearly DB), so previously archived posts survive a recollection that no longer lists them; an expected post that is missing/corrupt still fails that year's build
+- Image dedup by SHA-256 is canonical by content: the stored filename extension comes from the bytes' magic numbers (or the existing images row), so the same bytes served as .jpg and .png resolve to one media file in every chapter; a same-size corrupt media file is now detected by hash and rewritten
+- Image downloads are hardened: streaming with a 32MB cap, non-public (private/reserved/loopback/link-local) resolved addresses refused, manual redirect following (<=5 hops, each hop validated), http/https only. Residual DNS-rebinding TOCTOU risk is documented in code, not claimed solved
+- Unavailable images now render as an in-book placeholder in EPUB chapters instead of external remote references (Markdown keeps the original reference)
+- Read-only mode with a suitable collected checkpoint now verifies everything locally without launching a browser, logging in, or collecting; an unsuitable checkpoint (empty posts or meta mismatch) fails before any browser launch. Yearly book files are structurally validated (zip/mimetype/container/opf/nav/expected chapters), not merely checked for existence
+- Preflight completeness for PDF/PDF-A now requires the `%PDF-` header; WARC files must parse as records with matching Content-Lengths (previously any non-empty file counted)
+- Yearly DB schema version is now checked on open: a newer-than-supported schema is refused with an explanation instead of being silently misread
+- Fixed double-counting of EPUB image counters when a year's SQLite counters errored during summary aggregation
+
+
 ### Fixed (no future months in collection)
 - Post collection no longer visits future months: the effective end is clamped to the current month (inclusive) whatever end year is configured, instead of loading hundreds of not-yet-existing calendar pages from the default end year 2100 downwards (which also risked aborting the whole collection on an HTTP error from a future month). A range lying entirely in the future collects nothing without error
 
@@ -20,7 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Calendar parsing: each post link now keeps its own time (previously `parts.index()` attributed a duplicate link's time to the wrong post); page navigation timeout is now 30s (`LJ_PAGE_TIMEOUT`) instead of 1500ms
 - Checkpoint: atomic writes (temp file + `os.replace`); records username + year range and resets the cached post list if they change; deduplication via `add_unique`
 - CLI flags are now toggleable (`--pdf`/`--no-pdf`, `--md`/`--no-md`, `--epub`/`--no-epub`, `--warc`/`--no-warc`, `--pdfa`/`--no-pdfa`, `--read-only`/`--no-read-only`, `--headless`/`--no-headless`, `--verbose`/`--no-verbose`); env vars still set the defaults
-- PDF/A is marked done only when conversion succeeds; EPUB data is collected even without Markdown (no duplicate `epub_data` entries); a post is removed from `failed` only when every requested format succeeded
+- PDF/A is marked done only when conversion succeeds; EPUB data is collected even without Markdown (no duplicate yearly-DB entries); a post is removed from `failed` only when every requested format succeeded
 - Comments: single multi-pass `expand_comments` (duplicate definition removed) and `retry_async` wired into post navigation
 - Images: downloads are async (`asyncio.to_thread`) instead of blocking the event loop; protocol-relative (`//host/...`) URLs are normalized to https
 - EPUB: title/date are HTML-escaped, language auto-detected (`ru` if Cyrillic, else `en`), per-post image filenames no longer collide
@@ -29,9 +40,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - URL/day normalization: relative and protocol-relative hrefs resolve against livejournal.com / https; invalid calendar days (e.g. Feb 31) fall back to day 01; `expand_comments` no longer re-clicks the same element across passes; `--help` lists all `LJ_*` env vars
 
 ### Fixed (final review pass)
-- EPUB: chapter image `src`s are rewritten to the stored prefixed paths (`images/{idx:04d}_{name}`) — images were previously broken in every EPUB
+- EPUB: chapter image `src`s are rewritten to the stored media paths inside the book — images were previously broken in every EPUB
 - PDF/A: conversion is retried on later runs when the PDF already exists; `--pdfa` implies generating the source PDF
-- Checkpoint: username/year-range change retains per-post done-lists and `epub_data` (only the cached post list is refreshed); type-corrupt checkpoint JSON is normalized instead of crashing startup
+- Checkpoint: username/year-range change retains per-post done-lists (only the cached post list is refreshed; yearly EPUB books are built for the requested range); type-corrupt checkpoint JSON is normalized instead of crashing startup
 - Partial format failures: a post with any unsatisfied requested format is reported as failed (non-zero exit) instead of success; EPUB creation failure also yields a non-zero exit code
 - Markdown: image links now point to `./<base>/images/...`, resolving relative to the `.md` file
 - Calendar: multiline titles are kept (DOTALL matching); untimed links get `00:00` instead of stealing the previous post's time
@@ -39,7 +50,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed (second review pass)
 - Calendar collection: month navigation is retried (`MAX_RETRIES`); if a month still fails, collection aborts with an error and exit code 1 instead of silently saving a partial post list as complete
-- EPUB/checkpoint: changing the username discards collected `epub_data` (done-lists are kept); EPUB building filters entries to the requested year range
+- EPUB/checkpoint: changing the username discards un-migrated legacy EPUB refs from the checkpoint (done-lists are kept); EPUB books are built per requested year from the yearly stores
 - `--read-only` now verifies the requested files exist on disk (missing → failure, exit 1); in normal mode a format counts as done only when listed in the checkpoint AND its file exists, so manually deleted files are regenerated
 - Checkpoint save errors now propagate and fail the run (exit 1) instead of being swallowed while reporting success
 - Output directory is created with `parents=True` (nested nonexistent paths work)
@@ -48,24 +59,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed (third review pass)
 - Calendar collection: an HTTP error status (4xx/5xx) returned by `page.goto()` is treated as a failed month (retried, then collection fails) instead of being parsed as an empty month — Playwright does not raise on HTTP errors
-- Read-only EPUB check now also requires the book file (`<username>_lj_archive.epub`) to exist on disk, not only an `epub_data` checkpoint entry
-- EPUB: if the year-range filter leaves no entries, the stale book file from a previous run is removed and the run fails instead of leaving it in place looking like the new range's book
-- Docs: known trade-offs (collection restart after a failed month, `epub_data` reset on username change/legacy checkpoints, Markdown `images/` existence requirement, checkpoint save failures aborting the run) documented in README.md and README.ru.md
+- Read-only EPUB check now also requires the yearly book file (`epub/<year>/<username>.<year>.epub`) to exist and structurally validate, not only a yearly-DB entry
+- EPUB: a requested year with no entries produces no book, and a failed year build preserves the previous valid book instead of replacing it
+- Docs: known trade-offs (collection restart after a failed month, legacy EPUB ref reset on username change/legacy checkpoints, Markdown `images/` existence requirement, checkpoint save failures aborting the run) documented in README.md and README.ru.md
 
 ### Fixed (fourth review pass)
-- EPUB: an empty `epub_data` with a stale book file from a previous run now removes that book and fails the run (previously the stale book was left in place and the run could exit 0)
+- EPUB: empty years produce no book file at all (there is no stale all-years book that could be mistaken for a current one)
 - Calendar collection reuses `retry_async` (with a year/month label in retry logs) instead of a duplicated backoff loop; `collect_posts` docstring documents the `RuntimeError` on incomplete collection
 - Style: long lines added by the review passes wrapped to the PEP 8 limit
 
 ### Changed
 - EPUB storage redesigned per year on SQLite: post HTML/metadata live in `epub/<year>/epub-data/index.sqlite3`, images are binary files under `epub/<year>/epub-data/images/` deduplicated by SHA-256, and books are built per year at `epub/<year>/<username>.<year>.epub` (monthly TOC, atomic replace, previous book preserved on failure). No root `epub-data/` JSON files and no single all-years EPUB are produced any more; legacy JSON/inline entries are migrated into the yearly stores on the first normal run (originals and the old global book left untouched; no downgrade compatibility)
-- Local preflight before opening a browser page: fully archived posts are verified on disk (files plus, for EPUB, the yearly DB entry and media hashes) and reused with zero page creation; a PDF/A-only gap is converted locally from the existing PDF. Checkpoint listings alone never count as complete (zero-byte artifacts count as missing)
+- Local preflight before opening a browser page: fully archived posts are verified on disk (files plus, for EPUB, the yearly DB entry and media hashes) and reused with zero page creation; a PDF/A-only gap is converted locally from the existing PDF. Checkpoint listings alone never count as complete (zero-byte or structurally invalid artifacts count as missing)
 - Per-format final statistics: total/complete/created/reused/failed per enabled format, EPUB source-entry and per-year book blocks reported separately, image counters (downloaded/unavailable/retryable); exit code is non-zero when any requested format is incomplete or any yearly book build fails. Disabled formats are not shown; a PDF generated only as a PDF/A dependency is not reported as a requested PDF
-- Image downloads retry temporary failures (connection/timeout, HTTP 408/425/429/5xx, honoring `Retry-After`, bounded backoff); 404/410 are not retried within the same run. Temporarily failed images are persisted in the yearly DB and retried locally on later runs without revisiting the post; unavailable images keep their original reference and are counted separately
+- Image downloads retry temporary failures (connection/timeout, HTTP 408/425/429/5xx, honoring `Retry-After`, bounded backoff); 404/410 are not retried within the same run. Temporarily failed images are persisted in the yearly DB and retried locally on later runs without revisiting the post; unavailable images are shown via an in-book placeholder in EPUB (original reference kept in Markdown) and counted separately
 - Console logging goes through `tqdm.write` to stderr (log lines no longer corrupt progress bars); collecting/processing/EPUB-building stages use independent progress bars
-- EPUB storage split out of the checkpoint: per-post entries (HTML + base64 images) now live in `epub-data/<id>.json` files, `checkpoint.json` keeps only small refs (`id`, `url`, `title`, `date`); legacy inline checkpoints are migrated automatically on first load. No downgrade compatibility: older versions reading a migrated (refs-only) checkpoint would build an incomplete EPUB
-- EPUB lookup is now O(1) via an in-memory URL set instead of a linear scan of `epub_data` after every post
-- Checkpoint saves during the post loop are now periodic (every 10 posts) plus a final save, instead of a full serialization after every post; a crash between saves may redo up to 9 posts (EPUB entry files are written immediately and are not lost)
+- Checkpoint saves during the post loop are now periodic (every 10 posts) plus a final save, instead of a full serialization after every post; a crash between saves may redo up to 9 posts (EPUB sources are written to the yearly DBs immediately and are not lost)
 - Docs: separate Linux/macOS and Windows PowerShell instructions (activation, test commands); cron/Task Scheduler examples now call the venv interpreter; dependencies described as minimum versions (`>=`), not pinned; examples no longer pass `--password` on the command line (use `LJ_PASSWORD`/`.env`)
 - License changed from MIT to GNU AGPL-3.0-or-later (see LICENSE; SPDX identifier added to `lj_archiver.py` header)
 - Minimum Python version documented as 3.9 (was 3.10): the code uses no 3.10-only features; the floor is set by `argparse.BooleanOptionalAction`

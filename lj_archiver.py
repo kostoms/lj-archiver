@@ -1769,12 +1769,14 @@ def refresh_checkpoint_meta(cp: dict, username: str, start_year: int, end_year: 
     If meta already matches, return cp unchanged (posts intact). Otherwise
     clear the cached post list and set the new meta; done-lists are
     retained (keys ensured via setdefault), because they are keyed by
-    full URL. epub_data, however, is cleared when the username changes
-    (including legacy checkpoints without meta, whose owner is unknown):
-    EPUB entries carry no username stamp, so keeping them could leak a
-    previous user's posts into the new user's book. For the same user
-    with a changed year range epub_data is retained; run() filters it
-    to the requested range when building the book.
+    full URL. Un-migrated legacy EPUB refs (epub_data), however, are
+    cleared when the username changes (including legacy checkpoints
+    without meta, whose owner is unknown): legacy entries carry no
+    username stamp, so keeping them could leak a previous user's
+    posts. Yearly SQLite DBs are not referenced from the checkpoint;
+    books are built per requested year from the checkpoint post list
+    plus stored DB posts, and the foreign-owner guard in run()
+    refuses to mix two journals in one directory.
     """
     if checkpoint_matches(cp, username, start_year, end_year):
         return cp
@@ -1791,20 +1793,6 @@ def refresh_checkpoint_meta(cp: dict, username: str, start_year: int, end_year: 
         "end_year": end_year,
     }
     return cp
-
-def _entry_in_range(entry: dict, start_year: int, end_year: int) -> bool:
-    """True if an epub_data entry's date year is within [start_year, end_year].
-
-    Entries with an unparseable date are excluded: their range
-    membership cannot be proven.
-    """
-    if not isinstance(entry, dict):
-        return False
-    try:
-        year = int(str(entry.get("date", ""))[:4])
-    except (TypeError, ValueError):
-        return False
-    return start_year <= year <= end_year
 
 def add_unique(cp: dict, key: str, url: str) -> bool:
     """Append url to cp[key] only if not already present; return whether appended."""
@@ -2494,7 +2482,8 @@ async def archive_post(
             - md_done (list): URLs of posts with completed Markdown
             - warc_done (list): URLs of posts with completed WARC
             - pdfa_done (list): URLs of posts with completed PDF/A
-            - epub_data (list): Collected data for EPUB generation
+            - epub_data (list): Un-migrated legacy EPUB refs (normally empty;
+              the yearly SQLite stores are authoritative)
             - checked (list): All processed URLs
             - failed (list): Failed posts with error reasons
         pdf: Whether to generate PDF files
