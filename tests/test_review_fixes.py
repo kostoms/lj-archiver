@@ -424,3 +424,92 @@ def test_image_counters_error_not_double_counted(tmp_path, monkeypatch, capsys):
     err = capsys.readouterr().err
     assert "1 downloaded" in err
     assert "2 downloaded" not in err
+
+
+# --- Group D: review3 pass (CGNAT, placeholder DOM, DB-only years) ---------
+
+def test_cgnat_ip_blocked_without_request(tmp_path, monkeypatch):
+    # 100.64.0.0/10 is neither is_private nor is_reserved nor
+    # is_global in Python's ipaddress — must be refused via the
+    # is_global check.
+    monkeypatch.setattr(
+        lj_archiver.socket, "getaddrinfo",
+        lambda *a, **k: [(_socket.AF_INET, _socket.SOCK_STREAM, 6, "",
+                          ("100.64.0.1", 443))])
+    calls = []
+    monkeypatch.setattr(
+        lj_archiver.requests, "get",
+        lambda url, **kw: calls.append(url) or _Resp())
+    soup, md_dir = _embed_one(tmp_path)
+    downloaded, records = asyncio.run(
+        lj_archiver.embed_images_and_save(soup, md_dir, "2024-01-01"))
+    assert downloaded == 0
+    assert calls == []
+    assert records[0]["status"] == "unavailable"
+    assert "blocked" in records[0]["error"]
+
+
+def test_placeholder_replaces_url_with_query_ampersand(tmp_path):
+    # BS4 serializes & in attribute values as &amp;; a plain
+    # str.replace of the raw URL must not be the mechanism.
+    import zipfile as _zipfile
+    failed_url = "https://example.com/image.jpg?size=large&width=800"
+    store = lj_archiver.YearEpubStore(tmp_path, 2024)
+    pid = store.upsert_post(
+        {"url": "https://x/1.html", "title": "T",
+         "date": "2024-01-01 10:00",
+         "html": '<p>x <img src="https://example.com/image.jpg?'
+                 'size=large&amp;width=800"></p>'},
+        [{"ordinal": 1, "source_url": failed_url,
+          "local_name": "2024-01-01-1.jpg", "status": "unavailable",
+          "data": None, "error": "HTTP 404", "attempts": 1}],
+    )
+    store.close()
+    report = lj_archiver.build_year_epub(tmp_path, "alice", 2024, [pid])
+    assert report["status"] == "SUCCESS"
+    with _zipfile.ZipFile(report["path"]) as zf:
+        names = [n for n in zf.namelist() if n.endswith(f"{pid}.xhtml")]
+        chapter = zf.read(names[0]).decode("utf-8")
+        opf_name = [n for n in zf.namelist() if n.endswith(".opf")][0]
+        opf = zf.read(opf_name).decode("utf-8")
+    assert f"images/{lj_archiver.PLACEHOLDER_IMAGE_NAME}" in chapter
+    assert "placeholder-missing.png" in opf
+    assert "example.com/image.jpg" not in chapter
+    assert "size=large" not in chapter
+
+
+def test_run_builds_db_only_year(tmp_path, monkeypatch, capsys):
+    # A year present only in epub/<year>/ DBs (all its posts gone
+    # from the recollected checkpoint list) must still be rebuilt.
+    from test_run import _make_args, _post, _setup_with_posts
+
+    post25 = {"url": "https://alice.livejournal.com/2025/01/01/1.html",
+              "date": "2025-01-01", "time": "10:00", "title": "t"}
+    _setup_with_posts(tmp_path, monkeypatch, [post25],
+                      {post25["url"]: {"epub": "reused"}})
+    # Seed a 2024-only DB entry (report range forced below via args).
+    with lj_archiver.YearEpubStore(tmp_path, 2024) as store:
+        store.upsert_post(
+            {"url": "https://alice.livejournal.com/2024/06/01/9.html",
+             "title": "old", "date": "2024-06-01 10:00",
+             "html": "<p>old</p>"}, [])
+    built = []
+
+    def fake_build(base_dir, username, year, expected):
+        built.append(year)
+        return {"year": year, "status": "SUCCESS",
+                "chapters": len(expected), "images_embedded": 0,
+                "images_unavailable": 0, "path": None, "error": None}
+
+    monkeypatch.setattr(lj_archiver, "build_year_epub", fake_build)
+
+    async def fake_collect(page, username, start_year, end_year, pbar):
+        return [post25]
+
+    monkeypatch.setattr(lj_archiver, "collect_posts", fake_collect)
+    args = _make_args(tmp_path)
+    args.start_year = 2024
+    args.end_year = 2025
+    code = asyncio.run(lj_archiver.run(args))
+    assert code == 0
+    assert built == [2024, 2025]

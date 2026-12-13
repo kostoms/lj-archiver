@@ -409,9 +409,13 @@ def _validate_image_url(url: str) -> None:
         except ValueError:
             raise _ImageBlockedError(
                 f"unparseable resolved address {ip_text!r} for {host}")
+        # is_global is False for every special-purpose range Python
+        # classifies separately (private, loopback, link-local,
+        # reserved, multicast) AND for CGNAT 100.64.0.0/10, which
+        # is none of the flags above. Require globally routable.
         if (ip.is_private or ip.is_reserved or ip.is_loopback
                 or ip.is_link_local or ip.is_multicast
-                or ip.is_unspecified):
+                or ip.is_unspecified or not ip.is_global):
             raise _ImageBlockedError(
                 f"blocked non-public address {ip} for host {host}")
 
@@ -1461,7 +1465,8 @@ def build_year_epub(base_dir, username, year, expected_post_ids) -> dict:
     failed validation yields FAILED and preserves any previous
     valid book (written to a unique tmp file, zip-validated with
     all expected chapters present, then os.replace). No empty
-    books: an empty expected list fails without writing anything.
+    books: an empty union of expected+stored posts fails without
+    writing anything.
     """
     year = int(year)
     report = {"year": year, "status": "FAILED", "chapters": 0,
@@ -1476,6 +1481,7 @@ def build_year_epub(base_dir, username, year, expected_post_ids) -> dict:
     if not EPUB_AVAILABLE:
         return fail("EbookLib not installed. Install: pip install ebooklib")
     expected_post_ids = list(expected_post_ids or [])
+    expected_set = set(expected_post_ids)
 
     try:
         store = YearEpubStore(base_dir, year, create=False)
@@ -1508,7 +1514,7 @@ def build_year_epub(base_dir, username, year, expected_post_ids) -> dict:
             except sqlite3.Error as e:
                 return fail(f"database error: {e}")
             for pid in stored_ids:
-                if pid in expected_post_ids:
+                if pid in expected_set:
                     continue
                 try:
                     ok, reason = store.verify_post(pid)
@@ -1591,7 +1597,10 @@ def build_year_epub(base_dir, username, year, expected_post_ids) -> dict:
                     )
                     # Unavailable images: point at the in-book
                     # placeholder instead of an external remote src.
-                    for failed_url in failed_refs:
+                    # DOM-based: serialized html contains &amp; for
+                    # '&' in attribute values, so string-replacing
+                    # the raw URL would silently miss query URLs.
+                    if failed_refs:
                         if not placeholder_added:
                             item = epub.EpubImage()
                             item.file_name = (
@@ -1600,12 +1609,13 @@ def build_year_epub(base_dir, username, year, expected_post_ids) -> dict:
                                 _PLACEHOLDER_PNG_B64)
                             book.add_item(item)
                             placeholder_added = True
-                        post_html = post_html.replace(
-                            f'src="{failed_url}"',
-                            f'src="images/{PLACEHOLDER_IMAGE_NAME}"')
-                        post_html = post_html.replace(
-                            f"src='{failed_url}'",
-                            f"src='images/{PLACEHOLDER_IMAGE_NAME}'")
+                        failed_set = set(failed_refs)
+                        dom = BeautifulSoup(post_html, "html.parser")
+                        for img_tag in dom.find_all("img"):
+                            if img_tag.get("src") in failed_set:
+                                img_tag["src"] = (
+                                    f"images/{PLACEHOLDER_IMAGE_NAME}")
+                        post_html = str(dom)
                     chapter.content = f"""
                         <h1>{html.escape(post.get('title') or '')}</h1>
                         <p><em>{html.escape(post.get('date') or '')}</em></p>
@@ -2981,6 +2991,23 @@ async def run(args):
             if not (args.start_year <= post_year <= args.end_year):
                 continue
             years_posts.setdefault(post_year, []).append(post_info)
+        # Also rebuild years that exist only as yearly DBs (all
+        # their posts vanished from the recollected list): their
+        # books must be regenerable from local data alone.
+        epub_root = base_dir / EPUB_YEAR_DIRNAME
+        if epub_root.is_dir():
+            for child in sorted(epub_root.iterdir()):
+                if not child.is_dir():
+                    continue
+                try:
+                    db_year = int(child.name)
+                except ValueError:
+                    continue
+                if not (args.start_year <= db_year <= args.end_year):
+                    continue
+                if not epub_db_path(base_dir, db_year).exists():
+                    continue
+                years_posts.setdefault(db_year, [])
 
         if not args.read_only:
             retry_counts = await retry_pending_epub_images(
