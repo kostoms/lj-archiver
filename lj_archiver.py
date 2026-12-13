@@ -71,6 +71,26 @@ except ImportError:
 load_dotenv()
 
 # -------------------- Logging Setup --------------------
+class TqdmLoggingHandler(logging.Handler):
+    """Console handler that writes via tqdm.write to stderr.
+
+    tqdm bars own stderr; routing log lines through tqdm.write keeps
+    complete log lines from splitting/corrupting the active bar,
+    interacts correctly with redirected output, and keeps all console
+    output on one stream (stderr).
+    """
+
+    def __init__(self, stream=None):
+        super().__init__()
+        self.stream = stream or sys.stderr
+
+    def emit(self, record):
+        try:
+            tqdm.write(self.format(record), file=self.stream)
+        except Exception:
+            self.handleError(record)
+
+
 def setup_logging(base_dir: Path, verbose: bool = False) -> logging.Logger:
     """Configure structured logging to file and console."""
     log_dir = base_dir / "logs"
@@ -94,8 +114,8 @@ def setup_logging(base_dir: Path, verbose: bool = False) -> logging.Logger:
         '%(asctime)s - %(levelname)s - %(message)s\n%(pathname)s:%(lineno)d\n'
     ))
     
-    # Console handler
-    ch = logging.StreamHandler(sys.stdout)
+    # Console handler (tqdm-safe, stderr)
+    ch = TqdmLoggingHandler()
     ch.setLevel(logging.INFO if not verbose else logging.DEBUG)
     ch.setFormatter(logging.Formatter('%(levelname)s: %(message)s'))
     
