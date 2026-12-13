@@ -1219,6 +1219,31 @@ class YearEpubStore:
                 (status, post_id))
         return cur.rowcount > 0
 
+    def get_post_fingerprint(self, post_id):
+        """Stored posts.fingerprint for one row, or None if absent."""
+        if self._conn is None:
+            return None
+        try:
+            row = self._conn.execute(
+                "SELECT fingerprint FROM posts WHERE id = ?",
+                (post_id,)).fetchone()
+        except sqlite3.Error:
+            return None
+        return row[0] if row else None
+
+    def touch_post_checked(self, post_id, ts) -> bool:
+        """Update only posts.last_checked_at; True if a row matched."""
+        if self._conn is None:
+            return False
+        try:
+            with self._conn:
+                cur = self._conn.execute(
+                    "UPDATE posts SET last_checked_at = ? WHERE id = ?",
+                    (ts, post_id))
+        except sqlite3.Error:
+            return False
+        return cur.rowcount > 0
+
     def close(self):
         if self._conn is not None:
             self._conn.close()
@@ -3210,7 +3235,8 @@ def _requested_formats(pdf, md, epub, warc, pdfa) -> list[str]:
 
 
 def _outcomes_result(requested, created, unsatisfied=(),
-                     pdf_dependency=False, hard_failure=False) -> dict:
+                     pdf_dependency=False, hard_failure=False,
+                     refresh_status=None) -> dict:
     """Build archive_post's per-format outcome dict.
 
     Each requested format maps to "created" (produced this run),
@@ -3229,6 +3255,8 @@ def _outcomes_result(requested, created, unsatisfied=(),
             result[fmt] = "reused"
     if pdf_dependency:
         result["pdf_dependency"] = True
+    if refresh_status:
+        result["_refresh"] = refresh_status
     if hard_failure and not requested:
         # No formats were requested, but the visit itself failed:
         # keep the failure visible to _post_fully_archived().
@@ -3461,6 +3489,41 @@ def _post_paths(base_dir: Path, post_info: dict, checkpoint: dict) -> dict:
     }
 
 
+def calculate_content_fingerprint(capture: dict) -> str:
+    """SHA-256 fingerprint of a normalized post capture (spec F4).
+
+    capture keys: html, comments, title, date, time, tags, security,
+    images (ordered source URLs). html/comments have whitespace runs
+    collapsed to single spaces (ends stripped); other scalar fields
+    are stringified with '' defaults, so missing keys never crash.
+    Reordering images changes the fingerprint.
+    """
+    capture = capture or {}
+
+    def _norm(value):
+        text = "" if value is None else str(value)
+        return re.sub(r"\s+", " ", text).strip()
+
+    def _text(key):
+        value = capture.get(key)
+        return "" if value is None else str(value)
+
+    raw_images = capture.get("images") or []
+    if isinstance(raw_images, str):
+        raw_images = [raw_images]
+    payload = json.dumps({
+        "html": _norm(capture.get("html")),
+        "comments": _norm(capture.get("comments")),
+        "title": _text("title"),
+        "date": _text("date"),
+        "time": _text("time"),
+        "tags": _text("tags"),
+        "security": _text("security"),
+        "images": [str(u) for u in raw_images],
+    }, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
 def assess_post_outputs(base_dir, post_info, checkpoint, *, pdf, md, epub,
                         warc, pdfa) -> dict:
     """Local preflight: which requested formats are already complete.
@@ -3501,6 +3564,7 @@ async def archive_post(
     context: BrowserContext, post_info: dict, base_dir: Path,
     checkpoint: dict, pdf: bool, md: bool, epub: bool, warc: bool,
     pdfa: bool, read_only: bool, pbar: tqdm,
+    refresh_post: bool = False,
 ) -> dict:
     """Archive a single LiveJournal post in multiple formats.
     
@@ -3587,6 +3651,12 @@ async def archive_post(
     # fmt -> (error text, exception, status) captured at each
     # per-format except site, threaded into the failure ledger.
     format_errors: dict = {}
+    # Content-refresh probe outcome (only when run() opted this post
+    # in): None/"unchanged"/"changed"/"failed"/"unavailable". Threaded
+    # into every return via _outcomes_result as result["_refresh"].
+    refresh_status = None
+    source_upserted = False
+    capture_fingerprint = None
     pdf_dependency = bool(pdfa and not pdf)
     page = None
 
@@ -3643,14 +3713,16 @@ async def archive_post(
                     status=status, exception=exc)
             return _outcomes_result(requested, created_this_run,
                                     unsatisfied=unsatisfied,
-                                    pdf_dependency=pdf_dependency)
+                                    pdf_dependency=pdf_dependency,
+                                    refresh_status=refresh_status)
         # Fully satisfied: drop any orphan legacy entry (no ledger
         # entry left for this post, e.g. failures predating it).
         if pid not in (checkpoint.get("post_failures") or {}):
             _clear_failed(checkpoint, url)
         add_unique(checkpoint, "checked", url)
         return _outcomes_result(requested, created_this_run,
-                                pdf_dependency=pdf_dependency)
+                                pdf_dependency=pdf_dependency,
+                                refresh_status=refresh_status)
 
     def _mark_source_unavailable():
         """Record source_status='unavailable' in the yearly DB (if
@@ -3684,8 +3756,9 @@ async def archive_post(
             return _outcomes_result(requested, created_this_run,
                                     pdf_dependency=pdf_dependency)
 
-        if not missing:
+        if not missing and not refresh_post:
             # Fully archived already: zero browser pages, zero writes.
+            # (A refresh candidate bypasses this and is probed below.)
             pid = post_identity_key(post_info)
             for fmt_key in requested:
                 clear_format_failure(checkpoint, pid, fmt_key)
@@ -3696,7 +3769,8 @@ async def archive_post(
                                     pdf_dependency=pdf_dependency)
 
         # Only PDF/A missing and a valid PDF exists: convert locally.
-        if missing == ["pdfa"] and _file_present(post_pdf_path):
+        if missing == ["pdfa"] and _file_present(post_pdf_path) \
+                and not refresh_post:
             try:
                 pdfa_result = convert_pdf_to_pdfa(post_pdf_path, pdfa_dir)
                 if pdfa_result is not None:
@@ -3732,10 +3806,13 @@ async def archive_post(
                     checkpoint, pid, url, fmt_key,
                     f"HTTP {goto_status} (source unavailable)",
                     kind="permanent")
+            if refresh_post:
+                refresh_status = "unavailable"
             return _outcomes_result(requested, created_this_run,
                                     unsatisfied=missing,
                                     pdf_dependency=pdf_dependency,
-                                    hard_failure=True)
+                                    hard_failure=True,
+                                    refresh_status=refresh_status)
 
         # Wait a bit for page to stabilize
         await page.wait_for_timeout(int(DEFAULT_PAGE_PAUSE * 1000))
@@ -3780,20 +3857,84 @@ async def archive_post(
                 record_format_failure(
                     checkpoint, pid, url, fmt_key,
                     "Could not extract content: entry selector missing")
+            if refresh_post:
+                refresh_status = "failed"
             return _outcomes_result(requested, created_this_run,
                                     unsatisfied=missing,
                                     pdf_dependency=pdf_dependency,
-                                    hard_failure=True)
+                                    hard_failure=True,
+                                    refresh_status=refresh_status)
 
         logger.debug(
             f"Post metadata - Date: {date_str}, Time: {time_str}, "
             f"Title: {sanitize_filename(stored_title)}")
 
+        # Capture + fingerprint: always computed (from the pristine
+        # entry markup, before embed rewrites img srcs) so every
+        # yearly-DB source record carries it. Comments are not
+        # extracted separately yet, hence "" (F5 will fill this in).
+        capture_images = []
+        for _img in entry_div.find_all("img"):
+            _src = _img.get("src") or ""
+            if _src.startswith("//"):
+                _src = "https:" + _src
+            if _src.startswith("http"):
+                capture_images.append(_src)
+        capture_fingerprint = calculate_content_fingerprint({
+            "html": str(entry_div), "comments": "",
+            "title": stored_title, "date": date_str, "time": time_str,
+            "tags": "", "security": "", "images": capture_images,
+        })
+
+        if refresh_post:
+            pid_epub = epub_entry_id(url, stored_title, epub_date)
+            db_fingerprint = None
+            try:
+                if epub_db_path(base_dir, int(year)).exists():
+                    with YearEpubStore(base_dir, int(year),
+                                       create=False) as _store:
+                        db_fingerprint = _store.get_post_fingerprint(
+                            pid_epub)
+            except Exception as e:
+                logger.debug(f"Refresh fingerprint lookup failed: {e}")
+            if db_fingerprint is not None \
+                    and db_fingerprint == capture_fingerprint:
+                refresh_status = "unchanged"
+                # Keep the preflight missing set: only genuinely
+                # missing formats are generated below (usually none).
+                try:
+                    if epub_db_path(base_dir, int(year)).exists():
+                        with YearEpubStore(base_dir, int(year)) as _store:
+                            _store.touch_post_checked(
+                                pid_epub, _utc_now_iso())
+                except Exception as e:
+                    logger.debug(f"Could not touch last_checked_at: {e}")
+                if not missing:
+                    # Unchanged and fully archived: the touch above
+                    # is the only write; no artifact regeneration.
+                    pid = post_identity_key(post_info)
+                    for fmt_key in requested:
+                        clear_format_failure(checkpoint, pid, fmt_key)
+                    if pid not in (checkpoint.get("post_failures")
+                                   or {}):
+                        _clear_failed(checkpoint, url)
+                    add_unique(checkpoint, "checked", url)
+                    return _outcomes_result(
+                        requested, created_this_run,
+                        pdf_dependency=pdf_dependency,
+                        refresh_status=refresh_status)
+            else:
+                refresh_status = "changed"
+                # Force regeneration of every enabled format from
+                # this capture; the source upsert below stores the
+                # new revision together with its fingerprint.
+                missing_set = set(requested)
+
         # Generate PDF (pdfa implies needing the PDF source); regenerate
         # when the preflight found it missing/invalid.
         if "pdf" in missing_set or (
             "pdfa" in missing_set and not _file_present(post_pdf_path)
-        ):
+        ) or (refresh_post and refresh_status == "changed"):
             try:
                 pdf_dir.mkdir(parents=True, exist_ok=True)
                 await page.pdf(path=str(post_pdf_path), format="A4", print_background=True)
@@ -3870,6 +4011,9 @@ async def archive_post(
                         "title": stored_title,
                         "date": epub_date,
                         "html": str(entry_div),
+                        "fingerprint": capture_fingerprint,
+                        "last_checked_at": _utc_now_iso(),
+                        "source_status": "ok",
                     }
                     # Content goes to the yearly SQLite store
                     # immediately (binary media deduplicated by
@@ -3878,6 +4022,7 @@ async def archive_post(
                     # (Ruling 7) so MD image recovery works locally.
                     with YearEpubStore(base_dir, int(year)) as store:
                         store.upsert_post(epub_entry, image_records)
+                    source_upserted = True
                     if need_epub:
                         created_this_run.add("epub")
 
@@ -3901,10 +4046,38 @@ async def archive_post(
                 format_errors["warc"] = (str(e), e, None)
                 logger.error(f"Failed to save WARC: {e}", exc_info=True)
 
+        # Refresh-changed capture with no MD/EPUB source write above
+        # (e.g. PDF-only, or MD with no images): still store the new
+        # source revision + fingerprint so the next refresh can
+        # compare. Skipped when any generation failed, so a failed
+        # format never silently replaces the stored fingerprint;
+        # the F2 failure record drives recovery instead.
+        if refresh_post and refresh_status == "changed" \
+                and not source_upserted and not format_errors:
+            try:
+                with YearEpubStore(base_dir, int(year)) as store:
+                    store.upsert_post({
+                        "url": url, "title": stored_title,
+                        "date": epub_date, "html": str(entry_div),
+                        "fingerprint": capture_fingerprint,
+                        "last_checked_at": _utc_now_iso(),
+                        "source_status": "ok",
+                    }, image_records)
+                source_upserted = True
+            except Exception as e:
+                logger.error(f"Could not store refreshed source: {e}")
+
         return _finish()
 
     except Exception as e:
         logger.error(f"Failed to archive {url}: {e}", exc_info=True)
+        if refresh_post:
+            _status = getattr(e, "status", None)
+            if _status in (404, 410) or "404" in str(e) \
+                    or "410" in str(e):
+                refresh_status = "unavailable"
+            else:
+                refresh_status = "failed"
         if "404" in str(e) or "410" in str(e):
             _mark_source_unavailable()
         try:
@@ -3929,7 +4102,8 @@ async def archive_post(
         return _outcomes_result(requested, created_this_run,
                                 unsatisfied=unsatisfied,
                                 pdf_dependency=pdf_dependency,
-                                hard_failure=True)
+                                hard_failure=True,
+                                refresh_status=refresh_status)
 
     finally:
         if page is not None:
@@ -4599,6 +4773,26 @@ async def run(args):
     if getattr(args, "retry_failed_only", False):
         return await _run_recovery(args, base_dir, checkpoint)
 
+    # Content refresh (F4): opt-in only, and ignored in read-only
+    # and --retry-failed-only modes (the latter returned above).
+    # Default (0 / False) leaves normal preflight behavior unchanged:
+    # complete posts are never reopened.
+    try:
+        refresh_posts_days = int(
+            getattr(args, "refresh_posts_days", 0) or 0)
+    except (TypeError, ValueError):
+        refresh_posts_days = 0
+    refresh_posts_days = max(0, refresh_posts_days)
+    refresh_posts_all = bool(getattr(args, "refresh_posts_all", False))
+    refresh_enabled = bool(
+        not args.read_only
+        and (refresh_posts_all or refresh_posts_days > 0))
+    strict = bool(getattr(args, "strict", False))
+    refresh_today = datetime.date.today()
+    refresh_checked = refresh_unchanged = refresh_changed = 0
+    refresh_failed = refresh_unavailable = 0
+    strict_abort = False
+
     # Legacy EPUB migration (normal mode only): move checkpoint
     # refs/inline entries into the yearly SQLite stores before the
     # browser opens. Legacy files are never deleted.
@@ -4699,10 +4893,27 @@ async def run(args):
     with tqdm(total=total, desc="Archiving posts",
               unit="post") as pbar:
         for idx, post_info in enumerate(checkpoint["posts"], 1):
+            is_refresh_candidate = False
+            if refresh_enabled:
+                if refresh_posts_all:
+                    is_refresh_candidate = True
+                elif refresh_posts_days > 0:
+                    try:
+                        post_day = datetime.date.fromisoformat(
+                            str(post_info.get("date") or "")[:10])
+                    except (TypeError, ValueError):
+                        post_day = None
+                    is_refresh_candidate = (
+                        post_day is not None
+                        and (refresh_today - post_day).days
+                        <= refresh_posts_days)
+            if is_refresh_candidate:
+                refresh_checked += 1
             result = await archive_post(
                 context, post_info, base_dir, checkpoint,
                 pdf=args.pdf, md=args.md, epub=args.epub, warc=args.warc,
-                pdfa=args.pdfa, read_only=args.read_only, pbar=pbar
+                pdfa=args.pdfa, read_only=args.read_only, pbar=pbar,
+                refresh_post=is_refresh_candidate,
             )
 
             stats.record_result(result, enabled_formats)
@@ -4713,7 +4924,38 @@ async def run(args):
                 failed_count += 1
                 stats.partially_archived += 1
 
+            # Refresh counters. A failed probe (fetch/capture) keeps
+            # the post's pre-existing completeness above; it is only
+            # counted here, plus as a changed-post failure when
+            # regeneration of a changed post stayed incomplete.
+            refresh_outcome = result.get("_refresh") \
+                if isinstance(result, dict) else None
+            refresh_post_failed = False
+            if is_refresh_candidate:
+                if refresh_outcome == "unchanged":
+                    refresh_unchanged += 1
+                elif refresh_outcome == "changed":
+                    refresh_changed += 1
+                    if not _post_fully_archived(result):
+                        refresh_failed += 1
+                        refresh_post_failed = True
+                elif refresh_outcome in ("failed", "unavailable"):
+                    refresh_failed += 1
+                    refresh_post_failed = True
+                    if refresh_outcome == "unavailable":
+                        refresh_unavailable += 1
+                elif not _post_fully_archived(result):
+                    # No _refresh reported (legacy fakes): fall back
+                    # to the pre-existing completeness verdict.
+                    refresh_failed += 1
+                    refresh_post_failed = True
+
             pbar.update(1)
+            if strict and is_refresh_candidate and refresh_post_failed:
+                logger.error(
+                    "Stopping after first refresh failure (--strict)")
+                strict_abort = True
+                break
             # Periodic saves: EPUB sources live in the yearly
             # SQLite stores (durable per post), so serializing
             # the checkpoint after every post is wasted work. A
@@ -4866,10 +5108,16 @@ async def run(args):
     for line in format_summary(stats, epub_year_reports, base_dir, args,
                                checkpoint=checkpoint):
         logger.info(line)
+    if refresh_enabled:
+        logger.info(
+            f"Content refresh: checked={refresh_checked} "
+            f"unchanged={refresh_unchanged} changed={refresh_changed} "
+            f"failed={refresh_failed} "
+            f"source_unavailable={refresh_unavailable}")
     logger.info("=" * 60)
 
     return 0 if (stats.exit_ok() and failed_count == 0
-                 and not book_failed) else 1
+                 and not book_failed and not strict_abort) else 1
 
 # -------------------- CLI --------------------
 def _refresh_months_type(value) -> int:
@@ -4885,6 +5133,21 @@ def _refresh_months_type(value) -> int:
             f"invalid --refresh-months value: {value!r} "
             "(expected a non-negative integer)")
     return months
+
+
+def _refresh_posts_days_type(value) -> int:
+    """argparse type for --refresh-posts-days: a non-negative integer."""
+    try:
+        days = int(value)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError(
+            f"invalid --refresh-posts-days value: {value!r} "
+            "(expected a non-negative integer)")
+    if days < 0:
+        raise argparse.ArgumentTypeError(
+            f"invalid --refresh-posts-days value: {value!r} "
+            "(expected a non-negative integer)")
+    return days
 
 
 def _rescan_type(value) -> str:
@@ -4918,6 +5181,7 @@ def build_parser() -> argparse.ArgumentParser:
     retry_failed_only = os.getenv("LJ_RETRY_FAILED_ONLY", "0") == "1"
     retry_permanent = os.getenv("LJ_RETRY_PERMANENT", "0") == "1"
     strict = os.getenv("LJ_STRICT", "0") == "1"
+    refresh_posts_all = os.getenv("LJ_REFRESH_POSTS_ALL", "0") == "1"
 
     parser = argparse.ArgumentParser(
         description="LiveJournal Archiver - Archive your LJ posts with comments",
@@ -4965,6 +5229,8 @@ Environment Variables:
   LJ_RETRY_FAILED_ONLY - Archive-wide failure-only recovery (default: 0)
   LJ_RETRY_PERMANENT  - Also retry permanent failures in recovery (default: 0)
   LJ_STRICT           - Recovery: stop at first unrecovered failure (default: 0)
+  LJ_REFRESH_POSTS_DAYS - Content refresh window in days (default: 0 = off)
+  LJ_REFRESH_POSTS_ALL  - Content refresh for all posts in range (default: 0)
         """
     )
     
@@ -5031,6 +5297,22 @@ Environment Variables:
                        help="Force re-fetch of calendar months: 'all' "
                             "or a 4-digit year (default: None, or "
                             "LJ_RESCAN)")
+
+    # Content-refresh options (F4): env defaults are strings so
+    # argparse applies the type validator at parse time too (an
+    # invalid LJ_REFRESH_POSTS_DAYS exits 2, like a bad flag).
+    parser.add_argument("--refresh-posts-days",
+                       type=_refresh_posts_days_type,
+                       default=os.getenv("LJ_REFRESH_POSTS_DAYS", "0"),
+                       help="Reopen posts published within the last N "
+                            "days to check for edits and regenerate "
+                            "changed ones (default: 0 = off, or "
+                            "LJ_REFRESH_POSTS_DAYS)")
+    parser.add_argument("--refresh-posts-all",
+                       action=argparse.BooleanOptionalAction,
+                       default=refresh_posts_all,
+                       help="Content refresh for all posts in range "
+                            "(default: off, or LJ_REFRESH_POSTS_ALL)")
 
     return parser
 

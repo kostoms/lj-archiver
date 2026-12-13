@@ -22,6 +22,11 @@ ENV_VARS = [
     "LJ_VERBOSE",
     "LJ_REFRESH_MONTHS",
     "LJ_RESCAN",
+    "LJ_REFRESH_POSTS_DAYS",
+    "LJ_REFRESH_POSTS_ALL",
+    "LJ_RETRY_FAILED_ONLY",
+    "LJ_RETRY_PERMANENT",
+    "LJ_STRICT",
 ]
 
 
@@ -184,6 +189,8 @@ def test_help_lists_all_env_vars_with_defaults():
         "LJ_READ_ONLY",
         # F1b entries
         "LJ_REFRESH_MONTHS", "LJ_RESCAN",
+        # F4 entries
+        "LJ_REFRESH_POSTS_DAYS", "LJ_REFRESH_POSTS_ALL",
     ):
         assert name in help_text, name
 
@@ -233,4 +240,44 @@ def test_rescan_bogus_exits_2():
 def test_refresh_months_negative_exits_2():
     with pytest.raises(SystemExit) as excinfo:
         parse([*CREDS, "--refresh-months", "-1"])
+    assert excinfo.value.code == 2
+
+
+# -- --refresh-posts-days / --refresh-posts-all (F4) ---------------------------
+
+def test_refresh_posts_defaults_off():
+    args = parse(CREDS)
+    assert args.refresh_posts_days == 0
+    assert args.refresh_posts_all is False
+
+
+def test_refresh_posts_days_from_env(monkeypatch):
+    monkeypatch.setenv("LJ_REFRESH_POSTS_DAYS", "90")
+    assert parse(CREDS).refresh_posts_days == 90
+
+
+def test_refresh_posts_all_from_env(monkeypatch):
+    monkeypatch.setenv("LJ_REFRESH_POSTS_ALL", "1")
+    assert parse(CREDS).refresh_posts_all is True
+
+
+def test_refresh_posts_flags():
+    args = parse([*CREDS, "--refresh-posts-days", "30",
+                  "--refresh-posts-all"])
+    assert args.refresh_posts_days == 30
+    assert args.refresh_posts_all is True
+    args = parse([*CREDS, "--no-refresh-posts-all"])
+    assert args.refresh_posts_all is False
+
+
+def test_refresh_posts_days_negative_exits_2():
+    with pytest.raises(SystemExit) as excinfo:
+        parse([*CREDS, "--refresh-posts-days", "-1"])
+    assert excinfo.value.code == 2
+
+
+def test_refresh_posts_days_negative_env_exits_2(monkeypatch):
+    monkeypatch.setenv("LJ_REFRESH_POSTS_DAYS", "-5")
+    with pytest.raises(SystemExit) as excinfo:
+        parse(CREDS)
     assert excinfo.value.code == 2

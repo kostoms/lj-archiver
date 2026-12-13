@@ -34,6 +34,8 @@ for _key, _value in {
     "LJ_IMAGE_PROXY": "auto",
     "LJ_REFRESH_MONTHS": "2",
     "LJ_RESCAN": "",
+    "LJ_REFRESH_POSTS_DAYS": "0",
+    "LJ_REFRESH_POSTS_ALL": "0",
 }.items():
     os.environ[_key] = _value
 
