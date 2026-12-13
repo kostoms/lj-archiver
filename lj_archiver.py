@@ -2012,13 +2012,45 @@ class YearEpubStore:
         self.media_dir = epub_media_dir(base_dir, year)
         self._conn = None
         self.missing = False
+        # True only for a validated create=False connection; drives
+        # the -wal/-shm cleanup in close() (see there).
+        self._read_only_validated = False
         if create:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
             self._conn = sqlite3.connect(str(self.db_path))
             self._conn.row_factory = sqlite3.Row
             self._conn.execute("PRAGMA foreign_keys=ON")
-            # Default (DELETE) journal mode: read-only opens must
-            # create no -wal/-shm sidecar files.
+            # Multi-process hardening: another process may hold the
+            # same yearly DB open and write concurrently, so wait
+            # out lock contention (30s) instead of failing with
+            # "database is locked", and use WAL so writers/readers
+            # do not block each other. WAL is a persistent per-file
+            # setting: mode=ro connections can read WAL databases
+            # on local disk while the -wal/-shm sidecars are
+            # accessible (a ro open may recreate them transiently;
+            # close() cleans them up again). Both pragmas are
+            # best-effort: some filesystems reject WAL, and that
+            # must never fail opening the store (busy_timeout alone
+            # still serialises writers safely in DELETE mode).
+            try:
+                self._conn.execute("PRAGMA busy_timeout=30000")
+            except sqlite3.Error as e:
+                logger.debug(
+                    f"EPUB database {self.db_path}: busy_timeout "
+                    f"pragma failed ({e}); continuing without it")
+            try:
+                row = self._conn.execute(
+                    "PRAGMA journal_mode=WAL").fetchone()
+                if row is None or str(row[0]).lower() != "wal":
+                    logger.warning(
+                        f"EPUB database {self.db_path}: WAL journal "
+                        f"mode unavailable "
+                        f"({row[0] if row else 'no result'}); "
+                        "continuing in the existing journal mode")
+            except sqlite3.Error as e:
+                logger.debug(
+                    f"EPUB database {self.db_path}: WAL pragma "
+                    f"failed ({e}); continuing without WAL")
             self._conn.executescript(_YEAR_SCHEMA)
             existing_version = self._read_schema_version()
             if existing_version is None or \
@@ -2038,9 +2070,21 @@ class YearEpubStore:
                 )
         elif self.db_path.exists():
             uri = f"file:{self.db_path.as_posix()}?mode=ro"
-            self._conn = sqlite3.connect(uri, uri=True)
+            # Read-only connections never set WAL (a ro connection
+            # must not change persistent settings or create files
+            # beyond what SQLite itself needs to read a WAL DB);
+            # they only wait out lock contention like writers do.
+            # PRAGMA busy_timeout on a ro connection is allowed and
+            # writes nothing; timeout=30 covers the connect itself.
+            self._conn = sqlite3.connect(uri, uri=True, timeout=30)
             self._conn.row_factory = sqlite3.Row
             self._conn.execute("PRAGMA foreign_keys=ON")
+            try:
+                self._conn.execute("PRAGMA busy_timeout=30000")
+            except sqlite3.Error as e:
+                logger.debug(
+                    f"EPUB database {self.db_path}: busy_timeout "
+                    f"pragma failed ({e}); continuing without it")
             try:
                 version = self._read_schema_version()
             except sqlite3.Error as e:
@@ -2056,6 +2100,8 @@ class YearEpubStore:
                         f"schema version {version!r}; treating as missing")
                 self.close()
                 self.missing = True
+            else:
+                self._read_only_validated = True
         else:
             self.missing = True
 
@@ -2487,10 +2533,48 @@ class YearEpubStore:
             return []
         return [dict(r) for r in rows]
 
+    def _cleanup_readonly_wal_sidecars(self):
+        """Remove -wal/-shm recreated by a read-only open, if safe.
+
+        SQLite deletes the WAL sidecars only when the last open
+        connection closes, and a mode=ro connection does not do
+        that cleanup: it leaves a 0-byte -wal and a -shm behind.
+        That would break the read-only zero-modification guarantee
+        (whole-tree snapshots) for WAL databases. A brief rw probe
+        connection restores it safely: SQLite removes the sidecars
+        only when the probe is the last remaining connection, so
+        a concurrently running writer process is never disturbed.
+        Best-effort: on truly read-only media the probe fails and
+        the sidecars simply remain, as after a crashed writer.
+        """
+        db = str(self.db_path)
+        if not self.db_path.exists():
+            return
+        if not (Path(db + "-wal").exists()
+                or Path(db + "-shm").exists()):
+            return
+        try:
+            probe = sqlite3.connect(db, timeout=5)
+            try:
+                # Touching the DB in WAL mode (not SELECT 1) joins
+                # the wal-index; closing as last connection then
+                # checkpoints and unlinks the sidecars.
+                probe.execute("PRAGMA journal_mode").fetchone()
+            finally:
+                probe.close()
+        except sqlite3.Error as e:
+            logger.debug(
+                f"EPUB database {self.db_path}: read-only WAL "
+                f"sidecar cleanup skipped ({e})")
+
     def close(self):
         if self._conn is not None:
-            self._conn.close()
+            conn = self._conn
             self._conn = None
+            conn.close()
+            if getattr(self, "_read_only_validated", False):
+                self._read_only_validated = False
+                self._cleanup_readonly_wal_sidecars()
 
     def __enter__(self):
         return self

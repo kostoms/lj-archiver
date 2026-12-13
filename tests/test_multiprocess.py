@@ -6,9 +6,12 @@ and P3 sqlite/epub concurrency append their tests to this file.
 
 import asyncio
 import copy
+import hashlib
 import json
 import os
+import sqlite3
 import time
+from pathlib import Path
 
 import pytest
 
@@ -947,3 +950,178 @@ def test_collect_due_months_save_false_creates_no_claims(
         RoutingPage(), "https://example.livejournal.com", cp, tmp_path,
         "alice", 2026, 2026, today=date(2026, 6, 15), save=False))
     assert not (tmp_path / ".claims").exists()
+
+
+# ===========================================================================
+# P3: SQLite/EPUB concurrency hardening (busy_timeout/WAL, EPUB tmp names)
+# ===========================================================================
+
+def _p3_entry(post_id, i):
+    return {"id": post_id,
+            "url": f"https://alice.livejournal.com/2024/07/01/"
+                   f"{post_id}.html",
+            "title": f"Post {post_id}",
+            "date": f"2024-07-{(i % 28) + 1:02d} 10:00",
+            "html": "<p>x</p>"}
+
+
+def _p3_image(i, letter):
+    return {"ordinal": 1,
+            "source_url": f"https://example.com/{letter}{i}.jpg",
+            "local_name": f"{letter}{i}.jpg", "status": "downloaded",
+            "data": f"IMG-{letter}-{i}".encode(),
+            "error": "", "attempts": 1}
+
+
+def _sidecars(tmp_path, year=2024):
+    db = lj_archiver.epub_db_path(tmp_path, year)
+    return (tmp_path / "epub" / str(year) / "epub-data"
+            / (db.name + "-wal"),
+            tmp_path / "epub" / str(year) / "epub-data"
+            / (db.name + "-shm"))
+
+
+def test_two_writer_stores_interleave_upserts_no_lock_errors(tmp_path):
+    store_a = lj_archiver.YearEpubStore(tmp_path, 2024, create=True)
+    store_b = lj_archiver.YearEpubStore(tmp_path, 2024, create=True)
+    try:
+        # Both writer connections wait out contention (30s) instead
+        # of failing with "database is locked".
+        for store in (store_a, store_b):
+            busy = store._conn.execute(
+                "PRAGMA busy_timeout").fetchone()[0]
+            assert busy == 30000
+        for i in range(25):
+            store_a.upsert_post(
+                _p3_entry(f"a-{i}", i), [_p3_image(i, "a")])
+            store_b.upsert_post(
+                _p3_entry(f"b-{i}", i), [_p3_image(i, "b")])
+    finally:
+        store_a.close()
+        store_b.close()
+
+    db = lj_archiver.epub_db_path(tmp_path, 2024)
+    raw = sqlite3.connect(str(db))
+    try:
+        mode = raw.execute("PRAGMA journal_mode").fetchone()[0]
+        assert mode == "wal"
+        count = raw.execute(
+            "SELECT COUNT(*) FROM posts").fetchone()[0]
+        assert count == 50
+    finally:
+        raw.close()
+
+    with lj_archiver.YearEpubStore(tmp_path, 2024) as store:
+        assert len(store.list_posts()) == 50
+        sha_a0 = hashlib.sha256(b"IMG-a-0").hexdigest()
+        assert store.get_post("a-0")["images"][0][
+            "image_sha256"] == sha_a0
+        sha_b24 = hashlib.sha256(b"IMG-b-24").hexdigest()
+        assert store.get_post("b-24")["images"][0][
+            "image_sha256"] == sha_b24
+
+
+def test_readonly_store_on_wal_db_works_and_leaves_no_sidecars(
+        tmp_path):
+    with lj_archiver.YearEpubStore(tmp_path, 2024,
+                                   create=True) as store:
+        pid = store.upsert_post(
+            _p3_entry("ro-1", 0), [_p3_image(0, "r")])
+    db = lj_archiver.epub_db_path(tmp_path, 2024)
+    wal, shm = _sidecars(tmp_path)
+    # Last writer close checkpoints and removes the sidecars.
+    assert not wal.exists() and not shm.exists()
+    raw = sqlite3.connect(str(db))
+    try:
+        mode = raw.execute("PRAGMA journal_mode").fetchone()[0]
+    finally:
+        raw.close()
+    assert mode == "wal"
+    before = db.read_bytes()
+
+    ro = lj_archiver.YearEpubStore(tmp_path, 2024, create=False)
+    assert ro.missing is False
+    busy = ro._conn.execute("PRAGMA busy_timeout").fetchone()[0]
+    assert busy == 30000
+    post = ro.get_post(pid)
+    assert post["title"] == "Post ro-1"
+    ok, _reason = ro.verify_post(pid)
+    assert ok is True
+    ro.close()
+
+    # Read-only zero-modification guarantee on a WAL database: a
+    # mode=ro open may transiently create -wal/-shm, but closing the
+    # store must leave the tree exactly as it was.
+    assert db.read_bytes() == before
+    assert not wal.exists() and not shm.exists()
+
+
+def test_readonly_close_while_writer_active_does_not_disturb(
+        tmp_path):
+    writer = lj_archiver.YearEpubStore(tmp_path, 2024, create=True)
+    pid1 = writer.upsert_post(_p3_entry("live-1", 0), [_p3_image(0, "l")])
+    # A read-only store closing while the writer is still open must
+    # not disturb the writer (its WAL sidecar cleanup is a probe
+    # connection, and SQLite only removes sidecars when the probe
+    # is the last connection).
+    ro = lj_archiver.YearEpubStore(tmp_path, 2024, create=False)
+    assert ro.get_post(pid1)["title"] == "Post live-1"
+    ro.close()
+    pid2 = writer.upsert_post(_p3_entry("live-2", 1), [_p3_image(1, "l")])
+    writer.close()
+
+    wal, shm = _sidecars(tmp_path)
+    assert not wal.exists() and not shm.exists()
+    with lj_archiver.YearEpubStore(tmp_path, 2024,
+                                   create=False) as store:
+        assert store.get_post(pid1) is not None
+        assert store.get_post(pid2) is not None
+        assert len(store.list_posts()) == 2
+    assert not wal.exists() and not shm.exists()
+
+
+def test_readonly_store_missing_db_creates_no_db_file(tmp_path):
+    store = lj_archiver.YearEpubStore(tmp_path, 2024, create=False)
+    assert store.missing is True
+    assert store.get_post("whatever") is None
+    assert store.list_posts() == []
+    store.close()
+    assert not lj_archiver.epub_db_path(tmp_path, 2024).exists()
+    assert not (tmp_path / "epub").exists()
+
+
+def test_build_year_epub_tmp_path_unique_per_build(
+        tmp_path, monkeypatch):
+    with lj_archiver.YearEpubStore(tmp_path, 2024,
+                                   create=True) as store:
+        pid = store.upsert_post(_p3_entry("epub-1", 0), [])
+    target = lj_archiver.epub_book_path(tmp_path, "alice", 2024)
+
+    real_replace = os.replace
+    replaced = []
+
+    def spy(src, dst):
+        replaced.append((Path(src), Path(dst)))
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", spy)
+    report1 = lj_archiver.build_year_epub(
+        tmp_path, "alice", 2024, [pid])
+    report2 = lj_archiver.build_year_epub(
+        tmp_path, "alice", 2024, [pid])
+    assert report1["status"] == report2["status"] == "SUCCESS"
+    assert target.is_file()
+
+    book_srcs = [src for src, dst in replaced if dst == target]
+    assert len(book_srcs) == 2
+    # Two builds (e.g. two processes building the same year) must
+    # never share a tmp path.
+    assert book_srcs[0] != book_srcs[1]
+    for src in book_srcs:
+        assert src.parent == target.parent
+        assert src.name.startswith(".")
+        assert ".tmp." in src.name
+        assert str(os.getpid()) in src.name
+    leftovers = [p for p in target.parent.iterdir()
+                 if ".tmp." in p.name]
+    assert leftovers == []
