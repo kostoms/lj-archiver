@@ -824,11 +824,7 @@ async def embed_images_and_save(soup: BeautifulSoup, md_post_dir: Path,
     downloaded = 0
     records: list[dict] = []
 
-    for idx, img_tag in enumerate(soup.find_all("img"), start=1):
-        src = _image_candidate_url(img_tag, post_url)
-        if not src or not src.startswith("http"):
-            continue
-
+    for idx, img_tag, src in _image_candidates(soup, post_url):
         ext = Path(urlparse(src).path).suffix or ".jpg"
         local_name = f"{date_str}-{idx}{ext}"
         record = {
@@ -1216,6 +1212,35 @@ def _image_candidate_url(img_tag, post_url=""):
         if value:
             return _resolve_image_url(value, post_url)
     return None
+
+
+def _image_candidates(container, post_url=""):
+    """Ordered (ordinal, img_tag, url) embed candidates in container.
+
+    Shared by embed_images_and_save and the content-refresh
+    fingerprint probe so both pick exactly the same source per
+    <img> (see _image_candidate_url). Ordinal is the 1-based index
+    among ALL <img> tags (the embed local-name rule); only
+    http/https URLs are candidates.
+    """
+    candidates = []
+    if container is None:
+        return candidates
+    try:
+        img_tags = container.find_all("img")
+    except Exception:
+        return candidates
+    for idx, img_tag in enumerate(img_tags, start=1):
+        src = _image_candidate_url(img_tag, post_url)
+        if src and src.startswith(("http://", "https://")):
+            candidates.append((idx, img_tag, src))
+    return candidates
+
+
+def _image_candidate_urls(container, post_url=""):
+    """Ordered resolved candidate URLs (fingerprint image list)."""
+    return [src for _idx, _tag, src in _image_candidates(container,
+                                                         post_url)]
 
 
 def _sniff_image_ext(data: bytes) -> str | None:
@@ -4260,6 +4285,85 @@ def _post_paths(base_dir: Path, post_info: dict, checkpoint: dict) -> dict:
     }
 
 
+def extract_post_meta(soup) -> dict:
+    """Best-effort post tags/security from page markup.
+
+    Returns {"tags": [...], "security": str}: tag texts from
+    a[rel~=tag], .post-tags a and [class*='tags'] a anchors
+    (deduplicated, stripped, in document order), and security
+    from a [class*='security'] element's title/text, else a
+    .post-meta [class*='lock'] (then any lock marker) title/text.
+    Limitation: selector-based and best-effort only; when the
+    markup differs (or soup is None) tags=[] and security=""
+    are returned, never an exception.
+    """
+    tags: list[str] = []
+    if soup is None:
+        return {"tags": tags, "security": ""}
+    # Collect matching anchors from every selector, then walk the
+    # document once so tag order is document order (deduplicated).
+    matched: set[int] = set()
+    for selector in ("a[rel~=tag]", ".post-tags a", "[class*='tags'] a"):
+        try:
+            anchors = soup.select(selector) or []
+        except Exception:
+            continue
+        for anchor in anchors:
+            matched.add(id(anchor))
+    seen: set[str] = set()
+    try:
+        all_anchors = soup.find_all("a") or []
+    except Exception:
+        all_anchors = []
+    for anchor in all_anchors:
+        if id(anchor) not in matched:
+            continue
+        try:
+            text = re.sub(r"\s+", " ", anchor.get_text(" ", strip=True))
+            text = text.strip()
+        except Exception:
+            continue
+        if text and text not in seen:
+            seen.add(text)
+            tags.append(text)
+
+    def _meta_value(element):
+        # Title attr (often the real label, e.g. on a lock icon)
+        # wins over element text; descendants' titles count too.
+        title = re.sub(r"\s+", " ",
+                       str(element.get("title") or "")).strip()
+        if title:
+            return title
+        for child in element.find_all(attrs={"title": True}) or []:
+            title = re.sub(r"\s+", " ",
+                           str(child.get("title") or "")).strip()
+            if title:
+                return title
+        text = re.sub(r"\s+", " ",
+                      element.get_text(" ", strip=True)).strip()
+        # Security labels are short; long text is page content.
+        return text if len(text) <= 64 else ""
+
+    security = ""
+    for selector in ("[class*='security']", ".post-meta [class*='lock']",
+                     "[class*='lock']"):
+        try:
+            elements = soup.select(selector)
+        except Exception:
+            continue
+        for element in elements or []:
+            try:
+                value = _meta_value(element)
+            except Exception:
+                continue
+            if value:
+                security = value
+                break
+        if security:
+            break
+    return {"tags": tags, "security": security}
+
+
 def calculate_content_fingerprint(capture: dict) -> str:
     """SHA-256 fingerprint of a normalized post capture (spec F4).
 
@@ -4277,7 +4381,14 @@ def calculate_content_fingerprint(capture: dict) -> str:
 
     def _text(key):
         value = capture.get(key)
-        return "" if value is None else str(value)
+        if value is None:
+            return ""
+        # A tag list joins like its plain string form, so the
+        # legacy "" and the new [] fingerprint identically.
+        if isinstance(value, (list, tuple)):
+            return ", ".join(str(v).strip() for v in value
+                             if str(v).strip())
+        return str(value)
 
     raw_images = capture.get("images") or []
     if isinstance(raw_images, str):
@@ -4305,7 +4416,8 @@ def build_markdown_front_matter(title="", date="", time="", url="",
     is included whenever it is not None, including 0). Every string
     value is emitted via json.dumps(..., ensure_ascii=False) -- a
     valid YAML double-quoted scalar -- so no unescaped user data is
-    ever concatenated into the block.
+    ever concatenated into the block. A list value (tags) dumps as
+    a JSON array, a valid YAML flow sequence.
     """
     pairs = (
         ("title", title), ("date", date), ("time", time),
@@ -4316,8 +4428,15 @@ def build_markdown_front_matter(title="", date="", time="", url="",
     for key, value in pairs:
         if value is None or value == "":
             continue
-        lines.append(
-            f"{key}: {json.dumps(str(value), ensure_ascii=False)}")
+        if isinstance(value, (list, tuple)):
+            if not value:
+                continue
+            # JSON array is a valid YAML flow sequence.
+            dumped = json.dumps([str(v) for v in value],
+                                ensure_ascii=False)
+        else:
+            dumped = json.dumps(str(value), ensure_ascii=False)
+        lines.append(f"{key}: {dumped}")
     if comment_count is not None:
         lines.append(
             f"comment_count: {json.dumps(int(comment_count))}")
@@ -4961,17 +5080,18 @@ async def archive_post(
             f"expanders_found={comments_info['expanders_found']} "
             f"clicked={comments_info['expanders_clicked']} "
             f"failed={comments_info['expanders_failed']}")
-        capture_images = []
-        for _img in entry_div.find_all("img"):
-            _src = _img.get("src") or ""
-            if _src.startswith("//"):
-                _src = "https:" + _src
-            if _src.startswith("http"):
-                capture_images.append(_src)
+        # Fingerprint parity: images use the embed pipeline's own
+        # candidate rules (srcset>src>data-src>data-original), and
+        # tags/security come from best-effort markup extraction
+        # (see extract_post_meta), not hard-coded empties.
+        post_meta = extract_post_meta(soup)
+        capture_images = _image_candidate_urls(entry_div, url)
         capture_fingerprint = calculate_content_fingerprint({
             "html": str(entry_div), "comments": comments_html,
             "title": stored_title, "date": date_str, "time": time_str,
-            "tags": "", "security": "", "images": capture_images,
+            "tags": post_meta["tags"],
+            "security": post_meta["security"],
+            "images": capture_images,
         })
 
         if refresh_post:
@@ -5019,10 +5139,14 @@ async def archive_post(
                 missing_set = set(requested)
 
         # Generate PDF (pdfa implies needing the PDF source); regenerate
-        # when the preflight found it missing/invalid.
-        if "pdf" in missing_set or (
-            "pdfa" in missing_set and not _file_present(post_pdf_path)
-        ) or (refresh_post and refresh_status == "changed"):
+        # when the preflight found it missing/invalid. Never on a
+        # refresh-changed post when both pdf and pdfa are disabled:
+        # disabled formats stay untouched on disk.
+        if (pdf or pdfa) and (
+            "pdf" in missing_set
+            or ("pdfa" in missing_set and not _file_present(post_pdf_path))
+            or (refresh_post and refresh_status == "changed")
+        ):
             try:
                 pdf_dir.mkdir(parents=True, exist_ok=True)
 
@@ -5122,8 +5246,10 @@ async def archive_post(
                     front_matter = build_markdown_front_matter(
                         title=stored_title, date=date_str,
                         time=time_str, url=url,
-                        post_id=extract_post_id(url), tags="",
-                        security="", comment_count=comment_count)
+                        post_id=extract_post_id(url),
+                        tags=post_meta["tags"],
+                        security=post_meta["security"],
+                        comment_count=comment_count)
                     post_md_path.parent.mkdir(parents=True, exist_ok=True)
                     md_bytes = (front_matter + md_content).encode("utf-8")
                     md_sha = commit_artifact(
