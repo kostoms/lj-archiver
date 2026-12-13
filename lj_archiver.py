@@ -1074,7 +1074,10 @@ CREATE TABLE IF NOT EXISTS posts (
     fingerprint TEXT,
     last_checked_at TEXT,
     source_status TEXT,
-    comment_count INTEGER
+    comment_count INTEGER,
+    pending_html TEXT,
+    pending_fingerprint TEXT,
+    pending_captured_at TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_posts_url
     ON posts(url) WHERE url IS NOT NULL;
@@ -1109,6 +1112,13 @@ _SCHEMA_V2_POSTS_COLUMNS = (
     ("last_checked_at", "TEXT"),
     ("source_status", "TEXT"),
     ("comment_count", "INTEGER"),
+    # Pending source revision (G2): a refresh-changed capture stored
+    # while some formats still fail; promoted to the main columns
+    # only when every enabled format is complete for it. Added via
+    # the same guarded ALTER pattern; schema_version stays '2'.
+    ("pending_html", "TEXT"),
+    ("pending_fingerprint", "TEXT"),
+    ("pending_captured_at", "TEXT"),
 )
 _SCHEMA_V2_POST_IMAGES_COLUMNS = (
     ("alt_text", "TEXT"),
@@ -1621,6 +1631,110 @@ class YearEpubStore:
         except sqlite3.Error:
             return False
         return cur.rowcount > 0
+
+    # -- pending source revisions (G2) -------------------------------
+    # A pending revision is a newer source capture held beside the
+    # main revision while some enabled formats are still missing for
+    # it. EPUB builds read only the main html, so a pending revision
+    # is invisible until promoted.
+
+    def upsert_pending_revision(self, post_id, html, fingerprint,
+                                captured_at) -> bool:
+        """Store a pending revision; True if a row matched.
+
+        The posts row must already exist (callers upsert the main
+        revision first when needed, following upsert_post patterns).
+        """
+        if self._conn is None:
+            return False
+        try:
+            with self._conn:
+                cur = self._conn.execute(
+                    "UPDATE posts SET pending_html = ?,"
+                    " pending_fingerprint = ?, pending_captured_at = ?"
+                    " WHERE id = ?",
+                    (html, fingerprint, captured_at, post_id))
+        except sqlite3.Error:
+            return False
+        return cur.rowcount > 0
+
+    def get_pending_revision(self, post_id) -> dict | None:
+        """{'html', 'fingerprint', 'captured_at'} or None.
+
+        None when there is no row, the pending fingerprint is falsy,
+        or the DB predates the pending columns (read-only opens)."""
+        if self._conn is None:
+            return None
+        try:
+            row = self._conn.execute(
+                "SELECT pending_html, pending_fingerprint,"
+                " pending_captured_at FROM posts WHERE id = ?",
+                (post_id,)).fetchone()
+        except sqlite3.Error:
+            return None
+        if row is None or not row[1]:
+            return None
+        return {"html": row[0], "fingerprint": row[1],
+                "captured_at": row[2]}
+
+    def promote_pending_revision(self, post_id, checked_at=None) -> bool:
+        """Promote the pending revision to the main columns.
+
+        Main html/fingerprint/captured_at become the pending values
+        (content_sha256 recomputed from the pending html) and the
+        pending columns are cleared. ``checked_at``, when given,
+        also sets last_checked_at. True if a pending row matched."""
+        if self._conn is None:
+            return False
+        pending = self.get_pending_revision(post_id)
+        if pending is None:
+            return False
+        sha = hashlib.sha256(
+            (pending["html"] or "").encode("utf-8")).hexdigest()
+        try:
+            with self._conn:
+                cur = self._conn.execute(
+                    "UPDATE posts SET html = ?, fingerprint = ?,"
+                    " content_sha256 = ?, captured_at = ?,"
+                    " pending_html = NULL, pending_fingerprint = NULL,"
+                    " pending_captured_at = NULL,"
+                    " last_checked_at = COALESCE(?, last_checked_at)"
+                    " WHERE id = ?",
+                    (pending["html"], pending["fingerprint"], sha,
+                     pending["captured_at"] or _utc_now_iso(),
+                     checked_at, post_id))
+        except sqlite3.Error:
+            return False
+        return cur.rowcount > 0
+
+    def clear_pending_revision(self, post_id) -> bool:
+        """Drop the pending revision without touching the main one."""
+        if self._conn is None:
+            return False
+        try:
+            with self._conn:
+                cur = self._conn.execute(
+                    "UPDATE posts SET pending_html = NULL,"
+                    " pending_fingerprint = NULL,"
+                    " pending_captured_at = NULL WHERE id = ?",
+                    (post_id,))
+        except sqlite3.Error:
+            return False
+        return cur.rowcount > 0
+
+    def pending_revision_posts(self) -> list[dict]:
+        """Posts holding a pending revision: {id,url,year,title,date}."""
+        if self._conn is None:
+            return []
+        try:
+            rows = self._conn.execute(
+                "SELECT id, url, year, title, date FROM posts"
+                " WHERE pending_fingerprint IS NOT NULL"
+                " AND pending_fingerprint != ''"
+                " ORDER BY date, title").fetchall()
+        except sqlite3.Error:
+            return []
+        return [dict(r) for r in rows]
 
     def close(self):
         if self._conn is not None:
@@ -4530,7 +4644,8 @@ def _manifest_matches(manifest, fmt, candidate_paths) -> bool:
 
 
 def assess_post_outputs(base_dir, post_info, checkpoint, *, pdf, md, epub,
-                        warc, pdfa, manifest=None) -> dict:
+                        warc, pdfa, manifest=None,
+                        pending_fingerprint=None) -> dict:
     """Local preflight: which requested formats are already complete.
 
     Purely local — no browser, no writes. A format counts complete
@@ -4543,45 +4658,58 @@ def assess_post_outputs(base_dir, post_info, checkpoint, *, pdf, md, epub,
     too (read-only never renames; normal mode renames before
     assessing). Returns {format: bool} for requested formats only,
     in canonical order.
+
+    With ``pending_fingerprint`` (a pending source revision exists),
+    a file format counts complete only when a manifest entry exists
+    whose source_fingerprint equals it (plus the usual file+sha
+    checks); the epub clause counts missing until promotion, since
+    the stored main entry still holds the older revision.
     """
+
+    def _complete(fmt, present, candidates):
+        if not present:
+            return False
+        if pending_fingerprint:
+            entry = _manifest_entry(manifest, fmt)
+            if entry is None or entry.get("source_fingerprint") \
+                    != pending_fingerprint:
+                return False
+        return _manifest_matches(manifest, fmt, candidates)
+
     base_dir = Path(base_dir)
     url = str(post_info.get("url") or "")
     title = str(post_info.get("title") or "")
     paths = _post_paths(base_dir, post_info, checkpoint)
     result = {}
     if pdf:
-        result["pdf"] = bool(
-            (_pdf_bytes_present(paths["post_pdf_path"])
-             or _pdf_bytes_present(paths["legacy_pdf_path"]))
-            and _manifest_matches(
-                manifest, "pdf",
-                (paths["post_pdf_path"], paths["legacy_pdf_path"])))
+        result["pdf"] = bool(_complete(
+            "pdf",
+            _pdf_bytes_present(paths["post_pdf_path"])
+            or _pdf_bytes_present(paths["legacy_pdf_path"]),
+            (paths["post_pdf_path"], paths["legacy_pdf_path"])))
     if pdfa:
-        result["pdfa"] = bool(
-            (_pdf_bytes_present(paths["pdfa_path"])
-             or _pdf_bytes_present(paths["legacy_pdfa_path"]))
-            and _manifest_matches(
-                manifest, "pdfa",
-                (paths["pdfa_path"], paths["legacy_pdfa_path"])))
+        result["pdfa"] = bool(_complete(
+            "pdfa",
+            _pdf_bytes_present(paths["pdfa_path"])
+            or _pdf_bytes_present(paths["legacy_pdfa_path"]),
+            (paths["pdfa_path"], paths["legacy_pdfa_path"])))
     if md:
         new_ok = (_file_present(paths["post_md_path"])
                   and (paths["md_post_dir"] / "images").is_dir())
         legacy_ok = (_file_present(paths["legacy_md_path"])
                      and (paths["legacy_md_dir"] / "images").is_dir())
-        result["md"] = bool(
-            (new_ok or legacy_ok)
-            and _manifest_matches(
-                manifest, "md",
-                (paths["post_md_path"], paths["legacy_md_path"])))
+        result["md"] = bool(_complete(
+            "md", new_ok or legacy_ok,
+            (paths["post_md_path"], paths["legacy_md_path"])))
     if epub:
-        result["epub"] = epub_entry_complete(base_dir, post_info)
+        result["epub"] = False if pending_fingerprint else \
+            epub_entry_complete(base_dir, post_info)
     if warc:
-        result["warc"] = bool(
-            (_warc_file_present(paths["warc_path"])
-             or _warc_file_present(paths["legacy_warc_path"]))
-            and _manifest_matches(
-                manifest, "warc",
-                (paths["warc_path"], paths["legacy_warc_path"])))
+        result["warc"] = bool(_complete(
+            "warc",
+            _warc_file_present(paths["warc_path"])
+            or _warc_file_present(paths["legacy_warc_path"]),
+            (paths["warc_path"], paths["legacy_warc_path"])))
     return result
 
 
@@ -4799,6 +4927,25 @@ async def archive_post(
             paths["legacy_md_dir"], md_post_dir,
         )
 
+    # Pending source revision (G2): read once up front so preflight
+    # completeness is judged against it. Only meaningful when a
+    # yearly store is in play (epub or md enabled); with neither,
+    # pending storage is moot and refresh keeps the C2 behaviour.
+    pending_revision = None
+    pending_fp = None
+    if epub or md:
+        try:
+            if epub_db_path(base_dir, int(year)).exists():
+                _pid_epub = epub_entry_id(url, stored_title, epub_date)
+                with YearEpubStore(base_dir, int(year),
+                                   create=False) as _store:
+                    pending_revision = _store.get_pending_revision(
+                        _pid_epub)
+                if pending_revision:
+                    pending_fp = pending_revision["fingerprint"]
+        except Exception as e:
+            logger.debug(f"Pending revision lookup failed: {e}")
+
     def _assess():
         pid = post_identity_key(post_info)
         artifacts = checkpoint.get("artifacts")
@@ -4807,7 +4954,7 @@ async def archive_post(
         return assess_post_outputs(
             base_dir, post_info, checkpoint,
             pdf=pdf, md=md, epub=epub, warc=warc, pdfa=pdfa,
-            manifest=manifest)
+            manifest=manifest, pending_fingerprint=pending_fp)
 
     def _db_fingerprint():
         """Stored yearly-DB fingerprint for this post, or None."""
@@ -5358,8 +5505,8 @@ async def archive_post(
                 and not source_upserted and not format_errors:
             try:
                 with YearEpubStore(base_dir, int(year)) as store:
-                    _old_fp = store.get_post_fingerprint(
-                        epub_entry_id(url, stored_title, epub_date))
+                    _pid_epub = epub_entry_id(url, stored_title, epub_date)
+                    _old_fp = store.get_post_fingerprint(_pid_epub)
                     store.upsert_post({
                         "url": url, "title": stored_title,
                         "date": epub_date,
@@ -5370,13 +5517,99 @@ async def archive_post(
                         "source_status": "ok",
                         "comment_count": comment_count,
                     }, image_records)
+                    # Full success: any pending revision is promoted
+                    # by this upsert, so drop it.
+                    store.clear_pending_revision(_pid_epub)
                 if _old_fp != capture_fingerprint:
                     _note_epub_source_change(checkpoint, year)
                 source_upserted = True
+                pending_revision = None
+                pending_fp = None
                 if "epub" in requested:
                     created_this_run.add("epub")
             except Exception as e:
                 logger.error(f"Could not store refreshed source: {e}")
+
+        # Refresh-changed partial failure (G2): the new capture is
+        # valid but some enabled format failed, so hold it as a
+        # PENDING revision instead of discarding it. Main
+        # html/fingerprint stay put; formats regenerate from the
+        # pending html locally (recovery) and promotion happens only
+        # once every enabled format is complete for the pending
+        # fingerprint. Only applies with a yearly store in play
+        # (epub or md enabled); PDF/WARC-only runs keep the C2
+        # behaviour above (fingerprint not advanced, source dropped).
+        if refresh_post and refresh_status == "changed" \
+                and not source_upserted and format_errors \
+                and (epub or md) and capture_fingerprint:
+            try:
+                _combined = _entry_html_with_comments(
+                    str(entry_div), comments_html)
+                _pid_epub = epub_entry_id(url, stored_title, epub_date)
+                with YearEpubStore(base_dir, int(year)) as store:
+                    if store.get_post(_pid_epub) is None:
+                        # Row must exist for the pending UPDATE; park
+                        # the capture as an unfingerprinted main row.
+                        store.upsert_post({
+                            "url": url, "title": stored_title,
+                            "date": epub_date, "html": _combined,
+                            "fingerprint": None,
+                            "last_checked_at": _utc_now_iso(),
+                            "source_status": "ok",
+                            "comment_count": comment_count,
+                        }, image_records)
+                    store.upsert_pending_revision(
+                        _pid_epub, _combined, capture_fingerprint,
+                        _utc_now_iso())
+                pending_revision = {
+                    "html": _combined,
+                    "fingerprint": capture_fingerprint,
+                    "captured_at": None}
+                pending_fp = capture_fingerprint
+            except Exception as e:
+                logger.error(f"Could not store pending revision: {e}")
+
+        # Pending disposition for the other flows: a capture equal
+        # to the pending fingerprint whose missing formats all
+        # generated promotes it (or finds it already promoted by the
+        # main upsert above); a newer capture supersedes it. A
+        # failed generation keeps the pending revision for recovery.
+        if pending_revision is not None:
+            _pid_epub = epub_entry_id(url, stored_title, epub_date)
+            if source_upserted and (
+                    capture_fingerprint != pending_fp
+                    or not format_errors):
+                try:
+                    with YearEpubStore(base_dir, int(year)) as store:
+                        store.clear_pending_revision(_pid_epub)
+                except Exception as e:
+                    logger.debug(
+                        f"Could not clear pending revision: {e}")
+                if capture_fingerprint == pending_fp \
+                        and "epub" in requested:
+                    created_this_run.add("epub")
+                pending_revision = None
+                pending_fp = None
+            elif not source_upserted and capture_fingerprint \
+                    and capture_fingerprint == pending_fp \
+                    and not format_errors:
+                _promoted = False
+                _old_fp = None
+                try:
+                    with YearEpubStore(base_dir, int(year)) as store:
+                        _old_fp = store.get_post_fingerprint(_pid_epub)
+                        _promoted = store.promote_pending_revision(
+                            _pid_epub, checked_at=_utc_now_iso())
+                except Exception as e:
+                    logger.error(
+                        f"Could not promote pending revision: {e}")
+                if _promoted:
+                    if _old_fp != capture_fingerprint:
+                        _note_epub_source_change(checkpoint, year)
+                    if "epub" in requested:
+                        created_this_run.add("epub")
+                    pending_revision = None
+                    pending_fp = None
 
         return _finish()
 
@@ -5486,18 +5719,22 @@ def _rewrite_md_image_link(md_path, base_name, source_url,
 
 
 def _regenerate_md_from_db(store, db_row, post_info, base_dir,
-                           checkpoint) -> bool:
+                           checkpoint, html_override=None) -> bool:
     """Rebuild a missing .md from stored DB HTML + stored media.
 
     No image is refetched: downloaded rows are resolved by their
     content-addressed sha name or by source_url, copied from the
     yearly media store, and linked as ./<base>/images/<local>.
+    ``html_override`` (pending-revision recovery) supplies the
+    source HTML instead of the main stored html.
     """
     paths = _post_paths(base_dir, post_info, checkpoint)
     full = store.get_post(db_row["id"])
     if full is None:
         return False
-    soup = BeautifulSoup(full.get("html") or "", "html.parser")
+    soup = BeautifulSoup(
+        html_override if html_override is not None
+        else full.get("html") or "", "html.parser")
     images_dir = paths["md_post_dir"] / "images"
     images_dir.mkdir(parents=True, exist_ok=True)
     by_sha, by_url = {}, {}
@@ -5713,6 +5950,7 @@ async def _run_recovery(args, base_dir, checkpoint):
     still_detail = []
     epub_img_recovered = epub_img_still = 0
     md_img_recovered = md_img_still = 0
+    pending_promoted = 0
     books_rebuilt = []
     eligible_still_failed = False
     book_failed = False
@@ -5869,6 +6107,192 @@ async def _run_recovery(args, base_dir, checkpoint):
                     for p in db_posts if p.get("url")}
                 db_by_id = {p["id"]: p for p in db_posts}
 
+                # ---- (a0) pending source revisions (G2) ----
+                # Enumerated archive-wide from every yearly DB in
+                # this loop (the selected year range is ignored, as
+                # everywhere in recovery) and handled entirely from
+                # the pending html: no LJ visit while it exists.
+                # Enabled formats = this run's flags UNION the
+                # post's recorded failures (mirrors the flag logic
+                # below). Promotion happens only once every enabled
+                # format is complete for the pending fingerprint.
+                pending_handled = set()
+                for prow in store.pending_revision_posts():
+                    if stopped:
+                        break
+                    pend = store.get_pending_revision(prow["id"])
+                    if pend is None:
+                        continue
+                    post_info = ledger_by_url.get(
+                        normalize_url(str(prow.get("url") or ""))) \
+                        or _post_info_from_db_row(prow)
+                    identity = post_identity_key(post_info)
+                    url = str(post_info.get("url")
+                              or prow.get("url") or "")
+                    failures_now = checkpoint.get("post_failures") or {}
+                    fkey, frec = identity, None
+                    if isinstance(failures_now.get(identity), dict):
+                        frec = failures_now[identity]
+                    else:
+                        for _k, _r in failures_now.items():
+                            if isinstance(_r, dict) and normalize_url(
+                                    str(_r.get("url") or "")) \
+                                    == normalize_url(url):
+                                fkey, frec = str(_k), _r
+                                break
+                    pending_handled.add(identity)
+                    pending_handled.add(fkey)
+                    pending_posts.add(identity)
+                    failure_fmts = {}
+                    if isinstance(frec, dict) and isinstance(
+                            frec.get("formats"), dict):
+                        failure_fmts = {
+                            str(f): r for f, r in
+                            frec["formats"].items() if isinstance(r, dict)}
+                    enabled = _requested_formats(
+                        bool(getattr(args, "pdf", False)),
+                        bool(getattr(args, "md", False)),
+                        bool(getattr(args, "epub", False)),
+                        bool(getattr(args, "warc", False)),
+                        bool(getattr(args, "pdfa", False)))
+                    for _f in failure_fmts:
+                        if _f in ("pdf", "pdfa", "md", "epub", "warc") \
+                                and _f not in enabled:
+                            enabled.append(_f)
+                    pend_fp = pend["fingerprint"]
+                    pend_html = pend["html"] or ""
+
+                    def _pend_manifest():
+                        arts = checkpoint.get("artifacts")
+                        if not isinstance(arts, dict):
+                            return None
+                        man = arts.get(fkey) or arts.get(identity)
+                        return man if isinstance(man, dict) else None
+
+                    def _pend_assess():
+                        return assess_post_outputs(
+                            base_dir, post_info, checkpoint,
+                            pdf=True, md=True, epub=False, warc=True,
+                            pdfa=True, manifest=_pend_manifest(),
+                            pending_fingerprint=pend_fp)
+
+                    def _pend_eligible(fmt_key):
+                        rec = failure_fmts.get(fmt_key)
+                        if rec is None:
+                            return True
+                        return _format_eligible(
+                            str(rec.get("kind") or "transient"), rec,
+                            retry_permanent)
+
+                    attempted = False
+                    post_still_eligible = False
+                    pdf_ready = bool(_pend_assess().get("pdf"))
+                    if not pdf_ready and (
+                            "pdf" in enabled or "pdfa" in enabled) \
+                            and _pend_eligible("pdf"):
+                        attempted = True
+                        pdf_ready = await _attempt_local_pdf(
+                            browser, base_dir, checkpoint, post_info,
+                            {"html": pend_html, "fingerprint": pend_fp},
+                            "pdf")
+                        if pdf_ready:
+                            add_unique(checkpoint, "pdf_done", url)
+                            clear_format_failure(
+                                checkpoint, fkey, "pdf")
+                    if "pdfa" in enabled \
+                            and not _pend_assess().get("pdfa") \
+                            and _pend_eligible("pdfa") and pdf_ready:
+                        attempted = True
+                        ok = await _attempt_local_pdf(
+                            browser, base_dir, checkpoint, post_info,
+                            {"html": pend_html, "fingerprint": pend_fp},
+                            "pdfa")
+                        if ok:
+                            add_unique(checkpoint, "pdfa_done", url)
+                            clear_format_failure(
+                                checkpoint, fkey, "pdfa")
+                    if "md" in enabled and not _pend_assess().get("md") \
+                            and _pend_eligible("md"):
+                        attempted = True
+                        if _regenerate_md_from_db(
+                                store, prow, post_info, base_dir,
+                                checkpoint, html_override=pend_html):
+                            _md_path = _post_paths(
+                                base_dir, post_info,
+                                checkpoint)["post_md_path"]
+                            record_artifact(
+                                checkpoint, identity, "md",
+                                _sha256_file(_md_path), pend_fp,
+                                _utc_now_iso())
+                            add_unique(checkpoint, "md_done", url)
+                            clear_format_failure(checkpoint, fkey, "md")
+                    if "warc" in enabled \
+                            and not _pend_assess().get("warc") \
+                            and _pend_eligible("warc"):
+                        attempted = True
+                        try:
+                            _warc_path = _post_paths(
+                                base_dir, post_info,
+                                checkpoint)["warc_path"]
+                            _warc_sha = commit_artifact(
+                                _warc_path,
+                                lambda tmp: write_warc(
+                                    Path(tmp), url, pend_html,
+                                    _utc_now_iso()),
+                                _warc_file_present)
+                            record_artifact(
+                                checkpoint, identity, "warc",
+                                _warc_sha, pend_fp, _utc_now_iso())
+                            add_unique(checkpoint, "warc_done", url)
+                            clear_format_failure(
+                                checkpoint, fkey, "warc")
+                        except Exception as e:
+                            logger.error(
+                                f"Pending WARC generation failed "
+                                f"for {url}: {e}")
+                    final_assess = _pend_assess()
+                    check_fmts = [f for f in enabled if f != "epub"]
+                    complete = all(
+                        final_assess.get(f) for f in check_fmts)
+                    if complete:
+                        promoted = store.promote_pending_revision(
+                            prow["id"], checked_at=_utc_now_iso())
+                        if promoted:
+                            if "epub" in enabled:
+                                epub_affected = True
+                            for _f in list(failure_fmts):
+                                clear_format_failure(
+                                    checkpoint, fkey, _f)
+                                clear_format_failure(
+                                    checkpoint, identity, _f)
+                            pending_promoted += 1
+                        else:
+                            complete = False
+                    if not complete:
+                        for fmt_key in check_fmts:
+                            if final_assess.get(fmt_key):
+                                continue
+                            _kind = str((failure_fmts.get(fmt_key)
+                                         or {}).get("kind")
+                                        or "transient")
+                            _still(identity, f"{url} format={fmt_key}"
+                                   f" kind={_kind}")
+                            if _pend_eligible(fmt_key):
+                                eligible_still_failed = True
+                                post_still_eligible = True
+                        if "epub" in enabled and "epub" in failure_fmts:
+                            _kind = str((failure_fmts.get("epub") or {})
+                                        .get("kind") or "transient")
+                            _still(identity, f"{url} format=epub"
+                                   f" kind={_kind}")
+                            if _pend_eligible("epub"):
+                                eligible_still_failed = True
+                                post_still_eligible = True
+                    if attempted:
+                        _save()
+                    if strict and post_still_eligible:
+                        stopped = True
+
                 # ---- (a) checkpoint format failures for this year ----
                 groups = {}
                 failures = checkpoint.get("post_failures") or {}
@@ -5897,6 +6321,10 @@ async def _run_recovery(args, base_dir, checkpoint):
                 for identity, group in groups.items():
                     if stopped:
                         break
+                    if identity in pending_handled:
+                        # Handled locally from the pending html above;
+                        # never visit LJ for a pending post.
+                        continue
                     post_info = group["post_info"]
                     db_row = group["db_row"]
                     full_row = store.get_post(db_row["id"]) \
@@ -6160,6 +6588,7 @@ async def _run_recovery(args, base_dir, checkpoint):
     logger.info(f"  Posts pending: {len(pending_posts)}")
     logger.info(f"  Posts recovered: {recovered_posts}")
     logger.info(f"  Posts still failed: {len(still_failed_posts)}")
+    logger.info(f"  Pending revisions promoted: {pending_promoted}")
     logger.info(f"  EPUB images recovered: {epub_img_recovered}")
     logger.info(f"  EPUB images still failed: {epub_img_still}")
     logger.info(f"  MD images recovered: {md_img_recovered}")
