@@ -2050,8 +2050,278 @@ def _clear_failed(cp: dict, url: str) -> None:
     if "failed" in cp:
         cp["failed"] = [
             entry for entry in cp["failed"]
-            if not (isinstance(entry, dict) and entry.get("url") == url)
+            if entry != url
+            and not (isinstance(entry, dict) and entry.get("url") == url)
         ]
+
+
+# -------------------- Per-format failure ledger --------------------
+
+FAILURE_KINDS = {"transient", "permanent", "blocked", "suspect"}
+
+_BLOCKED_MARKERS = (
+    "captcha", "login", "401", "403", "adult",
+    "access denied", "credentials",
+)
+_SUSPECT_MARKERS = ("selector", "entry", "layout", "unexpected")
+
+
+def _parse_iso_datetime(value):
+    """Parse an ISO-8601 string/datetime to an aware datetime, or None."""
+    if isinstance(value, datetime.datetime):
+        dt = value
+    elif isinstance(value, str) and value:
+        text = value.strip()
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            dt = datetime.datetime.fromisoformat(text)
+        except ValueError:
+            return None
+    else:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    return dt
+
+
+def classify_failure(fmt, *, status=None, exception=None,
+                     message="") -> str:
+    """Classify a per-format failure into a ``FAILURE_KINDS`` value.
+
+    Order: permanent (404/410), blocked (401/403 markers), transient
+    status (408/425/429/5xx), suspect markers, then exception-type
+    fallback. The default kind is ``transient``.
+    """
+    try:
+        status_code = int(status) if status is not None else None
+    except (TypeError, ValueError):
+        status_code = None
+    text = str(message or "")
+    if exception is not None:
+        text = f"{text} {exception}".strip()
+    lowered = text.lower()
+    if status_code in (404, 410) or "404" in text or "410" in text:
+        return "permanent"
+    if status_code in (401, 403) or any(
+            marker in lowered for marker in _BLOCKED_MARKERS):
+        return "blocked"
+    if status_code in (408, 425, 429) or (
+            status_code is not None and 500 <= status_code < 600):
+        return "transient"
+    if any(marker in lowered for marker in _SUSPECT_MARKERS):
+        return "suspect"
+    if isinstance(exception, (OSError, TimeoutError)):
+        return "transient"
+    if exception is not None and "Timeout" in type(exception).__name__:
+        return "transient"
+    return "transient"
+
+
+def failure_backoff_seconds(attempts) -> int:
+    """Exponential retry backoff in seconds, capped at 3600."""
+    try:
+        attempts = int(attempts)
+    except (TypeError, ValueError):
+        attempts = 1
+    attempts = max(1, attempts)
+    return int(min(RETRY_DELAY * (2 ** (attempts - 1)), 3600))
+
+
+def _remove_legacy_failed(checkpoint, url) -> None:
+    """Remove url (string or dict entries) from the legacy failed list."""
+    if not url:
+        return
+    failed = checkpoint.get("failed") if isinstance(checkpoint, dict) \
+        else None
+    if not isinstance(failed, list):
+        return
+    checkpoint["failed"] = [
+        entry for entry in failed
+        if entry != url
+        and not (isinstance(entry, dict) and entry.get("url") == url)
+    ]
+
+
+def record_format_failure(checkpoint, post_id, url, fmt, error,
+                          kind=None, status=None, exception=None,
+                          now=None, now_iso=None) -> None:
+    """Record one per-format failure in ``checkpoint['post_failures']``.
+
+    Creates/updates the post entry and its format record (attempts
+    incremented, last error/try stored, ``next_retry_at`` scheduled
+    with exponential backoff for transient/suspect kinds only), and
+    maintains the legacy ``failed`` list (plain url strings) for
+    compatibility. ``now`` is an ISO-8601 string (default: current
+    UTC time); ``now_iso`` is accepted as an alias.
+    """
+    if now is None and now_iso is not None:
+        now = now_iso
+    if callable(now):
+        now = now()
+    if isinstance(now, datetime.datetime):
+        now_str = now.isoformat()
+    elif isinstance(now, str) and now:
+        now_str = now
+    else:
+        now_str = datetime.datetime.now(
+            datetime.timezone.utc).isoformat()
+    url_str = str(url or "")
+    pid = str(post_id) if post_id else post_identity_key(
+        {"url": url_str})
+    if kind is None:
+        kind = classify_failure(fmt, status=status,
+                                exception=exception,
+                                message=str(error))
+    if kind not in FAILURE_KINDS:
+        kind = "transient"
+    entries = checkpoint.get("post_failures")
+    if not isinstance(entries, dict):
+        entries = {}
+        checkpoint["post_failures"] = entries
+    rec = entries.get(pid)
+    if not isinstance(rec, dict):
+        rec = {"url": url_str, "first_failed": now_str, "formats": {}}
+        entries[pid] = rec
+    formats = rec.get("formats")
+    if not isinstance(formats, dict):
+        formats = {}
+        rec["formats"] = formats
+    rec["url"] = url_str or rec.get("url", "") or ""
+    rec.setdefault("first_failed", now_str)
+    fmt_rec = formats.get(fmt)
+    if not isinstance(fmt_rec, dict):
+        fmt_rec = {"kind": kind, "attempts": 0, "last_error": "",
+                   "last_try": "", "next_retry_at": None}
+        formats[fmt] = fmt_rec
+    try:
+        attempts = int(fmt_rec.get("attempts") or 0)
+    except (TypeError, ValueError):
+        attempts = 0
+    attempts += 1
+    fmt_rec["kind"] = kind
+    fmt_rec["attempts"] = attempts
+    fmt_rec["last_error"] = str(error)[:500]
+    fmt_rec["last_try"] = now_str
+    if kind in ("transient", "suspect"):
+        base = _parse_iso_datetime(now_str)
+        if base is None:
+            fmt_rec["next_retry_at"] = None
+        else:
+            nxt = base + datetime.timedelta(
+                seconds=failure_backoff_seconds(attempts))
+            fmt_rec["next_retry_at"] = nxt.isoformat()
+    else:
+        fmt_rec["next_retry_at"] = None
+    legacy = checkpoint.get("failed")
+    if not isinstance(legacy, list):
+        legacy = []
+        checkpoint["failed"] = legacy
+    if url_str and not any(
+            entry == url_str
+            or (isinstance(entry, dict)
+                and entry.get("url") == url_str)
+            for entry in legacy):
+        legacy.append(url_str)
+
+
+def clear_format_failure(checkpoint, post_id, fmt) -> None:
+    """Remove one format's failure record for a post.
+
+    When the post's ``formats`` become empty, the post entry is
+    removed and its url is dropped from the legacy ``failed`` list.
+    """
+    if not isinstance(checkpoint, dict) or not post_id:
+        return
+    entries = checkpoint.get("post_failures")
+    if not isinstance(entries, dict):
+        return
+    pid = str(post_id)
+    rec = entries.get(pid)
+    if not isinstance(rec, dict):
+        return
+    formats = rec.get("formats")
+    if isinstance(formats, dict):
+        formats.pop(fmt, None)
+    else:
+        formats = {}
+    if not formats:
+        url = str(rec.get("url", "") or "")
+        entries.pop(pid, None)
+        _remove_legacy_failed(checkpoint, url)
+
+
+def failure_retry_due(fmt_rec, now=None) -> bool:
+    """True if a format record is due for retry at ``now``.
+
+    Permanent/blocked records are never due; transient/suspect
+    records are due once ``next_retry_at`` is reached (or
+    immediately when it is None).
+    """
+    if not isinstance(fmt_rec, dict):
+        return False
+    if "formats" in fmt_rec and "kind" not in fmt_rec:
+        formats = fmt_rec.get("formats")
+        if not isinstance(formats, dict):
+            return False
+        return any(failure_retry_due(rec, now=now)
+                   for rec in formats.values())
+    if fmt_rec.get("kind") in ("permanent", "blocked"):
+        return False
+    next_retry_at = fmt_rec.get("next_retry_at")
+    if not next_retry_at:
+        return True
+    due_dt = _parse_iso_datetime(next_retry_at)
+    if due_dt is None:
+        return True
+    now_dt = _parse_iso_datetime(now) if now is not None else None
+    if now_dt is None:
+        now_dt = datetime.datetime.now(datetime.timezone.utc)
+    return due_dt <= now_dt
+
+
+def _pending_failure_lines(checkpoint_or_failures) -> list:
+    """Render the ``Pending failures:`` summary section lines."""
+    failures = None
+    if isinstance(checkpoint_or_failures, dict):
+        inner = checkpoint_or_failures.get("post_failures")
+        failures = inner if isinstance(inner, dict) \
+            else checkpoint_or_failures
+    if not failures:
+        return []
+    per_kind = {}
+    for pid, rec in failures.items():
+        if not isinstance(rec, dict):
+            continue
+        formats = rec.get("formats")
+        if not isinstance(formats, dict):
+            continue
+        for fmt, fmt_rec in formats.items():
+            if not isinstance(fmt_rec, dict):
+                continue
+            kind = fmt_rec.get("kind") or "transient"
+            bucket = per_kind.setdefault(
+                kind, {"posts": set(), "formats": {}})
+            bucket["posts"].add(pid)
+            bucket["formats"][fmt] = bucket["formats"].get(fmt, 0) + 1
+    if not per_kind:
+        return []
+    fmt_order = ("pdf", "pdfa", "md", "epub", "warc")
+    kind_order = ("transient", "permanent", "blocked", "suspect")
+    ordered_kinds = [k for k in kind_order if k in per_kind]
+    ordered_kinds += sorted(k for k in per_kind if k not in kind_order)
+    lines = ["Pending failures:"]
+    for kind in ordered_kinds:
+        bucket = per_kind[kind]
+        fmt_names = [f for f in fmt_order if f in bucket["formats"]]
+        fmt_names += [f for f in sorted(bucket["formats"])
+                      if f not in fmt_order]
+        fmt_parts = ", ".join(
+            f"{fmt}: {bucket['formats'][fmt]}" for fmt in fmt_names)
+        lines.append(
+            f"  {kind}: {len(bucket['posts'])} posts ({fmt_parts})")
+    return lines
+
 
 def save_checkpoint(base_dir: Path, checkpoint: dict) -> None:
     """Save checkpoint atomically: write temp file in same dir, then os.replace."""
@@ -2835,7 +3105,8 @@ class FormatStats:
 
 
 def format_summary(stats, epub_year_reports, base_dir, args,
-                   fully_archived=None, partially_archived=None) -> list[str]:
+                   fully_archived=None, partially_archived=None,
+                   checkpoint=None) -> list[str]:
     """Render the §5 final summary lines (enabled formats only)."""
     if fully_archived is None:
         fully_archived = stats.fully_archived
@@ -2882,6 +3153,8 @@ def format_summary(stats, epub_year_reports, base_dir, args,
                 )
     if "warc" in stats.enabled:
         lines.append(row_line("warc"))
+    if checkpoint is not None:
+        lines.extend(_pending_failure_lines(checkpoint))
     lines.append(f"Archive location: {base_dir}")
     return lines
 
@@ -3107,6 +3380,9 @@ async def archive_post(
 
     requested = _requested_formats(pdf, md, epub, warc, pdfa)
     created_this_run: set[str] = set()
+    # fmt -> (error text, exception, status) captured at each
+    # per-format except site, threaded into the failure ledger.
+    format_errors: dict = {}
     pdf_dependency = bool(pdfa and not pdf)
     page = None
 
@@ -3148,14 +3424,26 @@ async def archive_post(
     def _finish():
         final = _assess()
         unsatisfied = [f for f, ok in final.items() if not ok]
+        pid = post_identity_key(post_info)
+        for fmt_key, ok in final.items():
+            if ok:
+                clear_format_failure(checkpoint, pid, fmt_key)
         if unsatisfied:
             reason = f"Unsatisfied formats: {', '.join(unsatisfied)}"
             logger.error(f"Archive incomplete for {url}: {reason}")
-            _record_failure(checkpoint, url, reason)
+            for fmt_key in unsatisfied:
+                err_text, exc, status = format_errors.get(
+                    fmt_key, (reason, None, None))
+                record_format_failure(
+                    checkpoint, pid, url, fmt_key, err_text,
+                    status=status, exception=exc)
             return _outcomes_result(requested, created_this_run,
                                     unsatisfied=unsatisfied,
                                     pdf_dependency=pdf_dependency)
-        _clear_failed(checkpoint, url)
+        # Fully satisfied: drop any orphan legacy entry (no ledger
+        # entry left for this post, e.g. failures predating it).
+        if pid not in (checkpoint.get("post_failures") or {}):
+            _clear_failed(checkpoint, url)
         add_unique(checkpoint, "checked", url)
         return _outcomes_result(requested, created_this_run,
                                 pdf_dependency=pdf_dependency)
@@ -3182,7 +3470,11 @@ async def archive_post(
 
         if not missing:
             # Fully archived already: zero browser pages, zero writes.
-            _clear_failed(checkpoint, url)
+            pid = post_identity_key(post_info)
+            for fmt_key in requested:
+                clear_format_failure(checkpoint, pid, fmt_key)
+            if pid not in (checkpoint.get("post_failures") or {}):
+                _clear_failed(checkpoint, url)
             add_unique(checkpoint, "checked", url)
             return _outcomes_result(requested, created_this_run,
                                     pdf_dependency=pdf_dependency)
@@ -3195,6 +3487,7 @@ async def archive_post(
                     add_unique(checkpoint, "pdfa_done", url)
                     created_this_run.add("pdfa")
             except Exception as e:
+                format_errors["pdfa"] = (str(e), e, None)
                 logger.error(f"Failed to convert to PDF/A: {e}",
                              exc_info=True)
             return _finish()
@@ -3241,7 +3534,14 @@ async def archive_post(
 
         if not entry_div:
             logger.warning(f"Could not extract content for {url}")
-            _record_failure(checkpoint, url, "Could not extract content")
+            pid = post_identity_key(post_info)
+            for fmt_key in requested:
+                if fmt_key not in missing:
+                    clear_format_failure(checkpoint, pid, fmt_key)
+            for fmt_key in missing:
+                record_format_failure(
+                    checkpoint, pid, url, fmt_key,
+                    "Could not extract content: entry selector missing")
             return _outcomes_result(requested, created_this_run,
                                     unsatisfied=missing,
                                     pdf_dependency=pdf_dependency,
@@ -3264,6 +3564,7 @@ async def archive_post(
                 if pdf:
                     created_this_run.add("pdf")
             except Exception as e:
+                format_errors["pdf"] = (str(e), e, None)
                 logger.error(f"Failed to generate PDF: {e}", exc_info=True)
 
         # Convert to PDF/A if requested and missing; only mark done
@@ -3276,8 +3577,15 @@ async def archive_post(
                         add_unique(checkpoint, "pdfa_done", url)
                         created_this_run.add("pdfa")
                 except Exception as e:
+                    format_errors["pdfa"] = (str(e), e, None)
                     logger.error(f"Failed to convert to PDF/A: {e}", exc_info=True)
             else:
+                if "pdf" in format_errors:
+                    format_errors["pdfa"] = format_errors["pdf"]
+                else:
+                    format_errors["pdfa"] = (
+                        "PDF missing on disk for PDF/A conversion",
+                        None, None)
                 logger.warning(f"PDF/A skipped, PDF missing on disk: {post_pdf_path.name}")
 
         # Generate Markdown with images and collect EPUB data. Only
@@ -3318,6 +3626,12 @@ async def archive_post(
                     created_this_run.add("epub")
 
             except Exception as e:
+                # Image-download failures alone never land here (the
+                # embed pipeline records them per image and returns);
+                # only a genuine MD/EPUB generation exception does.
+                for fmt_key in ("md", "epub"):
+                    if fmt_key in missing_set:
+                        format_errors[fmt_key] = (str(e), e, None)
                 logger.error(f"Failed to generate Markdown: {e}", exc_info=True)
 
         # Save WARC
@@ -3328,19 +3642,32 @@ async def archive_post(
                 add_unique(checkpoint, "warc_done", url)
                 created_this_run.add("warc")
             except Exception as e:
+                format_errors["warc"] = (str(e), e, None)
                 logger.error(f"Failed to save WARC: {e}", exc_info=True)
 
         return _finish()
 
     except Exception as e:
         logger.error(f"Failed to archive {url}: {e}", exc_info=True)
-        _record_failure(checkpoint, url, str(e))
         try:
             final = _assess()
             unsatisfied = [f for f, ok in final.items() if not ok]
         except Exception:
             unsatisfied = [f for f in requested
                            if f not in created_this_run]
+        pid = post_identity_key(post_info)
+        for fmt_key in requested:
+            if fmt_key not in unsatisfied:
+                clear_format_failure(checkpoint, pid, fmt_key)
+        if unsatisfied:
+            for fmt_key in unsatisfied:
+                err_text, exc, status = format_errors.get(
+                    fmt_key, (str(e), e, None))
+                record_format_failure(
+                    checkpoint, pid, url, fmt_key, err_text,
+                    status=status, exception=exc)
+        else:
+            _record_failure(checkpoint, url, str(e))
         return _outcomes_result(requested, created_this_run,
                                 unsatisfied=unsatisfied,
                                 pdf_dependency=pdf_dependency,
@@ -3655,7 +3982,8 @@ async def run(args):
     # Final summary (per-format statistics, §5)
     logger.info("=" * 60)
     logger.info("Archiving completed")
-    for line in format_summary(stats, epub_year_reports, base_dir, args):
+    for line in format_summary(stats, epub_year_reports, base_dir, args,
+                               checkpoint=checkpoint):
         logger.info(line)
     logger.info("=" * 60)
 

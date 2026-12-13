@@ -126,7 +126,7 @@ def test_pdfa_not_marked_done_when_conversion_fails(tmp_path, monkeypatch):
     assert cp["pdfa_done"] == []
     assert cp["pdf_done"] == [URL]
     assert cp["checked"] == []
-    assert len([e for e in cp["failed"] if e["url"] == URL]) == 1
+    assert cp["failed"].count(URL) == 1
 
 
 def test_pdfa_marked_done_when_conversion_succeeds(tmp_path, monkeypatch):
@@ -308,12 +308,12 @@ def test_failed_dedup_and_cleanup_on_success(tmp_path, monkeypatch):
 
     failing = FakeContext(lambda: FakePage(goto_raises=True))
     assert _fully(run_archive(failing, cp, tmp_path, pdf=True)) is False
-    assert len([e for e in cp["failed"] if e["url"] == URL]) == 1
+    assert cp["failed"].count(URL) == 1
 
     # Repeating the failure replaces the entry instead of appending another.
     assert _fully(run_archive(failing, cp, tmp_path, pdf=True)) is False
     assert len(cp["failed"]) == 1
-    assert cp["failed"][0]["url"] == URL
+    assert cp["failed"][0] == URL
 
     # A later success removes the failed entry for this url.
     assert _fully(run_archive(FakeContext(), cp, tmp_path, pdf=True))
@@ -332,7 +332,7 @@ def test_pdf_failure_returns_false_and_keeps_failed(tmp_path, monkeypatch):
     cp = lj_archiver._empty_checkpoint()
     ctx = FakeContext(lambda: FakePage(pdf_raises=True))
     assert _fully(run_archive(ctx, cp, tmp_path, pdf=True)) is False
-    assert len([e for e in cp["failed"] if e["url"] == URL]) == 1
+    assert cp["failed"].count(URL) == 1
     assert URL not in cp["checked"]
     assert URL not in cp["pdf_done"]
 
