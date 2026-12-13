@@ -4041,6 +4041,31 @@ def _login_text_blocked(soup) -> bool:
     return any(phrase in text for phrase in _LOGIN_BLOCKED_PHRASES)
 
 
+def _content_shows_authenticated(soup, user) -> bool:
+    """True if page content ties the session to ``user``'s account.
+
+    Marker: a profile-subdomain link (href or link text) for the
+    canonical username, or the canonical username / profile
+    subdomain appearing in the page content. A non-login URL alone
+    is not a marker.
+    """
+    canonical = _canonical_username(user)
+    if not canonical:
+        return False
+    subdomain = f"{canonical}.livejournal.com"
+    for tag in soup.find_all("a"):
+        href = str(tag.get("href") or "").lower()
+        if subdomain in href:
+            return True
+        text = tag.get_text(" ", strip=True).lower()
+        if text == canonical:
+            return True
+        if isinstance(user, str) and text == user.strip().lower():
+            return True
+    lowered = str(soup).lower()
+    return subdomain in lowered or canonical in lowered
+
+
 async def _save_storage_state(context, storage_state_path) -> None:
     """Best-effort storage_state save; never logs cookie values."""
     if context is None or not storage_state_path:
@@ -4095,11 +4120,16 @@ async def login(context_or_page, page_or_username=None, username=None,
     context is then taken from ``page.context`` when available).
 
     After submitting, waits for the authenticated-only profile link
-    (``a[href*="<username>.livejournal.com"]``) with the default page
-    timeout, falling back to the URL check. Captcha/challenge walls
-    and rejected-credential markers raise :class:`LoginBlockedError`
-    (``kind == "blocked"``); other failures return False, as before.
-    On success, ``storage_state_path`` is saved best-effort (0o600).
+    (``a[href*="<canonical-username>.livejournal.com"]``, canonical
+    meaning '_' -> '-' and lowercased) with the default page timeout.
+    On selector timeout, falls back to a content check for an
+    authenticated marker tied to the account (see
+    :func:`_content_shows_authenticated`); a non-login URL alone is
+    not sufficient. Captcha/challenge walls and rejected-credential
+    markers raise :class:`LoginBlockedError` (``kind == "blocked"``,
+    checked before the content fallback); other failures return
+    False, as before. On success, ``storage_state_path`` is saved
+    best-effort (0o600).
     """
     ctx, page, user, passwd, _direct_ctx = _resolve_login_args(
         context_or_page, page_or_username, username, password, context)
@@ -4122,10 +4152,12 @@ async def login(context_or_page, page_or_username=None, username=None,
             await page.press("input[name='password']", "Enter")
 
             timeout_ms = int(DEFAULT_PAGE_TIMEOUT * 1000)
+            canonical_user = _canonical_username(user) or (
+                user if isinstance(user, str) else "")
             authenticated = False
             try:
                 await page.wait_for_selector(
-                    f'a[href*="{user}.livejournal.com"]',
+                    f'a[href*="{canonical_user}.livejournal.com"]',
                     timeout=timeout_ms,
                 )
                 authenticated = True
@@ -4140,13 +4172,12 @@ async def login(context_or_page, page_or_username=None, username=None,
                         raise LoginBlockedError(
                             "Login blocked by captcha/challenge or "
                             "rejected credentials")
+                    if _content_shows_authenticated(page_soup, user):
+                        authenticated = True
                 except LoginBlockedError:
                     raise
                 except Exception:
                     pass
-                current_url = getattr(page, "url", "") or ""
-                if "login" not in str(current_url).lower():
-                    authenticated = True
 
             if authenticated:
                 logger.info("Login successful")
