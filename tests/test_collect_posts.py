@@ -1,10 +1,11 @@
 import asyncio
+import datetime
 import re
 
 import pytest
 
 import lj_archiver
-from lj_archiver import collect_posts, parse_month_page
+from lj_archiver import collect_posts, collection_months, parse_month_page
 
 
 # Synthetic calendar HTML resembling LJ month pages only in the selectors
@@ -332,3 +333,55 @@ def test_collect_posts_transient_navigation_failure_is_retried(monkeypatch):
     assert len(posts) == 12
     dec_calls = [u for u in page.goto_calls if "/2021/12/" in u]
     assert len(dec_calls) == 2
+
+
+# --- no future months (issue #3) ----------------------------------------------
+
+def test_collection_months_clamps_future_years():
+    months = collection_months(2020, 2100, datetime.date(2026, 12, 12))
+    assert months[0] == (2026, 12)
+    assert months[-1] == (2020, 1)
+    assert len(months) == 7 * 12  # 2020..2026, December included fully
+
+
+def test_collection_months_current_year_stops_at_current_month():
+    months = collection_months(2021, 2021, datetime.date(2021, 6, 15))
+    assert months[0] == (2021, 6)
+    assert len(months) == 6
+
+
+def test_collection_months_past_range_unchanged():
+    months = collection_months(2020, 2021, datetime.date(2026, 1, 1))
+    assert len(months) == 24 and months[0] == (2021, 12)
+
+
+def test_collection_months_entire_range_future_is_empty():
+    assert collection_months(2030, 2100, datetime.date(2026, 12, 12)) == []
+
+
+def test_collect_posts_never_visits_future_months():
+    html = {
+        (y, m): _one_post_html(y, m) for y in (2020, 2021) for m in range(1, 13)
+    }
+    page = RoutingPage(html)
+    posts = asyncio.run(collect_posts(
+        page, "example", 2020, 2023, FakePbar(),
+        today=datetime.date(2021, 6, 15),
+    ))
+    visited = _visited_year_months(page)
+    expected = {(2020, m) for m in range(1, 13)} | {(2021, m) for m in range(1, 7)}
+    assert visited == expected
+    assert len(page.goto_calls) == 18
+    assert max(visited) == (2021, 6)
+    assert len(posts) == 18
+    assert any(p["date"] == "2021-06-15" for p in posts)
+
+
+def test_collect_posts_future_range_visits_nothing():
+    page = RoutingPage()
+    posts = asyncio.run(collect_posts(
+        page, "example", 2030, 2100, FakePbar(),
+        today=datetime.date(2021, 6, 15),
+    ))
+    assert posts == []
+    assert page.goto_calls == []

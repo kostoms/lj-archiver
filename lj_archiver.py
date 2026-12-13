@@ -1084,8 +1084,27 @@ def parse_month_page(html: str, year: int, month: int) -> list[dict]:
 
     return posts
 
+def collection_months(
+    start_year: int, end_year: int, today: datetime.date,
+) -> list[tuple[int, int]]:
+    """Descending (year, month) pairs to visit, clamped to today.
+
+    The effective end is today's year/month (the current month is
+    always included); nothing in the future is ever visited, whatever
+    end year was requested. Returns [] when the clamped end precedes
+    the start.
+    """
+    effective_end_year = min(end_year, today.year)
+    months = []
+    for year in range(effective_end_year, start_year - 1, -1):
+        last_month = today.month if year == today.year else 12
+        for month in range(last_month, 0, -1):
+            months.append((year, month))
+    return months
+
 async def collect_posts(
-    page: Page, username: str, start_year: int, end_year: int, pbar: tqdm
+    page: Page, username: str, start_year: int, end_year: int, pbar: tqdm,
+    today: datetime.date | None = None,
 ) -> list[dict]:
     """Collect all post URLs with metadata from archive pages.
 
@@ -1093,6 +1112,8 @@ async def collect_posts(
     with exponential backoff. An HTTP status >= 400 counts as a failed
     attempt (Playwright does not raise on HTTP errors). An empty
     calendar page is success (no posts that month), not a failure.
+    Months in the future are never visited: the effective end is
+    clamped to today's year/month (`today` is injectable for tests).
 
     Returns:
         List of dicts with keys: url, date, time, title
@@ -1109,58 +1130,73 @@ async def collect_posts(
     logger.info(f"Collecting posts from {start_year} to {end_year}...")
     pbar.set_description("Collecting posts")
 
-    total_months = (end_year - start_year + 1) * 12
+    if today is None:
+        today = datetime.date.today()
+    visit_months = collection_months(start_year, end_year, today)
+    if visit_months and visit_months[0] != (end_year, 12):
+        eff_year, eff_month = visit_months[0]
+        logger.info(
+            f"End year {end_year} is in the future; collecting "
+            f"only up to {eff_year}/{eff_month:02d}."
+        )
+    elif not visit_months:
+        logger.warning(
+            f"No months to collect in {start_year}..{end_year} "
+            f"as of {today.isoformat()} (range is in the future)."
+        )
+
+    total_months = len(visit_months)
     month_pbar = tqdm(total=total_months, desc="Scanning months", leave=False)
 
     failed_months = []
-    for year in range(end_year, start_year - 1, -1):
-        for month in range(12, 0, -1):
-            archive_url = f"https://{lj_user}.livejournal.com/{year}/{month:02d}/"
+    for year, month in visit_months:
+        archive_url = f"https://{lj_user}.livejournal.com/{year}/{month:02d}/"
 
-            try:
-                # Retry the whole month fetch (see retry_async): a
-                # navigation failure must not silently drop a month
-                # from the archive.
-                async def _load_month_html():
-                    response = await page.goto(
-                        archive_url,
-                        wait_until="domcontentloaded",
-                        timeout=int(DEFAULT_PAGE_TIMEOUT * 1000),
-                    )
-                    # Playwright does not raise on HTTP errors: a
-                    # 404/500 response must not pass as an empty month.
-                    if response is not None and response.status >= 400:
-                        raise RuntimeError(
-                            f"HTTP {response.status} for {archive_url}"
-                        )
-                    await page.wait_for_timeout(
-                        int(DEFAULT_PAGE_PAUSE * 1000)
-                    )
-                    return await page.content()
-
-                html = await retry_async(
-                    _load_month_html, label=f"{year}/{month:02d}"
+        try:
+            # Retry the whole month fetch (see retry_async): a
+            # navigation failure must not silently drop a month
+            # from the archive.
+            async def _load_month_html():
+                response = await page.goto(
+                    archive_url,
+                    wait_until="domcontentloaded",
+                    timeout=int(DEFAULT_PAGE_TIMEOUT * 1000),
                 )
-
-                # Parse the page content
-                month_posts = []
-                for post in parse_month_page(html, year, month):
-                    if post["url"] not in seen_urls:
-                        seen_urls.add(post["url"])
-                        posts.append(post)
-                        month_posts.append(post["url"])
-
-                if month_posts:
-                    month_pbar.set_postfix_str(f"Found {len(month_posts)} in {year}/{month:02d}")
-
-            except Exception as e:
-                failed_months.append(f"{year}/{month:02d}")
-                logger.error(
-                    f"Failed to collect posts for {year}/{month:02d} "
-                    f"after {MAX_RETRIES} attempts: {e}"
+                # Playwright does not raise on HTTP errors: a
+                # 404/500 response must not pass as an empty month.
+                if response is not None and response.status >= 400:
+                    raise RuntimeError(
+                        f"HTTP {response.status} for {archive_url}"
+                    )
+                await page.wait_for_timeout(
+                    int(DEFAULT_PAGE_PAUSE * 1000)
                 )
-            finally:
-                month_pbar.update(1)
+                return await page.content()
+
+            html = await retry_async(
+                _load_month_html, label=f"{year}/{month:02d}"
+            )
+
+            # Parse the page content
+            month_posts = []
+            for post in parse_month_page(html, year, month):
+                if post["url"] not in seen_urls:
+                    seen_urls.add(post["url"])
+                    posts.append(post)
+                    month_posts.append(post["url"])
+
+            if month_posts:
+                month_pbar.set_postfix_str(
+                    f"Found {len(month_posts)} in {year}/{month:02d}")
+
+        except Exception as e:
+            failed_months.append(f"{year}/{month:02d}")
+            logger.error(
+                f"Failed to collect posts for {year}/{month:02d} "
+                f"after {MAX_RETRIES} attempts: {e}"
+            )
+        finally:
+            month_pbar.update(1)
 
     month_pbar.close()
     if failed_months:
