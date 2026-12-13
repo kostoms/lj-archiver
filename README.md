@@ -158,7 +158,7 @@ archive/
 ### Optional
 
 - `--start-year YEAR` - Start archiving from this year (default: 2000, env: `LJ_START_YEAR`)
-- `--end-year YEAR` - Archive up to this year (default: 2100, env: `LJ_END_YEAR`)
+- `--end-year YEAR` - Archive up to this year (default: 2100, env: `LJ_END_YEAR`; collection never goes past the current month, whatever end year is set)
 - `--output DIR` - Archive directory (default: `archive`, env: `LJ_ARCHIVE_DIR`)
 
 Each option below can be toggled on the command line (`--pdf` / `--no-pdf`, etc.);
@@ -235,7 +235,7 @@ All options can be set via environment variables:
 | `LJ_PASSWORD` | LiveJournal password | *(required)* |
 | `LJ_ARCHIVE_DIR` | Archive directory | `archive` |
 | `LJ_START_YEAR` | Start year | `2000` |
-| `LJ_END_YEAR` | End year | `2100` |
+| `LJ_END_YEAR` | End year (collection is clamped to the current month) | `2100` |
 | `LJ_ENABLE_PDF` | Enable PDF (1/0) | `1` |
 | `LJ_ENABLE_MD` | Enable Markdown (1/0) | `1` |
 | `LJ_ENABLE_EPUB` | Enable EPUB (1/0) | `0` |

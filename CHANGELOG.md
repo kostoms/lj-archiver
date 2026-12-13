@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed (no future months in collection)
+- Post collection no longer visits future months: the effective end is clamped to the current month (inclusive) whatever end year is configured, instead of loading hundreds of not-yet-existing calendar pages from the default end year 2100 downwards (which also risked aborting the whole collection on an HTTP error from a future month). A range lying entirely in the future collects nothing without error
+
 ### Fixed (filename collisions)
 - Per-post filenames now end with the numeric LiveJournal post ID from the post URL (`{date}_{time}.{title}.{post_id}.{ext}`), so posts sharing a date, minute-precision time and sanitized title can no longer overwrite each other's PDF/PDF-A/Markdown/WARC files. Posts whose URL carries no ID keep the plain name, getting a synthetic `.n1`/`.n2` suffix (letter-prefixed, never confusable with a real ID) only when another ID-less post would collide on the same legacy name; collision grouping is filesystem-safe (NFC + casefold)
 - Existing archives are migrated automatically on the next normal run: legacy-named files are renamed to the ID-suffixed names (Markdown `images/` folders moved and links inside `.md` files fixed), without re-downloading when the checkpoint already marks posts done; read-only mode accepts legacy names and renames nothing. Files already overwritten by a past collision cannot be recovered by renaming (delete the suspect file and re-run to regenerate it)
