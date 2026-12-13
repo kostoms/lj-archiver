@@ -10,6 +10,9 @@ A comprehensive tool for archiving LiveJournal posts **with comments** into mult
 - ✅ **Multiple Formats**: PDF (with optional PDF/A), Markdown with locally saved images, EPUB books, WARC snapshots
 - ✅ **Complete Archives**: Captures posts with all comments expanded
 - ✅ **Resumable**: Checkpoint system allows interruption and resumption
+- ✅ **Incremental**: Month-ledger discovery revisits only due calendar months and never prunes posts that disappeared from LiveJournal
+- ✅ **Recoverable**: Per-format failure ledger with kinds and backoff; archive-wide `--retry-failed-only` recovery without re-collection
+- ✅ **Opt-in Refresh**: Optional fingerprint-based content re-checks (off by default) regenerate only posts that really changed
 - ✅ **Organized**: Automatic organization by year with human-readable filenames
 - ✅ **Robust**: Retry logic with exponential backoff, comprehensive error handling
 - ✅ **Detailed Logging**: Structured logs to files with error tracking
@@ -149,7 +152,7 @@ archive/
 - **EPUB books**: one per year under `epub/<year>/` (see above); language auto-detected per year (`ru` if Cyrillic, else `en`); TOC grouped by month
 - **logs/**: Detailed operation logs and error tracking
 - **epub/**: Per-year EPUB storage and books (only with `--epub`): `epub/<year>/epub-data/index.sqlite3` holds post HTML/metadata per calendar year, `epub/<year>/epub-data/images/` holds binary images deduplicated by SHA-256 (identical images are stored once), and `epub/<year>/<username>.<year>.epub` is that year's book, built atomically from the local DB. There is no single all-years book and no per-post JSON files; `checkpoint.json` no longer stores EPUB content
-- **checkpoint.json**: Resume state (automatically managed); records the owner username — the program exits with an error if `--username` does not match it (use a separate output directory per journal)
+- **checkpoint.json**: Resume state (automatically managed, schema v2: month ledger, done-lists, per-format failure ledger, artifact manifest); records the owner username — the program exits with an error if `--username` does not match it (use a separate output directory per journal)
 
 ## Command Line Options
 
@@ -178,8 +181,25 @@ the environment variable only sets the default when no flag is given.
 ### Mode Options
 
 - `--read-only` / `--no-read-only` - Check existing archives without downloading (env: `LJ_READ_ONLY=1`)
-- `--headless` / `--no-headless` - Run browser in headless mode (default: enabled, env: `LJ_HEADLESS=1`)
+- `--headless` / `--no-headless` - Run browser in headless mode (default: enabled, env: `LJ_HEADLESS=1`); `--no-headless` is **rejected (exit 1, before browser launch) when PDF or PDF/A is enabled**, because Playwright `page.pdf()` requires headless mode
 - `--verbose` / `--no-verbose` - Enable detailed debug logging (env: `LJ_VERBOSE=1`)
+
+### Discovery Options (month ledger)
+
+- `--refresh-months N` - Re-fetch calendar months within the last N months (ending with the current month) on each run (default: 2, env: `LJ_REFRESH_MONTHS`)
+- `--rescan all|YYYY` - Force re-fetch of calendar months: all of them (`all`) or one 4-digit year (`YYYY`) (default: none, env: `LJ_RESCAN`)
+
+### Content Refresh Options (off by default)
+
+- `--refresh-posts-days N` - Reopen posts **published** within the last N days to check for edits (default: 0 = off, env: `LJ_REFRESH_POSTS_DAYS`)
+- `--refresh-posts-all` / `--no-refresh-posts-all` - Content-refresh check for all posts in the year range (default: off, env: `LJ_REFRESH_POSTS_ALL=1`)
+
+### Recovery Options
+
+- `--retry-failed-only` / `--no-retry-failed-only` - Archive-wide recovery of failed posts/images only; ignores the year range and performs no calendar collection (env: `LJ_RETRY_FAILED_ONLY=1`)
+- `--retry-permanent` / `--no-retry-permanent` - In recovery mode, also retry permanent failures (env: `LJ_RETRY_PERMANENT=1`)
+- `--strict` / `--no-strict` - Fail fast: in recovery mode, stop at the first unrecovered failure; in a normal run with content refresh enabled, stop after the first failed refresh check (env: `LJ_STRICT=1`)
+- `--storage-state PATH` - Browser storage-state file (session persistence): loaded when it exists, saved after a successful login (env: `LJ_STORAGE_STATE`)
 
 ## Examples
 
@@ -195,7 +215,7 @@ python lj_archiver.py --username myuser --start-year 2010 --end-year 2020
 python lj_archiver.py --username myuser --epub --no-pdf --no-md
 ```
 
-(EPUB images are collected in memory; no `md/` directory is created.)
+(No `md/` files are created in this mode; images are stored in the yearly EPUB data directory.)
 
 ### PDF with PDF/A Conversion
 
@@ -224,9 +244,117 @@ python lj_archiver.py --username myuser --output /backup/livejournal
 ### Run with Visible Browser (non-headless)
 
 ```bash
-python lj_archiver.py --username myuser --no-headless
+python lj_archiver.py --username myuser --no-headless --no-pdf --no-pdfa
 # or equivalently: export LJ_HEADLESS=0
 ```
+
+(`--no-headless` together with PDF or PDF/A enabled is rejected with exit code 1 before the browser launches.)
+
+### Find Backdated Posts with a Rescan
+
+```bash
+python lj_archiver.py --username myuser --rescan 2024   # re-fetch only 2024 calendar months
+python lj_archiver.py --username myuser --rescan all    # re-fetch every month in range
+```
+
+### Check Recent Posts for Edits
+
+```bash
+python lj_archiver.py --username myuser --refresh-posts-days 90
+```
+
+### Recover Only Failures (Archive-Wide)
+
+```bash
+python lj_archiver.py --username myuser --retry-failed-only
+python lj_archiver.py --username myuser --retry-failed-only --retry-permanent --strict
+```
+
+### Reuse a Login Session
+
+```bash
+export LJ_STORAGE_STATE=/path/to/storage-state.json   # contains secrets; keep out of version control
+python lj_archiver.py --username myuser
+```
+
+## Incremental Archiving, Content Refresh and Failure Recovery
+
+### Month Ledger and Discovery
+
+`checkpoint.json` uses **schema v2**. Discovery state lives in a month ledger: `months["YYYY-MM"]` records `known_posts` (every post ever seen in that calendar month), `last_success`, and `last_attempt`. The identity of a checkpoint is the username only — the `--start-year`/`--end-year` range is a run parameter, not checkpoint identity, and changing the range never deletes ledger data outside the requested range (the posts used for a run are the ledger union filtered to the requested years).
+
+Discovery is **append-only** with respect to LiveJournal:
+
+- Merging a freshly fetched month never deletes posts that are absent from it. A post deleted on LiveJournal stays in the local archive and in the ledger indefinitely; nothing is ever pruned automatically.
+- The checkpoint is saved **immediately after every month**, whether that month succeeded or failed. A failed month records the attempt (with an incremented attempt counter) and keeps the previous `known_posts` and `last_success` untouched; the remaining months are still collected, and because the failed month has no new success it is due again on the next run. Previously collected data is never discarded because one month failed.
+- A successfully fetched **empty month is remembered** via `last_success`, so it is not re-fetched on every run — only when it falls into the refresh window below or is covered by `--rescan`.
+
+Which months are fetched on a run (`--refresh-months N`, default 2, env `LJ_REFRESH_MONTHS`): a month in the requested range (never past the current month) is due when it has no `last_success`, when it lies within the last N months ending with the current month (with the default 2: the current month and the two preceding months), or when `--rescan` covers it. `--rescan all` forces every month in range; `--rescan YYYY` forces only that year's months.
+
+**Backdated posts:** a post that appears on an old month's calendar page only becomes known when that month is re-fetched. Backdated posts landing in old months are therefore found **only via `--rescan all` or `--rescan YYYY`** (or when the month falls into the `--refresh-months` window). Posts added to recent months are picked up by ordinary scheduled runs.
+
+On schema migration: a v1 checkpoint is upgraded to v2 on load; before anything is changed, the original file is copied **once** to `checkpoint.json.v1.bak` (existing backup is never overwritten). A checkpoint declaring a schema newer than 2 is not understood by this version: loading logs an `Unsupported checkpoint schema (> 2)` error and starts from an empty checkpoint instead of migrating it — keep a backup of `checkpoint.json` before downgrading or editing it by hand.
+
+### Content Refresh (Off by Default)
+
+By default (`--refresh-posts-days 0`, the default) already-archived posts are **never reopened** — content refresh is strictly opt-in:
+
+- `--refresh-posts-days N` (env `LJ_REFRESH_POSTS_DAYS`, default 0 = off) reopens posts **published within the last N days** for a fingerprint check.
+- `--refresh-posts-all` (env `LJ_REFRESH_POSTS_ALL=1`) reopens all posts in the year range.
+
+**Limitation:** `--refresh-posts-days` selects by **publication date**, not by last-edit date. A recently edited *old* post is not selected by a days window; use `--refresh-posts-all` for those.
+
+For each selected post the tool recomputes a content fingerprint (hash of the normalized entry HTML, the comments HTML, title/date/time/tags/security, and the image URLs in order) and compares it with the fingerprint stored in the yearly EPUB database:
+
+- **Unchanged:** only `last_checked_at` is updated in the database. No files are rewritten and no EPUB book is rebuilt.
+- **Changed:** the new source revision is stored and every **enabled** format is regenerated from it. If regeneration fails, the previous valid artifacts stay in place (see "Artifact Integrity" below) and the failure is recorded in the failure ledger.
+- **Source gone (HTTP 404/410 during the check):** existing artifacts are kept untouched, the database row is marked `source_status='unavailable'`, and the refresh summary counts the post separately as `source_unavailable`. Permanent failure records are kept only for formats that are still missing.
+
+Note that comments are part of the fingerprint: newly added or edited comments count as a change. Refresh checks are as expensive as a fresh capture (they open the post page and expand comments), so use a narrow window for scheduled runs. Content refresh is ignored in `--read-only` and `--retry-failed-only` modes.
+
+### Failure Ledger and Recovery
+
+Failures are tracked per post and per format in `checkpoint.json` (`post_failures`), each record holding `kind`, `attempts`, `last_error`, `last_try`, and `next_retry_at`. Kinds:
+
+- **transient** — e.g. HTTP 408/425/429/5xx, timeouts, OS/disk errors. Retried (in recovery) once due.
+- **permanent** — HTTP 404/410 (source or image gone). Never retried automatically; see `--retry-permanent`.
+- **blocked** — HTTP 401/403, login walls, captchas, adult-confirmation pages. Reported, not retried by recovery.
+- **suspect** — missing entry container / unexpected page layout (possible error or interstitial page instead of the post). Retried like transient.
+
+For `transient`/`suspect` records, `next_retry_at` applies exponential backoff: `LJ_RETRY_DELAY × 2^(attempts−1)` seconds, capped at 3600 s. `permanent`/`blocked` records have no `next_retry_at`. When a format succeeds, only that format's failure record is cleared. The legacy top-level `failed` list is kept in sync for compatibility. At the end of a run, any remaining failures are printed in a `Pending failures:` section with per-kind post counts and per-format counters, e.g. `transient: 2 posts (PDF: 1, MD: 1)`.
+
+**`--retry-failed-only`** runs archive-wide recovery instead of a normal run:
+
+- It **ignores the selected year range**, performs **zero calendar fetches**, and never opens fully-archived posts.
+- A failed PDF/PDF-A with stored HTML in the yearly database is regenerated **locally** from that HTML (no LiveJournal navigation at all). Formats that genuinely need the source (e.g. a missing Markdown body or WARC) open the post page once and regenerate only the outstanding formats.
+- Failed images are retried from the yearly DB **without reopening the post**, and images that already succeeded are never re-downloaded. Recovered images are written into the Markdown tree (and the `.md` link fixed) and/or the EPUB image store; **only the yearly EPUB books actually affected are rebuilt**.
+- `--retry-permanent` additionally attempts permanent failures (posts/images returning 404/410). Without it, permanent failures are reported as still failed, never attempted.
+- Exit code: 1 when an *eligible* failure (due transient/suspect, or permanent with `--retry-permanent`) is still failed, a book rebuild failed, or a year database was unreadable. Not-yet-due, blocked, and permanent-without-the-flag failures are **reported in the summary but do not by themselves force exit 1** — so a periodic cron recovery run stays green while only waiting failures remain.
+- `--strict` stops recovery at the first unrecovered failure (later posts/years are skipped). Without `--strict`, recovery continues with the remaining work and reports everything at the end.
+
+### Login Session Persistence (`--storage-state`)
+
+`--storage-state PATH` (env `LJ_STORAGE_STATE`) persists the browser session: if the file exists it is loaded into the browser context at startup, and after a successful login the updated state is saved back (best-effort `chmod 600` on Unix). This can avoid an interactive login on every run.
+
+⚠️ The file contains session cookies — treat it like a password. **Never commit it, never share or log it.** Keep it outside version control (add its filename/path to `.gitignore`, and exclude it from any backups you share). Permissions are enforced best-effort only; on systems where `chmod` does not apply, restrict access to the file yourself.
+
+### Comments, Markdown Front Matter and EPUB Safety
+
+Comments are extracted from the comments container **independently of the entry container**, stored together with the entry HTML in the yearly database, and included in both Markdown (appended after the entry markdown) and EPUB chapters (a comments section after the entry). The extracted `comment_count` is stored in the database and emitted in the Markdown front matter (below).
+
+Completeness limits: only comments that are visible/expandable on the page can be captured. The tool clicks only expander elements inside the comments container and never follows links that would navigate away from the post page; if a click nevertheless changes the page URL, it goes back, counts the expander as failed, and stops expanding. Lazy-loaded comment content may therefore be incomplete — the log reports expanders found/clicked/failed for each capture.
+
+Markdown (`.md`) files start with YAML front matter when metadata is available, with keys in this order: `title`, `date`, `time`, `url`, `post_id`, `tags`, `security`, `comment_count`. Empty/unavailable values are omitted (`comment_count` is emitted whenever known, including 0). Values are emitted as JSON double-quoted scalars (valid YAML 1.2), so titles containing quotes or colons cannot break the block.
+
+For EPUB chapters, the stored HTML is **sanitized** before building (`script`/`style`/`iframe`/`form`/`object`/`embed`/`link`/`meta` elements, `on*` event-handler attributes, `srcdoc`, and `javascript:` URLs are stripped). This only affects the generated EPUB chapters — the **original HTML is preserved unchanged in the yearly database**.
+
+### Artifact Integrity: Atomic Writes, Manifest, PDF/A and WARC Scope
+
+Artifacts are never overwritten with unverified output. Every generated file (PDF, PDF/A, Markdown, WARC, EPUB book) is written to a temporary file in the target directory, validated, and only then moved into place with `os.replace`; if validation fails, the previous valid file is preserved. On each successful commit the checkpoint manifest records `artifacts[post_id][format] = {sha256, source_fingerprint, generated_at, valid}`; on later runs a file whose hash no longer matches the manifest (e.g. it was edited or truncated since) is treated as missing and regenerated.
+
+PDF validation is structural: the file must start with `%PDF-`, contain `%%EOF` within the last 1024 bytes, and declare at least one page. PDF/A conversion uses Ghostscript (`-dPDFA=2 -sColorConversionStrategy=RGB -dPDFACompatibilityPolicy=1`, timeout `LJ_GS_TIMEOUT` seconds, default 300). A PDF/A file counts as complete only when Ghostscript exits 0 **and** the output passes structural validation **and** — when `veraPDF` is available on `PATH` — veraPDF passes (120 s timeout). **Honest limitation:** without veraPDF only structural validation is performed, so full PDF/A compliance is **not guaranteed**; never trust a PDF/A file solely because the converter exited cleanly.
+
+WARC files are a **HTML snapshot in a valid WARC 1.0 container** (`warcinfo` + `response` records with `WARC-Block-Digest` and `WARC-Payload-Digest` SHA-1 digests, wrapping the captured HTML in a synthetic HTTP/1.1 200 OK block). This is deliberately **not a replayable full network capture**: the original HTTP responses, requests for subresources (images, scripts, styles), and redirects are not recorded.
 
 ## Environment Variables
 
@@ -255,16 +383,25 @@ All options can be set via environment variables:
 | `LJ_MAX_RETRIES` | Max retries for failed operations | `3` |
 | `LJ_RETRY_DELAY` | Initial retry delay (seconds) | `5.0` |
 | `LJ_IMAGE_PROXY` | Image download routing: `auto` (pinned-proxy when a proxy env is configured, else pinned-direct), `direct` (ignore proxy env — explicit consent), `pinned` (pinned-proxy when configured, else pinned-direct), `system` (legacy hostname-based requests, DNS-rebinding TOCTOU remains) | `auto` |
+| `LJ_REFRESH_MONTHS` | Re-fetch months within the last N months (discovery) | `2` |
+| `LJ_RESCAN` | Discovery rescan: `all` or a 4-digit year | *(unset)* |
+| `LJ_REFRESH_POSTS_DAYS` | Content-refresh window by publication date in days (`0` = off) | `0` |
+| `LJ_REFRESH_POSTS_ALL` | Content-refresh check for all posts in range (1/0) | `0` |
+| `LJ_RETRY_FAILED_ONLY` | Archive-wide failure-only recovery (1/0) | `0` |
+| `LJ_RETRY_PERMANENT` | In recovery, also retry permanent failures (1/0) | `0` |
+| `LJ_STRICT` | Fail fast: recovery stops at first unrecovered failure (1/0) | `0` |
+| `LJ_STORAGE_STATE` | Browser storage-state file (session persistence; contains secrets — keep out of version control) | *(unset)* |
+| `LJ_GS_TIMEOUT` | Ghostscript PDF/A conversion timeout (seconds) | `300` |
 
 ## Format Comparison
 
 | Format | Purpose | Advantages | Considerations |
 |--------|---------|------------|----------------|
 | **PDF** | Visual archive | Exact rendering, portable | Larger file size |
-| **PDF/A** | Long-term archival | ISO standard for preservation | Requires Ghostscript |
-| **Markdown** | Editable text | Easy to read/edit, lightweight | Loses some formatting |
-| **EPUB** | E-reader format | Readable on e-readers, structured; language auto-detected (`ru`/`en`) | Single file, good for reading |
-| **WARC** | Technical archive | Page HTML packaged as WARC 1.0 records (`warcinfo` + `response` with a synthetic HTTP/1.1 200 OK block) | Technical format, large size |
+| **PDF/A** | Long-term archival | ISO standard for preservation | Requires Ghostscript; full compliance validated only when veraPDF is available (otherwise structural checks only) |
+| **Markdown** | Editable text | Easy to read/edit, lightweight; YAML front matter with post metadata and `comment_count` | Loses some formatting |
+| **EPUB** | E-reader format | Readable on e-readers, structured; language auto-detected (`ru`/`en`); chapter HTML sanitized | Single file, good for reading |
+| **WARC** | Technical archive | HTML snapshot in a valid WARC 1.0 container with SHA-1 block/payload digests (`warcinfo` + `response` with a synthetic HTTP/1.1 200 OK block) | Not a replayable full network capture (no subresource traffic recorded); large size |
 
 ## Troubleshooting
 
@@ -277,9 +414,11 @@ All options can be set via environment variables:
 
 ### Missing Comments
 
-- The tool automatically expands comments, but some pages may use unusual JavaScript
+- Comments are extracted from the comments container independently of the entry, and only visible/expandable comments can be captured; lazy-loaded or collapsed threads may remain incomplete (the log reports expanders found/clicked/failed per capture)
+- Some pages may use unusual JavaScript for comment loading
 - Check the verbose logs to see if comment expansion succeeded
 - Try running with `--verbose` to see detailed information
+- Comments added or edited after archiving are picked up only by an explicit content-refresh run (`--refresh-posts-days`/`--refresh-posts-all`)
 
 ### Ghostscript Not Found
 
@@ -323,7 +462,7 @@ python lj_archiver.py --username myuser
 
 Progress bars will show remaining work.
 
-The checkpoint records the username and year range it was made for. Re-running with a different year range discards only the cached post list and collects posts again for the new range; per-post progress (which formats are already done) is retained, so already-archived posts are not downloaded again, and collected EPUB data is filtered to the requested year range. Re-running with a different username on the same output directory stops with an error before anything is touched: each output directory belongs to one journal — use a separate `--output` per journal (or an empty directory to start over; deleting only `checkpoint.json` from a populated directory is not enough, leftover files may collide or be mistaken for current).
+The checkpoint identity is the username only (schema v2 month ledger). The year range is a per-run parameter: re-running with a different range never deletes ledger data outside the range — due months in the new range are collected, and the posts processed are the ledger union filtered to the requested years, so already-archived posts are not re-opened. Re-running with a different username on the same output directory stops with an error before anything is touched: each output directory belongs to one journal — use a separate `--output` per journal (or an empty directory to start over; deleting only `checkpoint.json` from a populated directory is not enough, leftover files may collide or be mistaken for current).
 
 ### Images That Fail to Download
 
@@ -331,17 +470,19 @@ Images are retried within a run for temporary failures (connection errors, timeo
 
 ### Known Trade-offs
 
-1. If one month fails to load after all retry attempts (3 attempts; 5s and 10s waits by default), collection stops with an error and a non-zero exit code. Posts from months that loaded successfully are not saved to `checkpoint.json`, and the next run collects the post list again from the beginning. This takes longer, but an incomplete post list is never treated as complete.
+1. If one month fails to load after all retry attempts (3 attempts; 5s and 10s waits by default), the failure is recorded in the month ledger and collection continues with the remaining months; previously collected months and posts are kept, and the checkpoint is saved after every month. The failed month has no `last_success`, so it is retried on the next run. A month that was never successfully fetched is never treated as known-empty.
 2. One output directory belongs to one journal. If `checkpoint.json` records a different username than the `--username` given, the program exits with an error (code 1) and an explanation, without launching the browser or modifying anything — use a separate `--output` per journal. A legacy checkpoint without a recorded username is adopted by the current user instead. (The guard trusts `checkpoint.json`; deleting it defeats the check, which is why starting over should use an empty directory.)
 3. Markdown counts as finished only if both the `.md` file and its `images/` folder exist. If the `images/` folder is missing, the Markdown file is created again and the images are downloaded again. This is extra work, but it prevents Markdown files that link to missing images.
 4. If `checkpoint.json` cannot be written, the program stops and exits with a non-zero code. Posts after the last successful save are not processed in that run. After the disk problem is fixed, the next run performs that work.
-5. `checkpoint.json` is saved periodically during a run (every 10 posts) and once more at the end, instead of after every post. If the program is interrupted between two saves, up to 9 already-processed posts are not recorded and will be redone on the next run; EPUB sources are written to the yearly SQLite databases immediately and are not lost.
+5. During month discovery `checkpoint.json` is saved after every month, but during the post loop it is saved periodically (every 10 posts) and once more at the end, instead of after every post. If the program is interrupted between two post-loop saves, up to 9 already-processed posts are not recorded and will be redone on the next run; EPUB sources are written to the yearly SQLite databases immediately and are not lost.
 6. Legacy EPUB data (root `epub-data/<id>.json` files and/or inline checkpoint entries from older versions) is migrated automatically on the first normal (non-read-only) run into the per-year SQLite stores; the legacy files and any old all-years `<username>_lj_archive.epub` book are left in place untouched but are no longer regenerated. Migration is idempotent and safe to repeat after interruption; missing/corrupt legacy entries are reported and remain recoverable online. Downgrade compatibility is not provided: an older version reading a migrated checkpoint would not find the EPUB content in it — keep a backup if you need to roll back.
 7. Existing archives are migrated to the ID-suffixed filenames automatically on the next normal run: files are renamed in place (including Markdown `images/` folders, with links inside the `.md` files fixed), nothing is re-downloaded if the checkpoint already marks posts done. If two posts collided under the old naming, one file was already overwritten in the past and cannot be recovered by renaming — after migration, delete a suspect file (and for Markdown its `images/` folder) and re-run; it will be regenerated because a format counts as done only when its file exists.
 
 ### Corrupted Checkpoint
 
 If you see "Corrupted checkpoint file", the tool automatically starts with an empty checkpoint. Existing archived files are not deleted, but the per-format "done" tracking is lost, so posts may be rendered/downloaded again (overwriting the same filenames). Back up `checkpoint.json` before editing it by hand.
+
+A v1 checkpoint is migrated to schema v2 on first load; the original is backed up once to `checkpoint.json.v1.bak` (never overwritten afterwards). A checkpoint with schema > 2 is rejected with an "Unsupported checkpoint schema" error and an empty checkpoint is used instead — newer state is never migrated by this version, so keep a backup before downgrading.
 
 ## Automation
 
@@ -350,11 +491,15 @@ If you see "Corrupted checkpoint file", the tool automatically starts with an em
 Add to crontab (`crontab -e`):
 
 ```bash
-# Archive daily at 2 AM
-0 2 * * * cd /path/to/lj-archiver && /path/to/lj-archiver/venv/bin/python /path/to/lj-archiver/lj_archiver.py >> logs/cron.log 2>&1
+# Daily discovery: fetch due months (default --refresh-months 2) and archive new posts
+0 2 * * * cd /path/to/lj-archiver && LJ_REFRESH_MONTHS=2 /path/to/lj-archiver/venv/bin/python /path/to/lj-archiver/lj_archiver.py >> logs/cron.log 2>&1
+# Weekly content refresh of posts published in the last 90 days (opt-in; off unless requested)
+0 3 * * 1 cd /path/to/lj-archiver && /path/to/lj-archiver/venv/bin/python /path/to/lj-archiver/lj_archiver.py --refresh-posts-days 90 >> logs/cron-refresh.log 2>&1
+# Periodic failure-only recovery (archive-wide, no calendar fetching)
+0 4 * * * cd /path/to/lj-archiver && /path/to/lj-archiver/venv/bin/python /path/to/lj-archiver/lj_archiver.py --retry-failed-only >> logs/cron-recovery.log 2>&1
 ```
 
-Credentials must be available to the cron environment: put `LJ_USERNAME`/`LJ_PASSWORD` in a `.env` file in the project directory (see `.env.example`) or in the crontab environment. The exit code is non-zero if any post or the EPUB file failed to archive, so cron mail/logs will surface failures.
+Credentials must be available to the cron environment: put `LJ_USERNAME`/`LJ_PASSWORD` in a `.env` file in the project directory (see `.env.example`) or in the crontab environment. The exit code is non-zero if any post or the EPUB file failed to archive, so cron mail/logs will surface failures. (A recovery run whose only remaining failures are not yet due, blocked, or permanent stays exit 0; see "Failure Ledger and Recovery" above.)
 
 ### Windows (Task Scheduler)
 
@@ -369,6 +514,7 @@ Credentials must be available to the cron environment: put `LJ_USERNAME`/`LJ_PAS
 ## Privacy & Security
 
 - **Credentials**: Never commit passwords to version control. Use environment variables.
+- **Storage state**: A `--storage-state`/`LJ_STORAGE_STATE` file contains session cookies — treat it like a password: never commit it (add it to `.gitignore`), never share or log it; the tool chmods it `0600` best-effort on Unix.
 - **Logs**: Log files contain URLs but not passwords. They're stored locally only.
 - **Network**: The tool only connects to LiveJournal servers.
 - **Data**: All archived data is stored locally on your machine.
