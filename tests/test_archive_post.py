@@ -198,8 +198,7 @@ def test_read_only_missing_files_returns_false_and_creates_no_files(
     )
 
     assert _fully(result) is False
-    assert ctx.pages[0].goto_calls >= 1
-    assert ctx.pages[0].pdf_calls == []
+    assert ctx.pages == []  # preflight: read-only never opens a page
     assert list(tmp_path.rglob("*.pdf")) == []
     assert list(tmp_path.rglob("*.md")) == []
     assert list(tmp_path.rglob("*.warc")) == []
@@ -237,7 +236,7 @@ def test_read_only_all_files_present_returns_true(tmp_path, monkeypatch):
         ctx, cp, tmp_path, pdf=True, md=True, epub=True, warc=True,
         pdfa=True, read_only=True
     ))
-    assert ctx.pages[0].pdf_calls == []
+    assert ctx.pages == []
 
 
 def test_read_only_pdf_done_but_file_missing_returns_false(tmp_path, monkeypatch):
@@ -293,21 +292,21 @@ def test_failed_dedup_and_cleanup_on_success(tmp_path, monkeypatch):
     cp = lj_archiver._empty_checkpoint()
 
     failing = FakeContext(lambda: FakePage(goto_raises=True))
-    assert _fully(run_archive(failing, cp, tmp_path)) is False
+    assert _fully(run_archive(failing, cp, tmp_path, pdf=True)) is False
     assert len([e for e in cp["failed"] if e["url"] == URL]) == 1
 
     # Repeating the failure replaces the entry instead of appending another.
-    assert _fully(run_archive(failing, cp, tmp_path)) is False
+    assert _fully(run_archive(failing, cp, tmp_path, pdf=True)) is False
     assert len(cp["failed"]) == 1
     assert cp["failed"][0]["url"] == URL
 
     # A later success removes the failed entry for this url.
-    assert _fully(run_archive(FakeContext(), cp, tmp_path))
+    assert _fully(run_archive(FakeContext(), cp, tmp_path, pdf=True))
     assert cp["failed"] == []
     assert cp["checked"] == [URL]
 
     # And checked stays deduplicated on a further success.
-    assert _fully(run_archive(FakeContext(), cp, tmp_path))
+    assert _fully(run_archive(FakeContext(), cp, tmp_path, pdf=True))
     assert cp["checked"] == [URL]
 
 
@@ -344,7 +343,7 @@ def test_pdfa_retried_when_pdf_already_done(tmp_path, monkeypatch):
     assert _fully(run_archive(ctx, cp, tmp_path, pdf=True, pdfa=True))
     assert len(calls) == 1
     assert cp["pdfa_done"] == [URL]
-    assert ctx.pages[0].pdf_calls == []
+    assert ctx.pages == []  # PDF/A converted locally, no page
 
 
 def test_pdfa_without_pdf_generates_pdf_and_converts(tmp_path, monkeypatch):
@@ -523,7 +522,7 @@ def test_archive_post_goto_uses_default_page_timeout(tmp_path, monkeypatch):
     monkeypatch.setattr(lj_archiver, "embed_images_and_save", _embed_stub)
     cp = lj_archiver._empty_checkpoint()
     ctx = FakeContext()
-    assert _fully(run_archive(ctx, cp, tmp_path))
+    assert _fully(run_archive(ctx, cp, tmp_path, pdf=True))
     assert ctx.pages[0].goto_kwargs
     assert ctx.pages[0].goto_kwargs[0].get("timeout") == 7500
 
@@ -604,7 +603,7 @@ def test_legacy_files_are_renamed_not_regenerated(tmp_path, monkeypatch):
 
     assert _fully(run_archive(ctx, cp, tmp_path, pdf=True, md=True, warc=True))
 
-    assert ctx.pages[0].pdf_calls == []
+    assert ctx.pages == []  # renamed files counted complete, no visit
     assert calls["n"] == 0
     new_pdf = tmp_path / "pdf" / "2020" / f"{BASE}.pdf"
     new_md = tmp_path / "md" / "2020" / f"{BASE}.md"
@@ -632,7 +631,7 @@ def test_read_only_accepts_legacy_files_and_renames_nothing(tmp_path, monkeypatc
     assert (tmp_path / "pdf" / "2020" / f"{LEGACY_BASE}.pdf").exists()
     assert (tmp_path / "md" / "2020" / f"{LEGACY_BASE}.md").exists()
     assert not (tmp_path / "pdf" / "2020" / f"{BASE}.pdf").exists()
-    assert ctx.pages[0].pdf_calls == []
+    assert ctx.pages == []
 
 
 def test_past_collision_second_post_regenerates(tmp_path, monkeypatch):
@@ -650,7 +649,7 @@ def test_past_collision_second_post_regenerates(tmp_path, monkeypatch):
 
     ctx_a = FakeContext()
     assert _fully(run_archive(ctx_a, cp, tmp_path, info_a, pdf=True))
-    assert ctx_a.pages[0].pdf_calls == []  # renamed, not regenerated
+    assert ctx_a.pages == []  # renamed, not regenerated
     base_a = lj_archiver.post_filename_base(
         info_a["url"], "2020-01-01", "10:00", "T", posts=cp["posts"])
     assert (tmp_path / "pdf" / "2020" / f"{base_a}.pdf").read_bytes() == b"shared-old"
@@ -672,7 +671,7 @@ def test_new_file_wins_over_legacy_when_both_exist(tmp_path, monkeypatch):
     ctx = FakeContext()
 
     assert _fully(run_archive(ctx, cp, tmp_path, pdf=True))
-    assert ctx.pages[0].pdf_calls == []
+    assert ctx.pages == []
     assert new_pdf.read_bytes() == b"new"
     assert legacy_pdf.read_bytes() == b"legacy"  # left untouched
 

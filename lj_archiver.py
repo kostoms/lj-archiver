@@ -1390,6 +1390,111 @@ def format_summary(stats, epub_year_reports, base_dir, args,
     return lines
 
 
+def _file_present(path: Path) -> bool:
+    """True if a regular file with non-zero size exists at path."""
+    try:
+        return path.is_file() and path.stat().st_size > 0
+    except OSError:
+        return False
+
+
+def _post_paths(base_dir: Path, post_info: dict, checkpoint: dict) -> dict:
+    """Resolve all local paths for a post (purely local, no writes)."""
+    base_dir = Path(base_dir)
+    url = str(post_info.get("url") or "")
+    date_str = str(post_info.get("date") or "")
+    time_str = str(post_info.get("time") or "00:00")
+    title = str(post_info.get("title") or "")
+    year = date_str[:4]
+    filename_base = _filename_bases_for(checkpoint, post_info).get(
+        url, post_filename_base(url, date_str, time_str, title))
+    legacy_base = legacy_filename_base(date_str, time_str, title)
+    pdf_dir = base_dir / "pdf" / year
+    pdfa_dir = base_dir / "pdfa" / year
+    md_dir = base_dir / "md" / year
+    warc_dir = base_dir / "warc" / year
+    return {
+        "url": url, "date_str": date_str, "time_str": time_str,
+        "title": title, "year": year,
+        "filename_base": filename_base, "legacy_base": legacy_base,
+        "pdf_dir": pdf_dir, "pdfa_dir": pdfa_dir, "md_dir": md_dir,
+        "warc_dir": warc_dir,
+        "post_pdf_path": pdf_dir / f"{filename_base}.pdf",
+        "pdfa_path": pdfa_dir / f"{filename_base}.pdf",
+        "post_md_path": md_dir / f"{filename_base}.md",
+        "md_post_dir": md_dir / filename_base,
+        "warc_path": warc_dir / f"{filename_base}.warc",
+        "legacy_pdf_path": pdf_dir / f"{legacy_base}.pdf",
+        "legacy_pdfa_path": pdfa_dir / f"{legacy_base}.pdf",
+        "legacy_md_path": md_dir / f"{legacy_base}.md",
+        "legacy_md_dir": md_dir / legacy_base,
+        "legacy_warc_path": warc_dir / f"{legacy_base}.warc",
+        "epub_date": f"{date_str} {time_str}",
+    }
+
+
+def _legacy_epub_entry_complete(base_dir, checkpoint, url, title,
+                                date) -> bool:
+    """Interim EPUB completeness via legacy JSON/inline entries.
+
+    Replaced by yearly-DB verification in Task 6 behind the same
+    assess_post_outputs signature.
+    """
+    post_id = epub_entry_id(url, title, date)
+    for entry in checkpoint.get("epub_data", []):
+        if not isinstance(entry, dict):
+            continue
+        matches = (
+            entry.get("id") == post_id
+            or (url and entry.get("url") == url)
+            or (not entry.get("url") and entry.get("title") == title
+                and entry.get("date") == date)
+        )
+        if not matches:
+            continue
+        full = entry if "html" in entry else load_epub_entry(base_dir, entry)
+        if full and full.get("html"):
+            return True
+    return False
+
+
+def assess_post_outputs(base_dir, post_info, checkpoint, *, pdf, md, epub,
+                        warc, pdfa) -> dict:
+    """Local preflight: which requested formats are already complete.
+
+    Purely local — no browser, no writes. A format counts complete
+    only when its artifact(s) exist on disk with non-zero size (MD
+    also needs its images/ dir); a checkpoint listing alone never
+    suffices. Legacy-named files count too (read-only never renames;
+    normal mode renames before assessing). Returns {format: bool}
+    for requested formats only, in canonical order.
+    """
+    base_dir = Path(base_dir)
+    url = str(post_info.get("url") or "")
+    title = str(post_info.get("title") or "")
+    paths = _post_paths(base_dir, post_info, checkpoint)
+    result = {}
+    if pdf:
+        result["pdf"] = (_file_present(paths["post_pdf_path"])
+                         or _file_present(paths["legacy_pdf_path"]))
+    if pdfa:
+        result["pdfa"] = (_file_present(paths["pdfa_path"])
+                          or _file_present(paths["legacy_pdfa_path"]))
+    if md:
+        new_ok = (_file_present(paths["post_md_path"])
+                  and (paths["md_post_dir"] / "images").is_dir())
+        legacy_ok = (_file_present(paths["legacy_md_path"])
+                     and (paths["legacy_md_dir"] / "images").is_dir())
+        result["md"] = bool(new_ok or legacy_ok)
+    if epub:
+        result["epub"] = _legacy_epub_entry_complete(
+            base_dir, checkpoint, url, title, paths["epub_date"])
+    if warc:
+        result["warc"] = (_file_present(paths["warc_path"])
+                          or _file_present(paths["legacy_warc_path"]))
+    return result
+
+
 async def archive_post(
     context: BrowserContext, post_info: dict, base_dir: Path,
     checkpoint: dict, pdf: bool, md: bool, epub: bool, warc: bool,
@@ -1476,136 +1581,73 @@ async def archive_post(
     date_str = post_info['date']
     time_str = post_info['time']
     stored_title = post_info['title']
-    
+
     requested = _requested_formats(pdf, md, epub, warc, pdfa)
     created_this_run: set[str] = set()
     pdf_dependency = bool(pdfa and not pdf)
+    page = None
 
     pbar.set_description(f"Processing: {stored_title[:30]}")
     logger.info(f"Processing: {url} ({date_str} {time_str})")
-    page = await context.new_page()
-    
-    try:
-        # Navigate to post with longer timeout and retry
-        await retry_async(page.goto, url, wait_until="domcontentloaded", timeout=int(DEFAULT_PAGE_TIMEOUT * 1000))
-        
-        # Wait a bit for page to stabilize
-        await page.wait_for_timeout(int(DEFAULT_PAGE_PAUSE * 1000))
-        
-        # Check if post has comments before trying to expand
-        html = await page.content()
-        soup_check = BeautifulSoup(html, 'html.parser')
-        
-        # Look for actual comment content, not just the word "comments"
-        # Check for comment containers, not metadata
-        post_has_comments = has_comments(soup_check)
 
-        if post_has_comments:
-            logger.debug("Post has comments, scrolling to load all content")
-            try:
-                await expand_comments(page)
-            except Exception as e:
-                logger.debug(f"Could not scroll page: {e}")
-        else:
-            logger.debug("Post has no comments, skipping scroll")
-        
-        # Get page content (refresh after scrolling if comments exist)
-        if post_has_comments:
-            html = await page.content()
-        
-        soup = BeautifulSoup(html, 'html.parser')
-        
-        # Extract entry content (post + comments)
-        entry_div = None
-        for sel in CONTENT_SELECTORS:
-            entry_div = soup.select_one(sel)
-            if entry_div:
-                break
-        
-        if not entry_div:
-            logger.warning(f"Could not extract content for {url}")
-            _record_failure(checkpoint, url, "Could not extract content")
+    # ---- Local resolution + preflight (browser only if something is
+    # actually missing; checkpoint listing alone never suffices) ----
+    paths = _post_paths(base_dir, post_info, checkpoint)
+    filename_base = paths["filename_base"]
+    legacy_base = paths["legacy_base"]
+    epub_date = paths["epub_date"]
+    pdf_dir = paths["pdf_dir"]
+    pdfa_dir = paths["pdfa_dir"]
+    post_pdf_path = paths["post_pdf_path"]
+    pdfa_path = paths["pdfa_path"]
+    post_md_path = paths["post_md_path"]
+    md_post_dir = paths["md_post_dir"]
+    warc_path = paths["warc_path"]
+
+    # Legacy (pre-ID) names: one-time rename migration (normal mode
+    # only), done before assessment so renamed files count complete.
+    if not read_only and legacy_base != filename_base:
+        _rename_legacy_file(paths["legacy_pdf_path"], post_pdf_path)
+        _rename_legacy_file(paths["legacy_pdfa_path"], pdfa_path)
+        _rename_legacy_file(paths["legacy_warc_path"], warc_path)
+        _migrate_legacy_markdown(
+            legacy_base, filename_base,
+            paths["legacy_md_path"], post_md_path,
+            paths["legacy_md_dir"], md_post_dir,
+        )
+
+    def _assess():
+        return assess_post_outputs(
+            base_dir, post_info, checkpoint,
+            pdf=pdf, md=md, epub=epub, warc=warc, pdfa=pdfa)
+
+    def _finish():
+        final = _assess()
+        unsatisfied = [f for f, ok in final.items() if not ok]
+        if unsatisfied:
+            reason = f"Unsatisfied formats: {', '.join(unsatisfied)}"
+            logger.error(f"Archive incomplete for {url}: {reason}")
+            _record_failure(checkpoint, url, reason)
             return _outcomes_result(requested, created_this_run,
-                                    unsatisfied=requested,
-                                    pdf_dependency=pdf_dependency,
-                                    hard_failure=True)
-        
-        # Use stored title or extract from page. The filename base
-        # carries the LJ post ID as a suffix (unique per post within
-        # the journal); ID-less posts keep the legacy base unless
-        # they collide with another ID-less post (then .n1/.n2...).
-        safe_title = sanitize_filename(stored_title)
-        year = date_str[:4]
-        filename_base = _filename_bases_for(checkpoint, post_info).get(
-            url, post_filename_base(url, date_str, time_str, stored_title))
-        legacy_base = legacy_filename_base(date_str, time_str, stored_title)
+                                    unsatisfied=unsatisfied,
+                                    pdf_dependency=pdf_dependency)
+        _clear_failed(checkpoint, url)
+        add_unique(checkpoint, "checked", url)
+        return _outcomes_result(requested, created_this_run,
+                                pdf_dependency=pdf_dependency)
 
-        logger.debug(f"Post metadata - Date: {date_str}, Time: {time_str}, Title: {safe_title}")
-        
-        # Paths only; directories are created lazily right before writing.
-        # Defined before read_only so existence can be verified there too.
-        # A format counts as done only when listed in the checkpoint AND
-        # its file(s) exist on disk, so manually deleted files are
-        # regenerated on the next run instead of being silently skipped.
-        pdf_dir = base_dir / "pdf" / year
-        pdfa_dir = base_dir / "pdfa" / year
-        md_dir = base_dir / "md" / year
-        warc_dir = base_dir / "warc" / year
-
-        post_pdf_path = pdf_dir / f"{filename_base}.pdf"
-        pdfa_path = pdfa_dir / f"{filename_base}.pdf"
-        post_md_path = md_dir / f"{filename_base}.md"
-        md_post_dir = md_dir / filename_base
-        warc_path = warc_dir / f"{filename_base}.warc"
-        epub_date = f"{date_str} {time_str}"
-
-        # Legacy (pre-ID) names of the same formats, for one-time
-        # rename migration of existing archives (normal mode only).
-        legacy_pdf_path = pdf_dir / f"{legacy_base}.pdf"
-        legacy_pdfa_path = pdfa_dir / f"{legacy_base}.pdf"
-        legacy_md_path = md_dir / f"{legacy_base}.md"
-        legacy_md_dir = md_dir / legacy_base
-        legacy_warc_path = warc_dir / f"{legacy_base}.warc"
-
-        if not read_only and legacy_base != filename_base:
-            _rename_legacy_file(legacy_pdf_path, post_pdf_path)
-            _rename_legacy_file(legacy_pdfa_path, pdfa_path)
-            _rename_legacy_file(legacy_warc_path, warc_path)
-            _migrate_legacy_markdown(
-                legacy_base, filename_base,
-                legacy_md_path, post_md_path,
-                legacy_md_dir, md_post_dir,
-            )
+    try:
+        assessment = _assess()
+        missing = [f for f, ok in assessment.items() if not ok]
 
         if read_only:
-            # Verify requested formats actually exist on disk; a
-            # checkpoint entry alone is not proof (files may be deleted).
-            missing = []
-            # A legacy-named file (not yet renamed by a normal-mode
-            # run) also counts as present; read-only never renames.
-            if pdf and not post_pdf_path.exists() \
-                    and not legacy_pdf_path.exists():
-                missing.append("pdf")
-            if pdfa and not pdfa_path.exists() \
-                    and not legacy_pdfa_path.exists():
-                missing.append("pdfa")
-            if md and not (
-                (post_md_path.exists()
-                 and (md_post_dir / "images").exists())
-                or (legacy_md_path.exists()
-                    and (legacy_md_dir / "images").exists())
-            ):
-                missing.append("md")
-            if epub and (
-                not _epub_data_contains(
-                    checkpoint, url, stored_title, epub_date
-                )
-                or (epub_path is not None and not epub_path.exists())
-            ):
+            # Interim: read-only EPUB also required the built book
+            # file when the caller supplies its path (Task 8 replaces
+            # this with per-year book verification).
+            if (epub and epub_path is not None
+                    and not epub_path.exists()
+                    and "epub" in assessment and "epub" not in missing):
                 missing.append("epub")
-            if warc and not warc_path.exists() \
-                    and not legacy_warc_path.exists():
-                missing.append("warc")
             if missing:
                 logger.warning(
                     f"Read-only check: archive incomplete for {filename_base}, "
@@ -1618,11 +1660,81 @@ async def archive_post(
             return _outcomes_result(requested, created_this_run,
                                     pdf_dependency=pdf_dependency)
 
+        if not missing:
+            # Fully archived already: zero browser pages, zero writes.
+            _clear_failed(checkpoint, url)
+            add_unique(checkpoint, "checked", url)
+            return _outcomes_result(requested, created_this_run,
+                                    pdf_dependency=pdf_dependency)
+
+        # Only PDF/A missing and a valid PDF exists: convert locally.
+        if missing == ["pdfa"] and _file_present(post_pdf_path):
+            try:
+                pdfa_result = convert_pdf_to_pdfa(post_pdf_path, pdfa_dir)
+                if pdfa_result is not None:
+                    add_unique(checkpoint, "pdfa_done", url)
+                    created_this_run.add("pdfa")
+            except Exception as e:
+                logger.error(f"Failed to convert to PDF/A: {e}",
+                             exc_info=True)
+            return _finish()
+
+        # ---- Browser stage: visit once, generate only the missing ----
+        missing_set = set(missing)
+        page = await context.new_page()
+
+        # Navigate to post with longer timeout and retry
+        await retry_async(page.goto, url, wait_until="domcontentloaded", timeout=int(DEFAULT_PAGE_TIMEOUT * 1000))
+
+        # Wait a bit for page to stabilize
+        await page.wait_for_timeout(int(DEFAULT_PAGE_PAUSE * 1000))
+
+        # Check if post has comments before trying to expand
+        html = await page.content()
+        soup_check = BeautifulSoup(html, 'html.parser')
+
+        # Look for actual comment content, not just the word "comments"
+        # Check for comment containers, not metadata
+        post_has_comments = has_comments(soup_check)
+
+        if post_has_comments:
+            logger.debug("Post has comments, scrolling to load all content")
+            try:
+                await expand_comments(page)
+            except Exception as e:
+                logger.debug(f"Could not scroll page: {e}")
+        else:
+            logger.debug("Post has no comments, skipping scroll")
+
+        # Get page content (refresh after scrolling if comments exist)
+        if post_has_comments:
+            html = await page.content()
+
+        soup = BeautifulSoup(html, 'html.parser')
+
+        # Extract entry content (post + comments)
+        entry_div = None
+        for sel in CONTENT_SELECTORS:
+            entry_div = soup.select_one(sel)
+            if entry_div:
+                break
+
+        if not entry_div:
+            logger.warning(f"Could not extract content for {url}")
+            _record_failure(checkpoint, url, "Could not extract content")
+            return _outcomes_result(requested, created_this_run,
+                                    unsatisfied=missing,
+                                    pdf_dependency=pdf_dependency,
+                                    hard_failure=True)
+
+        logger.debug(
+            f"Post metadata - Date: {date_str}, Time: {time_str}, "
+            f"Title: {sanitize_filename(stored_title)}")
+
         # Generate PDF (pdfa implies needing the PDF source); regenerate
-        # when the checkpoint claims done but the file is gone.
-        if (pdf or pdfa) and (
-            url not in checkpoint.get("pdf_done", [])
-            or not post_pdf_path.exists()
+        # when the preflight found it missing/invalid.
+        if "pdf" in missing_set or (
+            "pdfa" in missing_set and not _file_present(post_pdf_path)
         ):
             try:
                 pdf_dir.mkdir(parents=True, exist_ok=True)
@@ -1634,14 +1746,10 @@ async def archive_post(
             except Exception as e:
                 logger.error(f"Failed to generate PDF: {e}", exc_info=True)
 
-        # Convert to PDF/A if requested and not yet done; only mark done
-        # on success. Runs even when the PDF was generated in a previous
-        # run (pdf_done present), as long as the PDF exists on disk.
-        if pdfa and (
-            url not in checkpoint.get("pdfa_done", [])
-            or not pdfa_path.exists()
-        ):
-            if post_pdf_path.exists():
+        # Convert to PDF/A if requested and missing; only mark done
+        # on success.
+        if "pdfa" in missing_set:
+            if _file_present(post_pdf_path):
                 try:
                     pdfa_result = convert_pdf_to_pdfa(post_pdf_path, pdfa_dir)
                     if pdfa_result is not None:
@@ -1653,12 +1761,10 @@ async def archive_post(
                 logger.warning(f"PDF/A skipped, PDF missing on disk: {post_pdf_path.name}")
 
         # Generate Markdown with images and collect EPUB data. Only
-        # (re)download images when a needed format is not yet done.
+        # (re)download images when a needed format is missing.
         epub_images = []
-        need_md = md and (url not in checkpoint.get("md_done", [])
-                          or not post_md_path.exists()
-                          or not (md_post_dir / "images").exists())
-        need_epub = epub and not _epub_data_contains(checkpoint, url, stored_title, epub_date)
+        need_md = "md" in missing_set
+        need_epub = "epub" in missing_set
         need_images = need_md or need_epub
         if need_images:
             try:
@@ -1693,12 +1799,9 @@ async def archive_post(
 
             except Exception as e:
                 logger.error(f"Failed to generate Markdown: {e}", exc_info=True)
-        
+
         # Save WARC
-        if warc and (
-            url not in checkpoint.get("warc_done", [])
-            or not warc_path.exists()
-        ):
+        if "warc" in missing_set:
             try:
                 write_warc(warc_path, url, html, _utc_now_iso())
                 logger.info(f"Saved WARC: {warc_path.name}")
@@ -1707,53 +1810,25 @@ async def archive_post(
             except Exception as e:
                 logger.error(f"Failed to save WARC: {e}", exc_info=True)
 
-        # Success only if every requested format is satisfied (already
-        # done in a previous run, or completed during this run). A
-        # checkpoint entry counts only together with the file on disk.
-        unsatisfied = []
-        if pdf and not (
-            url in checkpoint.get("pdf_done", [])
-            and post_pdf_path.exists()
-        ):
-            unsatisfied.append("pdf")
-        if pdfa and not (
-            url in checkpoint.get("pdfa_done", []) and pdfa_path.exists()
-        ):
-            unsatisfied.append("pdfa")
-        if md and not (url in checkpoint.get("md_done", []) and post_md_path.exists()
-                       and (md_post_dir / "images").exists()):
-            unsatisfied.append("md")
-        if epub and not _epub_data_contains(checkpoint, url, stored_title, epub_date):
-            unsatisfied.append("epub")
-        if warc and not (
-            url in checkpoint.get("warc_done", []) and warc_path.exists()
-        ):
-            unsatisfied.append("warc")
-        if unsatisfied:
-            reason = f"Unsatisfied formats: {', '.join(unsatisfied)}"
-            logger.error(f"Archive incomplete for {url}: {reason}")
-            _record_failure(checkpoint, url, reason)
-            return _outcomes_result(requested, created_this_run,
-                                    unsatisfied=unsatisfied,
-                                    pdf_dependency=pdf_dependency)
-
-        _clear_failed(checkpoint, url)
-        add_unique(checkpoint, "checked", url)
-        return _outcomes_result(requested, created_this_run,
-                                pdf_dependency=pdf_dependency)
+        return _finish()
 
     except Exception as e:
         logger.error(f"Failed to archive {url}: {e}", exc_info=True)
         _record_failure(checkpoint, url, str(e))
-        return _outcomes_result(
-            requested, created_this_run,
-            unsatisfied=[f for f in requested
-                         if f not in created_this_run],
-            pdf_dependency=pdf_dependency, hard_failure=True)
-        
+        try:
+            final = _assess()
+            unsatisfied = [f for f, ok in final.items() if not ok]
+        except Exception:
+            unsatisfied = [f for f in requested
+                           if f not in created_this_run]
+        return _outcomes_result(requested, created_this_run,
+                                unsatisfied=unsatisfied,
+                                pdf_dependency=pdf_dependency,
+                                hard_failure=True)
+
     finally:
-        await page.close()
-                        
+        if page is not None:
+            await page.close()
 # -------------------- Main --------------------
 async def run(args):
     """Main execution function."""
