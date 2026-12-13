@@ -126,8 +126,14 @@ def test_retry_pending_images_recovers(tmp_path, monkeypatch):
         content = b"RECOVERED-IMG"
         headers = {}
 
+        def iter_content(self, chunk_size=65536):
+            yield self.content
+
+        def close(self):
+            pass
+
     monkeypatch.setattr(lj_archiver.requests, "get",
-                        lambda url, timeout=None, headers=None: Resp())
+                        lambda url, timeout=None, headers=None, **kwargs: Resp())
     cp = lj_archiver._empty_checkpoint()
     cp["posts"] = [{"url": URL, "date": "2020-01-01", "time": "10:00",
                     "title": "T"}]
@@ -160,8 +166,14 @@ def test_retry_pending_images_still_failing(tmp_path, monkeypatch):
         content = b""
         headers = {}
 
+        def iter_content(self, chunk_size=65536):
+            yield from ()
+
+        def close(self):
+            pass
+
     monkeypatch.setattr(lj_archiver.requests, "get",
-                        lambda url, timeout=None, headers=None: Resp())
+                        lambda url, timeout=None, headers=None, **kwargs: Resp())
     cp = lj_archiver._empty_checkpoint()
     cp["posts"] = [{"url": URL, "date": "2020-01-01", "time": "10:00",
                     "title": "T"}]

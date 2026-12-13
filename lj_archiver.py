@@ -43,11 +43,13 @@ import datetime
 import hashlib
 import html
 from html import unescape as html_unescape
+import ipaddress
 import json
 import logging
 import mimetypes
 import os
 import re
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -370,6 +372,106 @@ async def retry_async(
 
 RETRYABLE_HTTP_STATUSES = frozenset({408, 425, 429})
 RETRY_AFTER_CAP_SECONDS = 120.0
+MAX_IMAGE_BYTES = 32 * 1024 * 1024
+MAX_IMAGE_REDIRECTS = 5
+_IMAGE_USER_AGENT = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
+                     'AppleWebKit/537.36')
+
+
+class _ImageBlockedError(ValueError):
+    """Image URL refused by policy (scheme/host/IP/size/redirects)."""
+
+
+def _validate_image_url(url: str) -> None:
+    """Refuse non-http(s) URLs and hosts resolving to non-public IPs.
+
+    SSRF hardening for a local single-user tool: every hop
+    (including each redirect target) is validated. Residual risk:
+    DNS answers can change between this check and the connect
+    (rebinding TOCTOU) — accepted and documented, not claimed fixed.
+    """
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        raise _ImageBlockedError(
+            f"blocked image URL scheme: {parsed.scheme!r}")
+    host = parsed.hostname
+    if not host:
+        raise _ImageBlockedError(f"blocked image URL without host: {url}")
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        infos = socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
+    except socket.gaierror as e:
+        raise requests.ConnectionError(str(e)) from e
+    for info in infos:
+        ip_text = info[4][0]
+        try:
+            ip = ipaddress.ip_address(ip_text)
+        except ValueError:
+            raise _ImageBlockedError(
+                f"unparseable resolved address {ip_text!r} for {host}")
+        if (ip.is_private or ip.is_reserved or ip.is_loopback
+                or ip.is_link_local or ip.is_multicast
+                or ip.is_unspecified):
+            raise _ImageBlockedError(
+                f"blocked non-public address {ip} for host {host}")
+
+
+def _close_response(resp) -> None:
+    close = getattr(resp, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:
+            pass
+
+
+def _http_get_image(src: str):
+    """One HTTP fetch (all redirects) -> (status, headers, data|None).
+
+    Sync helper run via asyncio.to_thread by _fetch_image. Raises
+    _ImageBlockedError for policy refusals and requests exceptions
+    for transport failures. Redirects are followed manually (<=5)
+    with per-hop validation; bodies are streamed with a size cap.
+    """
+    url = src
+    for hop in range(MAX_IMAGE_REDIRECTS + 1):
+        _validate_image_url(url)
+        r = requests.get(url, timeout=15, headers={
+            'User-Agent': _IMAGE_USER_AGENT,
+        }, stream=True, allow_redirects=False)
+        status = r.status_code
+        resp_headers = getattr(r, "headers", None) or {}
+        if status in (301, 302, 303, 307, 308):
+            location = (resp_headers.get("Location")
+                        if hasattr(resp_headers, "get") else None)
+            _close_response(r)
+            if not location or hop == MAX_IMAGE_REDIRECTS:
+                return status, resp_headers, None
+            url = urljoin(url, location)
+            continue
+        if status != 200:
+            _close_response(r)
+            return status, resp_headers, None
+        chunks: list[bytes] = []
+        total = 0
+        try:
+            iter_content = getattr(r, "iter_content", None)
+            if callable(iter_content):
+                parts = iter_content(65536)
+            else:
+                parts = [getattr(r, "content", b"") or b""]
+            for chunk in parts:
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > MAX_IMAGE_BYTES:
+                    raise _ImageBlockedError(
+                        f"image too large (> {MAX_IMAGE_BYTES} bytes): {src}")
+                chunks.append(chunk)
+        finally:
+            _close_response(r)
+        return status, resp_headers, b"".join(chunks)
+    return 508, {}, None
 
 
 def _parse_retry_after(value) -> float | None:
@@ -405,14 +507,14 @@ async def _fetch_image(src: str) -> dict:
     are "unavailable" after a single attempt in this run. Every
     failed attempt is logged with URL and attempt number.
     """
-    headers = {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
-                      'AppleWebKit/537.36'
-    }
     for attempt in range(MAX_RETRIES):
         try:
-            r = await asyncio.to_thread(requests.get, src, timeout=15,
-                                        headers=headers)
+            status, resp_headers, data = await asyncio.to_thread(
+                _http_get_image, src)
+        except _ImageBlockedError as e:
+            logger.warning(f"Image blocked for {src}: {e}")
+            return {"data": None, "status": "unavailable",
+                    "error": str(e), "attempts": attempt + 1}
         except requests.RequestException as e:
             if attempt < MAX_RETRIES - 1:
                 delay = RETRY_DELAY * (2 ** attempt)
@@ -428,13 +530,11 @@ async def _fetch_image(src: str) -> dict:
             )
             return {"data": None, "status": "retryable_failed",
                     "error": str(e), "attempts": attempt + 1}
-        if r.status_code == 200:
-            return {"data": r.content, "status": "downloaded",
+        if status == 200:
+            return {"data": data, "status": "downloaded",
                     "error": "", "attempts": attempt + 1}
-        status = r.status_code
         retryable = status in RETRYABLE_HTTP_STATUSES or status >= 500
         if retryable and attempt < MAX_RETRIES - 1:
-            resp_headers = getattr(r, "headers", None) or {}
             retry_after = _parse_retry_after(
                 resp_headers.get("Retry-After")
                 if hasattr(resp_headers, "get") else None
@@ -1343,6 +1443,15 @@ def _validate_epub_book(path, expected_post_ids=()) -> tuple[bool, str]:
     return True, "ok"
 
 
+# 1x1 grey PNG shown in a book chapter whose image is unavailable,
+# so the book stays self-contained (no external remote references).
+PLACEHOLDER_IMAGE_NAME = "placeholder-missing.png"
+_PLACEHOLDER_PNG_B64 = (
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk"
+    "YAAAAAYAAjCB0C8AAAAASUVORK5CYII="
+)
+
+
 def build_year_epub(base_dir, username, year, expected_post_ids) -> dict:
     """Build epub/<year>/<UserName>.<year>.epub atomically from the DB.
 
@@ -1434,6 +1543,7 @@ def build_year_epub(base_dir, username, year, expected_post_ids) -> dict:
             by_month: dict[int, list] = {}
             added_images: set[str] = set()
             unavailable = 0
+            placeholder_added = False
             with tqdm(total=len(posts), desc=f"Building EPUB {year}",
                       unit="post") as bar:
                 for post in posts:
@@ -1446,6 +1556,7 @@ def build_year_epub(base_dir, username, year, expected_post_ids) -> dict:
                     # html written under a different URL extension
                     # still resolves to the one deduped media file.
                     available_by_stem = {}
+                    failed_refs = []
                     for img in post.get("images") or []:
                         if (img.get("status") == "downloaded"
                                 and img.get("relative_path")):
@@ -1462,6 +1573,8 @@ def build_year_epub(base_dir, username, year, expected_post_ids) -> dict:
                                 added_images.add(book_name)
                         else:
                             unavailable += 1
+                            if img.get("source_url"):
+                                failed_refs.append(img["source_url"])
 
                     def _rewrite(match, _avail=available_by_stem):
                         quote, name = match.group(1), match.group(2)
@@ -1476,6 +1589,23 @@ def build_year_epub(base_dir, username, year, expected_post_ids) -> dict:
                         r'''src\s*=\s*(["'])(?:\./)?images/([^"\']+)\1''',
                         _rewrite, post.get("html") or "",
                     )
+                    # Unavailable images: point at the in-book
+                    # placeholder instead of an external remote src.
+                    for failed_url in failed_refs:
+                        if not placeholder_added:
+                            item = epub.EpubImage()
+                            item.file_name = (
+                                f"images/{PLACEHOLDER_IMAGE_NAME}")
+                            item.content = base64.b64decode(
+                                _PLACEHOLDER_PNG_B64)
+                            book.add_item(item)
+                            placeholder_added = True
+                        post_html = post_html.replace(
+                            f'src="{failed_url}"',
+                            f'src="images/{PLACEHOLDER_IMAGE_NAME}"')
+                        post_html = post_html.replace(
+                            f"src='{failed_url}'",
+                            f"src='images/{PLACEHOLDER_IMAGE_NAME}'")
                     chapter.content = f"""
                         <h1>{html.escape(post.get('title') or '')}</h1>
                         <p><em>{html.escape(post.get('date') or '')}</em></p>

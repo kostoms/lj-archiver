@@ -49,6 +49,19 @@ def lj_logger(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def fake_dns(monkeypatch):
+    """Deterministic public DNS: image URL validation must never
+    depend on the test machine's real resolver/network. Tests that
+    exercise IP blocking override getaddrinfo themselves."""
+
+    def _fake(host, port, *args, **kwargs):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "",
+                 ("93.184.216.34", port or 443))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", _fake)
+
+
+@pytest.fixture(autouse=True)
 def no_network(monkeypatch):
     def _blocked(*args, **kwargs):
         raise AssertionError("network in tests")

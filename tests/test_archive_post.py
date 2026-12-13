@@ -413,10 +413,17 @@ def test_epub_rerun_does_not_reembed_images(tmp_path, monkeypatch):
 class _FakeImgResponse:
     status_code = 200
     content = b"IMG-BYTES"
+    headers = {}
+
+    def iter_content(self, chunk_size=65536):
+        yield self.content
+
+    def close(self):
+        pass
 
 
 def test_md_image_links_resolve_relative_to_md_file(tmp_path, monkeypatch):
-    def fake_get(url, timeout=None, headers=None):
+    def fake_get(url, timeout=None, headers=None, **kwargs):
         return _FakeImgResponse()
 
     monkeypatch.setattr(lj_archiver.requests, "get", fake_get)
@@ -447,7 +454,7 @@ def test_md_image_links_resolve_relative_to_md_file(tmp_path, monkeypatch):
 def test_epub_only_does_not_create_md_dir(tmp_path, monkeypatch):
     # Real embed with requests stubbed: epub-only run must not scatter
     # md/<year>/<base>/images/ but must still collect epub images.
-    def fake_get(url, timeout=None, headers=None):
+    def fake_get(url, timeout=None, headers=None, **kwargs):
         return _FakeImgResponse()
 
     monkeypatch.setattr(lj_archiver.requests, "get", fake_get)

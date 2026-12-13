@@ -15,6 +15,13 @@ class FakeResponse:
         self.content = content
         self.headers = headers or {}
 
+    def iter_content(self, chunk_size=65536):
+        if self.content:
+            yield self.content
+
+    def close(self):
+        pass
+
 
 def _soup(html):
     return BeautifulSoup(html, "html.parser")
@@ -29,7 +36,7 @@ def _run(soup, md_post_dir):
 def test_downloads_http_and_protocol_relative_and_skips_others(tmp_path, monkeypatch):
     calls = []
 
-    def fake_get(url, timeout=None, headers=None):
+    def fake_get(url, timeout=None, headers=None, **kwargs):
         calls.append(url)
         return FakeResponse(200, b"IMG")
 
@@ -82,7 +89,7 @@ def test_http_500_retried_then_retryable_failed(tmp_path, monkeypatch):
     monkeypatch.setattr(lj_archiver, "RETRY_DELAY", 0)
     bad_calls = []
 
-    def fake_get(url, timeout=None, headers=None):
+    def fake_get(url, timeout=None, headers=None, **kwargs):
         if "bad" in url:
             bad_calls.append(url)
             return FakeResponse(500, b"nope")
@@ -121,7 +128,7 @@ def test_http_500_retried_then_retryable_failed(tmp_path, monkeypatch):
 def test_http_404_single_attempt_unavailable(tmp_path, monkeypatch):
     calls = []
 
-    def fake_get(url, timeout=None, headers=None):
+    def fake_get(url, timeout=None, headers=None, **kwargs):
         calls.append(url)
         return FakeResponse(404, b"")
 
@@ -141,7 +148,7 @@ def test_http_503_then_200_retried(tmp_path, monkeypatch):
     monkeypatch.setattr(lj_archiver, "RETRY_DELAY", 0)
     attempts = {"n": 0}
 
-    def fake_get(url, timeout=None, headers=None):
+    def fake_get(url, timeout=None, headers=None, **kwargs):
         attempts["n"] += 1
         if attempts["n"] == 1:
             return FakeResponse(503, b"busy")
@@ -167,7 +174,7 @@ def test_retry_after_header_honored(tmp_path, monkeypatch):
     monkeypatch.setattr(lj_archiver.asyncio, "sleep", fake_sleep)
     attempts = {"n": 0}
 
-    def fake_get(url, timeout=None, headers=None):
+    def fake_get(url, timeout=None, headers=None, **kwargs):
         attempts["n"] += 1
         if attempts["n"] == 1:
             return FakeResponse(429, b"", headers={"Retry-After": "7"})
@@ -201,7 +208,7 @@ def test_persistent_request_exception_skips_without_propagating(tmp_path, monkey
     monkeypatch.setattr(lj_archiver.asyncio, "sleep", fake_sleep)
     monkeypatch.setattr(lj_archiver, "RETRY_DELAY", 1)
 
-    def fake_get(url, timeout=None, headers=None):
+    def fake_get(url, timeout=None, headers=None, **kwargs):
         if "bad" in url:
             raise requests.RequestException("boom")
         return FakeResponse(200, b"IMG")
@@ -239,7 +246,7 @@ def test_retry_succeeds_after_two_failures(tmp_path, monkeypatch):
 
     attempts = {"n": 0}
 
-    def fake_get(url, timeout=None, headers=None):
+    def fake_get(url, timeout=None, headers=None, **kwargs):
         attempts["n"] += 1
         if attempts["n"] <= 2:
             raise requests.RequestException("flaky")
@@ -262,7 +269,7 @@ def test_retry_succeeds_after_two_failures(tmp_path, monkeypatch):
 
 
 def test_write_files_false_collects_records_without_writing(tmp_path, monkeypatch):
-    def fake_get(url, timeout=None, headers=None):
+    def fake_get(url, timeout=None, headers=None, **kwargs):
         return FakeResponse(200, b"IMG")
 
     monkeypatch.setattr(lj_archiver.requests, "get", fake_get)
@@ -281,7 +288,7 @@ def test_write_files_false_collects_records_without_writing(tmp_path, monkeypatc
 
 @pytest.mark.parametrize("src", ["ftp://example.com/a.jpg", "/relative/a.jpg", ""])
 def test_non_http_srcs_skipped(tmp_path, monkeypatch, src):
-    def fake_get(url, timeout=None, headers=None):
+    def fake_get(url, timeout=None, headers=None, **kwargs):
         raise AssertionError("requests.get should not be called")
 
     monkeypatch.setattr(lj_archiver.requests, "get", fake_get)

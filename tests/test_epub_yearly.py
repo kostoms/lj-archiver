@@ -147,8 +147,12 @@ def test_unavailable_images_counted_book_still_builds(tmp_path):
     assert report["images_unavailable"] == 1
     with zipfile.ZipFile(report["path"]) as zf:
         chapter = _chapter(zf, ids[0])
-        # original remote src kept visible, not silently dropped
-        assert "https://e/gone.jpg" in chapter
+        # unavailable image -> in-book placeholder, no external src
+        assert f"images/{lj_archiver.PLACEHOLDER_IMAGE_NAME}" in chapter
+        assert "https://e/gone.jpg" not in chapter
+        names = [n for n in zf.namelist()
+                 if n.endswith(lj_archiver.PLACEHOLDER_IMAGE_NAME)]
+        assert len(names) == 1
 
 
 def test_stable_chapter_filenames_and_deterministic_identifier(tmp_path):

@@ -162,6 +162,134 @@ def test_newer_schema_version_refused(tmp_path):
     ro.close()
 
 
+# --- Group B: image HTTP hardening (1.4) + placeholder (2.4) ----------------
+
+import socket as _socket
+
+import requests as _requests
+from bs4 import BeautifulSoup
+
+
+class _Resp:
+    def __init__(self, status_code=200, content=b"IMG", headers=None):
+        self.status_code = status_code
+        self.content = content
+        self.headers = headers or {}
+
+    def iter_content(self, chunk_size=65536):
+        if self.content:
+            yield self.content
+
+    def close(self):
+        pass
+
+
+def _embed_one(tmp_path):
+    soup = BeautifulSoup(
+        '<div><img src="https://example.com/a.jpg"></div>', "html.parser")
+    return soup, tmp_path / "post"
+
+
+def test_private_ip_blocked_without_request(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        lj_archiver.socket, "getaddrinfo",
+        lambda *a, **k: [(_socket.AF_INET, _socket.SOCK_STREAM, 6, "",
+                          ("127.0.0.1", 443))])
+    calls = []
+    monkeypatch.setattr(
+        lj_archiver.requests, "get",
+        lambda url, **kw: calls.append(url) or _Resp())
+    soup, md_dir = _embed_one(tmp_path)
+    downloaded, records = asyncio.run(
+        lj_archiver.embed_images_and_save(soup, md_dir, "2024-01-01"))
+    assert downloaded == 0
+    assert calls == []
+    assert records[0]["status"] == "unavailable"
+    assert "blocked" in records[0]["error"]
+
+
+def test_redirect_to_link_local_blocked(tmp_path, monkeypatch):
+    def fake_dns(host, port, *a, **k):
+        ip = "169.254.169.254" if "169" in str(host) or host == "metadata" else "93.184.216.34"
+        return [(_socket.AF_INET, _socket.SOCK_STREAM, 6, "", (ip, port or 443))]
+
+    # host-based: metadata host resolves link-local, example public
+    def dns2(host, port, *a, **k):
+        ip = "169.254.169.254" if host == "metadata.internal" else "93.184.216.34"
+        return [(_socket.AF_INET, _socket.SOCK_STREAM, 6, "", (ip, port or 443))]
+
+    monkeypatch.setattr(lj_archiver.socket, "getaddrinfo", dns2)
+    calls = []
+
+    def fake_get(url, **kw):
+        calls.append(url)
+        if "metadata" in url:
+            return _Resp(200, b"SECRET")
+        return _Resp(302, b"", {"Location": "http://metadata.internal/latest"})
+
+    monkeypatch.setattr(lj_archiver.requests, "get", fake_get)
+    soup, md_dir = _embed_one(tmp_path)
+    downloaded, records = asyncio.run(
+        lj_archiver.embed_images_and_save(soup, md_dir, "2024-01-01"))
+    assert downloaded == 0
+    assert len(calls) == 1  # redirect target never requested
+    assert records[0]["status"] == "unavailable"
+    assert "blocked" in records[0]["error"]
+
+
+def test_public_redirect_followed(tmp_path, monkeypatch):
+    calls = []
+
+    def fake_get(url, **kw):
+        calls.append(url)
+        if "final" in url:
+            return _Resp(200, b"IMG")
+        return _Resp(302, b"", {"Location": "https://example.com/final.jpg"})
+
+    monkeypatch.setattr(lj_archiver.requests, "get", fake_get)
+    soup, md_dir = _embed_one(tmp_path)
+    downloaded, records = asyncio.run(
+        lj_archiver.embed_images_and_save(soup, md_dir, "2024-01-01"))
+    assert downloaded == 1
+    assert records[0]["data"] == b"IMG"
+    assert len(calls) == 2
+
+
+def test_too_many_redirects_unavailable(tmp_path, monkeypatch):
+    calls = []
+
+    def fake_get(url, **kw):
+        calls.append(url)
+        return _Resp(302, b"", {"Location": "https://example.com/loop.jpg"})
+
+    monkeypatch.setattr(lj_archiver.requests, "get", fake_get)
+    soup, md_dir = _embed_one(tmp_path)
+    downloaded, records = asyncio.run(
+        lj_archiver.embed_images_and_save(soup, md_dir, "2024-01-01"))
+    assert downloaded == 0
+    assert records[0]["status"] == "unavailable"
+    assert len(calls) == lj_archiver.MAX_IMAGE_REDIRECTS + 1
+
+
+def test_oversize_image_blocked(tmp_path, monkeypatch):
+    monkeypatch.setattr(lj_archiver, "MAX_IMAGE_BYTES", 10)
+    monkeypatch.setattr(lj_archiver.requests, "get",
+                        lambda url, **kw: _Resp(200, b"0123456789ABCDEF"))
+    soup, md_dir = _embed_one(tmp_path)
+    downloaded, records = asyncio.run(
+        lj_archiver.embed_images_and_save(soup, md_dir, "2024-01-01"))
+    assert downloaded == 0
+    assert records[0]["status"] == "unavailable"
+    assert "too large" in records[0]["error"]
+
+
+def test_placeholder_png_is_valid_png():
+    import base64 as _b64
+    data = _b64.b64decode(lj_archiver._PLACEHOLDER_PNG_B64)
+    assert data[:8] == b"\x89PNG\r\n\x1a\n"
+    assert lj_archiver._sniff_image_ext(data) == ".png"
+
+
 def test_image_counters_error_not_double_counted(tmp_path, monkeypatch, capsys):
     # 2.1: sqlite error for one year must not alias the totals dict.
     from test_run import _make_args, _post, _setup_with_posts
