@@ -3514,6 +3514,25 @@ def failure_retry_due(fmt_rec, now=None) -> bool:
     return due_dt <= now_dt
 
 
+def _missing_formats_all_permanent(checkpoint, post_id, missing) -> bool:
+    """True if every missing format has a permanent ledger record.
+
+    Used by the normal-run permanent skip (issue #9 item 1): such a
+    post's source is gone and reopening it can only 404 again.
+    """
+    if not missing or not isinstance(checkpoint, dict):
+        return False
+    entries = checkpoint.get("post_failures")
+    rec = entries.get(str(post_id)) if isinstance(entries, dict) else None
+    formats = rec.get("formats") if isinstance(rec, dict) else None
+    if not isinstance(formats, dict):
+        return False
+    return all(
+        isinstance(formats.get(fmt), dict)
+        and formats[fmt].get("kind") == "permanent"
+        for fmt in missing)
+
+
 def _pending_failure_lines(checkpoint_or_failures) -> list:
     """Render the ``Pending failures:`` summary section lines."""
     failures = None
@@ -4741,7 +4760,7 @@ def _requested_formats(pdf, md, epub, warc, pdfa) -> list[str]:
 
 def _outcomes_result(requested, created, unsatisfied=(),
                      pdf_dependency=False, hard_failure=False,
-                     refresh_status=None) -> dict:
+                     refresh_status=None, permanent_skip=False) -> dict:
     """Build archive_post's per-format outcome dict.
 
     Each requested format maps to "created" (produced this run),
@@ -4762,6 +4781,8 @@ def _outcomes_result(requested, created, unsatisfied=(),
         result["pdf_dependency"] = True
     if refresh_status:
         result["_refresh"] = refresh_status
+    if permanent_skip:
+        result["_permanent_skip"] = True
     if hard_failure and not requested:
         # No formats were requested, but the visit itself failed:
         # keep the failure visible to _post_fully_archived().
@@ -4805,6 +4826,7 @@ class FormatStats:
         self.posts_total = 0
         self.fully_archived = 0
         self.partially_archived = 0
+        self.permanent_gaps = 0
         # PDF/A validation split among this run's complete PDF/A
         # (see note_pdfa_validation); unverified never fails a run.
         self.pdfa_validated = 0
@@ -4846,6 +4868,20 @@ class FormatStats:
             self.record(fmt, result.get(fmt, "failed")
                         if isinstance(result, dict) else "failed")
 
+    def record_permanent_skip(self, result, enabled):
+        """Count a permanently-gone post in its own bucket: neither
+        fully archived nor failed. Complete formats still count as
+        reused; gap formats leave the denominator so the invariant
+        complete + failed == total is preserved."""
+        self.permanent_gaps += 1
+        for fmt in enabled:
+            outcome = result.get(fmt, "failed") \
+                if isinstance(result, dict) else "failed"
+            if outcome in ("created", "reused"):
+                self.record(fmt, outcome)
+            else:
+                self.rows[fmt]["total"] -= 1
+
     def assert_invariants(self):
         for fmt, row in self.rows.items():
             assert row["complete"] == row["created"] + row["reused"], fmt
@@ -4870,6 +4906,10 @@ def format_summary(stats, epub_year_reports, base_dir, args,
         f"Fully archived: {fully_archived}",
         f"Partially archived: {partially_archived}",
     ]
+    permanent_gaps = getattr(stats, "permanent_gaps", 0) or 0
+    if permanent_gaps:
+        lines.append(
+            f"Permanent gaps: {permanent_gaps} posts (gone, not retried)")
 
     def pdfa_validation_counts():
         # Per-run counters (set by run()) take precedence; otherwise
@@ -5518,6 +5558,7 @@ async def archive_post(
     checkpoint: dict, pdf: bool, md: bool, epub: bool, warc: bool,
     pdfa: bool, read_only: bool, pbar: tqdm,
     refresh_post: bool = False,
+    allow_permanent_skip: bool = False,
 ) -> dict:
     """Archive a single LiveJournal post in multiple formats.
     
@@ -5554,6 +5595,11 @@ async def archive_post(
         pdfa: Whether to convert PDFs to archival PDF/A format
         read_only: If True, only checks status without downloading
         pbar: tqdm progress bar for visual feedback
+        allow_permanent_skip: Normal runs only: when every missing
+            format already has a permanent ledger record (and no
+            pending revision exists), skip the visit entirely and
+            report a permanent gap (result["_permanent_skip"]).
+            Recovery callers leave this False.
     
     Returns:
         dict: Per-format outcomes for every requested format
@@ -5707,6 +5753,21 @@ async def archive_post(
             logger.debug(f"DB fingerprint lookup failed: {e}")
             return None
 
+    def _db_source_status():
+        """Yearly-DB source_status for this post, or None."""
+        try:
+            if not epub_db_path(base_dir, int(year)).exists():
+                return None
+            pid_epub = epub_entry_id(url, stored_title, epub_date)
+            with YearEpubStore(base_dir, int(year),
+                               create=False) as _store:
+                row = _store.get_post(pid_epub)
+            return row.get("source_status") if isinstance(row, dict) \
+                else None
+        except Exception as e:
+            logger.debug(f"DB source_status lookup failed: {e}")
+            return None
+
     _fp_unset = object()
 
     def _record_manifest(fmt, sha, fingerprint=_fp_unset,
@@ -5819,6 +5880,20 @@ async def archive_post(
             return _outcomes_result(requested, created_this_run,
                                     pdf_dependency=pdf_dependency)
 
+        if refresh_post and not missing \
+                and _db_source_status() == "unavailable":
+            # Known-gone source (DB row): skip the refresh probe too —
+            # no page visit, last_checked_at untouched; the post stays
+            # fully archived on its existing artifacts.
+            pid = post_identity_key(post_info)
+            for fmt_key in requested:
+                clear_format_failure(checkpoint, pid, fmt_key)
+            if pid not in (checkpoint.get("post_failures") or {}):
+                _clear_failed(checkpoint, url)
+            add_unique(checkpoint, "checked", url)
+            return _outcomes_result(requested, created_this_run,
+                                    pdf_dependency=pdf_dependency)
+
         if not missing and not refresh_post:
             # Fully archived already: zero browser pages, zero writes.
             # (A refresh candidate bypasses this and is probed below.)
@@ -5847,6 +5922,22 @@ async def archive_post(
                 logger.error(f"Failed to convert to PDF/A: {e}",
                              exc_info=True)
             return _finish()
+
+        # Normal-run permanent skip (issue #9 item 1): every missing
+        # format already has a permanent ledger record and no pending
+        # revision exists, so the source is gone — do not open a page,
+        # do not record/increment any failure, do not touch files.
+        if allow_permanent_skip and missing and pending_fp is None \
+                and ckpt_pending is None \
+                and _missing_formats_all_permanent(
+                    checkpoint, post_identity_key(post_info), missing):
+            logger.info(
+                f"Skipping permanently gone post: {url} "
+                f"(missing: {', '.join(missing)})")
+            return _outcomes_result(requested, created_this_run,
+                                    unsatisfied=missing,
+                                    pdf_dependency=pdf_dependency,
+                                    permanent_skip=True)
 
         # ---- Browser stage: visit once, generate only the missing ----
         missing_set = set(missing)
@@ -7899,9 +7990,18 @@ async def run(args):
                     pdf=args.pdf, md=args.md, epub=args.epub, warc=args.warc,
                     pdfa=args.pdfa, read_only=args.read_only, pbar=pbar,
                     refresh_post=is_refresh_candidate,
+                    allow_permanent_skip=True,
                 )
 
-                stats.record_result(result, enabled_formats)
+                # Permanent gap (issue #9 item 1): the post is gone and
+                # was not reopened — its own bucket, neither fully
+                # archived nor failed, and no exit-1 contribution.
+                permanent_gap = isinstance(result, dict) \
+                    and bool(result.get("_permanent_skip"))
+                if permanent_gap:
+                    stats.record_permanent_skip(result, enabled_formats)
+                else:
+                    stats.record_result(result, enabled_formats)
                 if "pdfa" in enabled_formats:
                     pdfa_outcome = result.get("pdfa") \
                         if isinstance(result, dict) else (
@@ -7917,7 +8017,9 @@ async def run(args):
                             if isinstance(_entry, dict) else None
                         # No entry / no key (legacy): unverified.
                         stats.note_pdfa_validation(_level)
-                if _post_fully_archived(result):
+                if permanent_gap:
+                    pass  # own bucket: neither fully nor failed
+                elif _post_fully_archived(result):
                     success_count += 1
                     stats.fully_archived += 1
                 else:
@@ -7931,7 +8033,7 @@ async def run(args):
                 refresh_outcome = result.get("_refresh") \
                     if isinstance(result, dict) else None
                 refresh_post_failed = False
-                if is_refresh_candidate:
+                if is_refresh_candidate and not permanent_gap:
                     if refresh_outcome == "unchanged":
                         refresh_unchanged += 1
                     elif refresh_outcome == "changed":
@@ -7959,7 +8061,8 @@ async def run(args):
                         "Stopping after first refresh failure (--strict)")
                     strict_abort = True
                     break
-                if strict and not _post_fully_archived(result):
+                if strict and not permanent_gap \
+                        and not _post_fully_archived(result):
                     logger.error(
                         "Stopping after first failure (--strict)")
                     strict_abort = True
@@ -7974,10 +8077,11 @@ async def run(args):
 
                 # Rate limiting (skipped when nothing was fetched:
                 # every requested format was already reused)
-                all_reused = isinstance(result, dict) and bool(result) and all(
-                    v == "reused" for k, v in result.items()
-                    if k in FormatStats.FORMATS
-                )
+                all_reused = permanent_gap or (
+                    isinstance(result, dict) and bool(result) and all(
+                        v == "reused" for k, v in result.items()
+                        if k in FormatStats.FORMATS
+                    ))
                 if idx < total and not all_reused:
                     await asyncio.sleep(DEFAULT_RATE_LIMIT)
 
