@@ -255,8 +255,10 @@ def test_pending_store_roundtrip(tmp_path):
         assert store.upsert_pending_revision(
             pid, "<p>pending</p>", NEW_FP, PAST) is True
         got = store.get_pending_revision(pid)
+        # G4: the pending dict now also carries comments_status
+        # (None when the caller stored no status).
         assert got == {"html": "<p>pending</p>", "fingerprint": NEW_FP,
-                       "captured_at": PAST}
+                       "captured_at": PAST, "comments_status": None}
         listed = store.pending_revision_posts()
         assert listed == [{"id": pid, "url": POST["url"], "year": 2024,
                            "title": "T", "date": "2024-03-10 10:00"}]

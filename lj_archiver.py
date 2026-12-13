@@ -1077,7 +1077,9 @@ CREATE TABLE IF NOT EXISTS posts (
     comment_count INTEGER,
     pending_html TEXT,
     pending_fingerprint TEXT,
-    pending_captured_at TEXT
+    pending_captured_at TEXT,
+    comments_status TEXT,
+    pending_comments_status TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_posts_url
     ON posts(url) WHERE url IS NOT NULL;
@@ -1119,6 +1121,12 @@ _SCHEMA_V2_POSTS_COLUMNS = (
     ("pending_html", "TEXT"),
     ("pending_fingerprint", "TEXT"),
     ("pending_captured_at", "TEXT"),
+    # Comments completeness per captured post (G4): 'complete' /
+    # 'partial' / 'none', derived from the structured comments
+    # extraction; pending_comments_status carries it for a pending
+    # revision and promotion copies it to comments_status.
+    ("comments_status", "TEXT"),
+    ("pending_comments_status", "TEXT"),
 )
 _SCHEMA_V2_POST_IMAGES_COLUMNS = (
     ("alt_text", "TEXT"),
@@ -1639,11 +1647,13 @@ class YearEpubStore:
     # is invisible until promoted.
 
     def upsert_pending_revision(self, post_id, html, fingerprint,
-                                captured_at) -> bool:
+                                captured_at, comments_status=None) -> bool:
         """Store a pending revision; True if a row matched.
 
         The posts row must already exist (callers upsert the main
         revision first when needed, following upsert_post patterns).
+        ``comments_status`` is the pending capture's own status,
+        carried in pending_comments_status until promotion.
         """
         if self._conn is None:
             return False
@@ -1651,31 +1661,58 @@ class YearEpubStore:
             with self._conn:
                 cur = self._conn.execute(
                     "UPDATE posts SET pending_html = ?,"
-                    " pending_fingerprint = ?, pending_captured_at = ?"
+                    " pending_fingerprint = ?, pending_captured_at = ?,"
+                    " pending_comments_status = ?"
                     " WHERE id = ?",
-                    (html, fingerprint, captured_at, post_id))
+                    (html, fingerprint, captured_at, comments_status,
+                     post_id))
         except sqlite3.Error:
-            return False
+            # DB predates pending_comments_status (read-only open of
+            # an old DB): fall back to the original pending columns.
+            try:
+                with self._conn:
+                    cur = self._conn.execute(
+                        "UPDATE posts SET pending_html = ?,"
+                        " pending_fingerprint = ?,"
+                        " pending_captured_at = ?"
+                        " WHERE id = ?",
+                        (html, fingerprint, captured_at, post_id))
+            except sqlite3.Error:
+                return False
         return cur.rowcount > 0
 
     def get_pending_revision(self, post_id) -> dict | None:
-        """{'html', 'fingerprint', 'captured_at'} or None.
+        """{'html', 'fingerprint', 'captured_at', 'comments_status'}
+        or None.
 
         None when there is no row, the pending fingerprint is falsy,
-        or the DB predates the pending columns (read-only opens)."""
+        or the DB predates the pending columns (read-only opens).
+        A DB predating pending_comments_status yields
+        comments_status=None."""
         if self._conn is None:
             return None
         try:
             row = self._conn.execute(
                 "SELECT pending_html, pending_fingerprint,"
-                " pending_captured_at FROM posts WHERE id = ?",
+                " pending_captured_at, pending_comments_status"
+                " FROM posts WHERE id = ?",
                 (post_id,)).fetchone()
+            status_idx = 3
         except sqlite3.Error:
-            return None
+            try:
+                row = self._conn.execute(
+                    "SELECT pending_html, pending_fingerprint,"
+                    " pending_captured_at FROM posts WHERE id = ?",
+                    (post_id,)).fetchone()
+            except sqlite3.Error:
+                return None
+            status_idx = None
         if row is None or not row[1]:
             return None
         return {"html": row[0], "fingerprint": row[1],
-                "captured_at": row[2]}
+                "captured_at": row[2],
+                "comments_status": row[status_idx]
+                if status_idx is not None else None}
 
     def promote_pending_revision(self, post_id, checked_at=None) -> bool:
         """Promote the pending revision to the main columns.
@@ -1696,15 +1733,34 @@ class YearEpubStore:
                 cur = self._conn.execute(
                     "UPDATE posts SET html = ?, fingerprint = ?,"
                     " content_sha256 = ?, captured_at = ?,"
+                    " comments_status = COALESCE(?, comments_status),"
                     " pending_html = NULL, pending_fingerprint = NULL,"
                     " pending_captured_at = NULL,"
+                    " pending_comments_status = NULL,"
                     " last_checked_at = COALESCE(?, last_checked_at)"
                     " WHERE id = ?",
                     (pending["html"], pending["fingerprint"], sha,
                      pending["captured_at"] or _utc_now_iso(),
+                     pending.get("comments_status"),
                      checked_at, post_id))
         except sqlite3.Error:
-            return False
+            # DB predates the comments_status columns: promote the
+            # revision fields only, leaving any main status alone.
+            try:
+                with self._conn:
+                    cur = self._conn.execute(
+                        "UPDATE posts SET html = ?, fingerprint = ?,"
+                        " content_sha256 = ?, captured_at = ?,"
+                        " pending_html = NULL,"
+                        " pending_fingerprint = NULL,"
+                        " pending_captured_at = NULL,"
+                        " last_checked_at = COALESCE(?, last_checked_at)"
+                        " WHERE id = ?",
+                        (pending["html"], pending["fingerprint"], sha,
+                         pending["captured_at"] or _utc_now_iso(),
+                         checked_at, post_id))
+            except sqlite3.Error:
+                return False
         return cur.rowcount > 0
 
     def clear_pending_revision(self, post_id) -> bool:
@@ -1716,10 +1772,19 @@ class YearEpubStore:
                 cur = self._conn.execute(
                     "UPDATE posts SET pending_html = NULL,"
                     " pending_fingerprint = NULL,"
-                    " pending_captured_at = NULL WHERE id = ?",
+                    " pending_captured_at = NULL,"
+                    " pending_comments_status = NULL WHERE id = ?",
                     (post_id,))
         except sqlite3.Error:
-            return False
+            try:
+                with self._conn:
+                    cur = self._conn.execute(
+                        "UPDATE posts SET pending_html = NULL,"
+                        " pending_fingerprint = NULL,"
+                        " pending_captured_at = NULL WHERE id = ?",
+                        (post_id,))
+            except sqlite3.Error:
+                return False
         return cur.rowcount > 0
 
     def pending_revision_posts(self) -> list[dict]:
@@ -1799,7 +1864,7 @@ class YearEpubStore:
 
     # -- posts ------------------------------------------------------
     def upsert_post(self, entry: dict, image_records,
-                    comment_count=None) -> str:
+                    comment_count=None, comments_status=None) -> str:
         """Insert/replace one post and its image rows; return post id.
 
         entry: {"url", "title", "date" (YYYY-MM-DD HH:MM), "html"}
@@ -1861,8 +1926,9 @@ class YearEpubStore:
                 INSERT INTO posts(id, url, year, title, date, html,
                                   content_sha256, captured_at,
                                   fingerprint, last_checked_at,
-                                  source_status, comment_count)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                  source_status, comment_count,
+                                  comments_status)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     url=excluded.url, year=excluded.year,
                     title=excluded.title, date=excluded.date,
@@ -1875,14 +1941,18 @@ class YearEpubStore:
                                              posts.last_checked_at),
                     source_status=excluded.source_status,
                     comment_count=COALESCE(excluded.comment_count,
-                                           posts.comment_count)
+                                           posts.comment_count),
+                    comments_status=COALESCE(excluded.comments_status,
+                                             posts.comments_status)
                 """,
                 (post_id, url or None, year, title, date, html_text,
                  content_sha, _utc_now_iso(),
                  entry.get("fingerprint"), entry.get("last_checked_at"),
                  entry.get("source_status"),
                  (comment_count if comment_count is not None
-                  else entry.get("comment_count"))),
+                  else entry.get("comment_count")),
+                 (comments_status if comments_status is not None
+                  else entry.get("comments_status"))),
             )
             conn.execute(
                 "DELETE FROM post_images WHERE post_id = ?", (post_id,))
@@ -2119,6 +2189,31 @@ class YearEpubStore:
             if r["status"] in counters:
                 counters[r["status"]] = int(r["c"])
         return counters
+
+    def comments_partial_count(self, post_ids=None) -> int:
+        """Count posts stored with comments_status='partial'.
+
+        Restricted to ``post_ids`` when given (empty -> 0). A DB
+        predating the comments_status column counts as 0."""
+        if self._conn is None:
+            return 0
+        try:
+            if post_ids is not None:
+                ids = list(post_ids)
+                if not ids:
+                    return 0
+                marks = ",".join("?" * len(ids))
+                row = self._conn.execute(
+                    "SELECT COUNT(*) c FROM posts"
+                    " WHERE comments_status = 'partial'"
+                    f" AND id IN ({marks})", ids).fetchone()
+            else:
+                row = self._conn.execute(
+                    "SELECT COUNT(*) c FROM posts"
+                    " WHERE comments_status = 'partial'").fetchone()
+        except sqlite3.Error:
+            return 0
+        return int(row[0]) if row else 0
 
     def stats(self) -> dict:
         return self.image_counters()
@@ -3771,6 +3866,32 @@ def extract_comments_structured(soup) -> dict:
     }
 
 
+def derive_comments_status(comments_info) -> str:
+    """Map a structured comments extraction to a persisted status.
+
+    'partial' when the extraction is incomplete (``complete`` is
+    False: lazy markers remain, or live expanders failed — callers
+    merging expand stats also set ``complete=False`` then, and a
+    nonzero ``expanders_failed`` is honored here too); 'complete'
+    when comments were extracted and nothing failed; 'none' when
+    there are no comments. Presence is count>0 or non-empty
+    comments_html (the extractor has no container-present key; a
+    container with zero comment nodes and no incompleteness is
+    'none'). A False ``complete`` only arises with a container
+    present, so it outweighs the presence heuristic.
+    """
+    info = comments_info if isinstance(comments_info, dict) else {}
+    try:
+        failed = int(info.get("expanders_failed") or 0)
+    except (TypeError, ValueError):
+        failed = 0
+    if failed or info.get("complete") is False:
+        return "partial"
+    if info.get("count") or info.get("comments_html"):
+        return "complete"
+    return "none"
+
+
 def has_comments(soup: BeautifulSoup) -> bool:
     """Return True if the soup looks like a post with comments.
 
@@ -5320,6 +5441,11 @@ async def archive_post(
                 comments_info["complete"] = False
         comments_html = comments_info["comments_html"]
         comment_count = int(comments_info["count"])
+        # Persisted per post (G4): 'partial' flags incomplete comment
+        # expansion without blocking format completeness — the
+        # visible comments are archived either way, and the capture
+        # fingerprint already includes comments_html.
+        comments_status = derive_comments_status(comments_info)
         logger.debug(
             f"Comments: count={comment_count} "
             f"complete={comments_info['complete']} "
@@ -5519,6 +5645,7 @@ async def archive_post(
                         "last_checked_at": _utc_now_iso(),
                         "source_status": "ok",
                         "comment_count": comment_count,
+                        "comments_status": comments_status,
                     }
                     # Content goes to the yearly SQLite store
                     # immediately (binary media deduplicated by
@@ -5535,7 +5662,9 @@ async def archive_post(
                         with YearEpubStore(base_dir, int(year)) as store:
                             _old_fp = store.get_post_fingerprint(
                                 epub_entry_id(url, stored_title, epub_date))
-                            store.upsert_post(epub_entry, image_records)
+                            store.upsert_post(
+                                epub_entry, image_records,
+                                comments_status=comments_status)
                         if _old_fp != capture_fingerprint:
                             _note_epub_source_change(checkpoint, year)
                         source_upserted = True
@@ -5588,7 +5717,9 @@ async def archive_post(
                         "last_checked_at": _utc_now_iso(),
                         "source_status": "ok",
                         "comment_count": comment_count,
-                    }, image_records)
+                        "comments_status": comments_status,
+                    }, image_records,
+                        comments_status=comments_status)
                     # Full success: any pending revision is promoted
                     # by this upsert, so drop it.
                     store.clear_pending_revision(_pid_epub)
@@ -5629,13 +5760,17 @@ async def archive_post(
                             "last_checked_at": _utc_now_iso(),
                             "source_status": "ok",
                             "comment_count": comment_count,
-                        }, image_records)
+                            "comments_status": comments_status,
+                        }, image_records,
+                            comments_status=comments_status)
                     store.upsert_pending_revision(
                         _pid_epub, _combined, capture_fingerprint,
-                        _utc_now_iso())
+                        _utc_now_iso(),
+                        comments_status=comments_status)
                 pending_revision = {
                     "html": _combined,
                     "fingerprint": capture_fingerprint,
+                    "comments_status": comments_status,
                     "captured_at": None}
                 pending_fp = capture_fingerprint
             except Exception as e:
@@ -6723,8 +6858,14 @@ async def run(args):
         return 1
 
     base_dir = Path(args.output).resolve()
-    base_dir.mkdir(parents=True, exist_ok=True)
-    
+    # Read-only runs create nothing: an unsuitable archive (no
+    # checkpoint posts in range) must leave a nonexistent base_dir
+    # nonexistent (and setup_logging adds no file handlers there).
+    # A suitable read-only archive exists by definition, so the
+    # guarded mkdir below after the suitability check is a no-op.
+    if not getattr(args, "read_only", False):
+        base_dir.mkdir(parents=True, exist_ok=True)
+
     logger = setup_logging(
         base_dir, args.verbose, read_only=args.read_only)
     logger.info("=" * 60)
@@ -6804,6 +6945,30 @@ async def run(args):
             "(e.g. --pdf, --md, --epub, --warc or --pdfa).")
         return 1
 
+    # Read-only is truly local (P2-6): after the checkpoint load and
+    # owner/schema/format guards above, it is suitable iff the
+    # checkpoint knows posts in range. Suitable runs verify those
+    # posts locally with no browser. Unsuitable runs have nothing
+    # to verify: fail here, before any browser launch and before
+    # base_dir is created (the mkdir above is skipped read-only).
+    local_only = False
+    if getattr(args, "read_only", False):
+        known = known_posts_in_range(
+            checkpoint, args.start_year, args.end_year)
+        if not known:
+            logger.error(
+                f"Read-only check: checkpoint in {base_dir} has no "
+                f"posts in range ({args.start_year}-{args.end_year}) "
+                "to verify — nothing to verify. Run a normal "
+                "archival run first to populate the archive, then "
+                "re-run with --read-only.")
+            return 1
+        local_only = True
+        checkpoint["posts"] = known
+        # Harmless no-op (a suitable base_dir exists by definition);
+        # kept so the invariant below does not depend on that proof.
+        base_dir.mkdir(parents=True, exist_ok=True)
+
     # Archive-wide failure recovery: no month collection, selected
     # year range ignored, fully-archived posts never opened.
     if getattr(args, "retry_failed_only", False):
@@ -6849,22 +7014,9 @@ async def run(args):
                 f"{failure['error']}"
             )
 
-    # Read-only mode with known posts in range is fully local:
-    # no browser launch, no login, no collection from LJ. Without
-    # known posts it falls through to the browser path, where
-    # discovery runs with save=False (nothing is persisted).
-    local_only = False
-    if args.read_only:
-        known = known_posts_in_range(
-            checkpoint, args.start_year, args.end_year)
-        if known:
-            local_only = True
-            checkpoint["posts"] = known
-        else:
-            logger.info(
-                "Read-only check has no known posts in range in "
-                f"{base_dir}; collecting without saving the "
-                "checkpoint (browser read-only mode).")
+    # Read-only local_only was decided (and unsuitable archives
+    # rejected) right after the checkpoint guards above; suitable
+    # read-only runs skip the browser entirely below.
 
     async def _process_posts(browser_context):
         """Archive every collected post, then final-save.
@@ -7200,12 +7352,19 @@ async def run(args):
                 if report["status"] != "SUCCESS":
                     book_failed = True
         else:
+            # Image counters from the DB (P2-6b), mirroring the
+            # normal-mode totals via image_counters(); a missing or
+            # corrupt DB keeps zero counters (and an invalid book).
+            ro_totals = {"downloaded": 0, "unavailable": 0,
+                         "retryable_failed": 0}
             for post_year in sorted(years_posts):
                 book_path = epub_book_path(
                     base_dir, args.username, post_year)
                 # Expected chapters = the year's stored DB posts;
                 # existence alone is not enough (2.2): the book
                 # must structurally validate with every chapter.
+                counters = {"downloaded": 0, "unavailable": 0,
+                            "retryable_failed": 0}
                 try:
                     with YearEpubStore(base_dir, post_year,
                                        create=False) as store:
@@ -7216,9 +7375,21 @@ async def run(args):
                             stored_ids = [p["id"]
                                           for p in store.list_posts()]
                             db_missing = False
+                            try:
+                                counters = store.image_counters()
+                            except sqlite3.Error:
+                                counters = {"downloaded": 0,
+                                            "unavailable": 0,
+                                            "retryable_failed": 0}
                 except sqlite3.Error:
                     stored_ids = []
                     db_missing = True
+                for key in ro_totals:
+                    ro_totals[key] += counters.get(key, 0)
+                images_embedded = counters.get("downloaded", 0)
+                images_unavailable = (
+                    counters.get("unavailable", 0)
+                    + counters.get("retryable_failed", 0))
                 if db_missing:
                     valid, reason = False, "year database missing"
                 else:
@@ -7228,8 +7399,8 @@ async def run(args):
                     epub_year_reports.append({
                         "year": post_year, "status": "SUCCESS",
                         "chapters": len(stored_ids),
-                        "images_embedded": 0,
-                        "images_unavailable": 0,
+                        "images_embedded": images_embedded,
+                        "images_unavailable": images_unavailable,
                         "path": book_path, "error": None,
                     })
                 else:
@@ -7239,11 +7410,43 @@ async def run(args):
                     book_failed = True
                     epub_year_reports.append({
                         "year": post_year, "status": "FAILED",
-                        "chapters": 0, "images_embedded": 0,
-                        "images_unavailable": 0, "path": None,
+                        "chapters": 0,
+                        "images_embedded": images_embedded,
+                        "images_unavailable": images_unavailable,
+                        "path": None,
                         "error": f"{reason}: {book_path}",
                     })
+            stats.epub_image_stats = ro_totals
 
+    # Comments completeness (P2-4): count partial-capture posts
+    # among those processed/verified this run, from their DB rows
+    # when available (missing DBs simply contribute 0).
+    comments_partial = 0
+    _partial_ids_by_year: dict[int, list[str]] = {}
+    for _post_info in checkpoint.get("posts") or []:
+        if not isinstance(_post_info, dict):
+            continue
+        try:
+            _post_year = int(str(_post_info.get("date") or "")[:4])
+        except (TypeError, ValueError):
+            continue
+        if not (args.start_year <= _post_year <= args.end_year):
+            continue
+        _partial_ids_by_year.setdefault(_post_year, []).append(
+            epub_entry_id(
+                str(_post_info.get("url") or ""),
+                str(_post_info.get("title") or ""),
+                f"{_post_info.get('date') or ''} "
+                f"{_post_info.get('time') or '00:00'}"))
+    for _post_year, _ids in _partial_ids_by_year.items():
+        try:
+            with YearEpubStore(base_dir, _post_year,
+                               create=False) as _store:
+                if not _store.missing:
+                    comments_partial += _store.comments_partial_count(
+                        _ids)
+        except sqlite3.Error:
+            continue
 
     # Final summary (per-format statistics, §5)
     logger.info("=" * 60)
@@ -7265,6 +7468,8 @@ async def run(args):
         logger.info(
             f"Stale (not requested): "
             f"{len(stale_not_requested_posts)} posts")
+    if comments_partial:
+        logger.info(f"Comments partial: {comments_partial} posts")
     logger.info("=" * 60)
 
     return 0 if (stats.exit_ok() and failed_count == 0

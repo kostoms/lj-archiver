@@ -370,31 +370,34 @@ def test_run_readonly_suitable_but_corrupt_book_returns_1(
     assert asyncio.run(lj_archiver.run(args)) == 1
 
 
-def test_run_readonly_unsuitable_collects_without_saving(
+def test_run_readonly_unsuitable_returns_1_without_browser(
         tmp_path, monkeypatch):
-    # No known posts in range: read-only falls through to the
-    # browser path, discovery runs with save=False, and the
-    # checkpoint file is never written.
+    # G4/P2-6 (changed expectation): no known posts in range makes
+    # read-only truly local — it fails with exit 1 before any
+    # browser launch or discovery, and writes nothing. (Previously
+    # it fell through to browser collection with save=False.)
     from test_run import _make_args, _setup_with_posts
 
     _setup_with_posts(tmp_path, monkeypatch, [], {})
-    seen = {}
 
-    async def fake_collect_due(page, base_url, checkpoint,
-                               checkpoint_path, username, start_year,
-                               end_year, **kwargs):
-        seen.update(kwargs)
-        return []
+    def exploding_playwright():
+        raise AssertionError("browser must not launch in read-only")
 
-    monkeypatch.setattr(
-        lj_archiver, "collect_due_months", fake_collect_due)
+    monkeypatch.setattr(lj_archiver, "async_playwright",
+                        exploding_playwright)
+
+    async def exploding_collect(*args, **kwargs):
+        raise AssertionError("read-only must not collect")
+
+    monkeypatch.setattr(lj_archiver, "collect_due_months",
+                        exploding_collect)
     cp_path = tmp_path / lj_archiver.CHECKPOINT_FILE
     before = cp_path.read_text(encoding="utf-8")
     args = _make_args(tmp_path)
     args.read_only = True
-    assert asyncio.run(lj_archiver.run(args)) == 0
-    assert seen["save"] is False
+    assert asyncio.run(lj_archiver.run(args)) == 1
     assert cp_path.read_text(encoding="utf-8") == before
+    assert not (tmp_path / "logs").exists()
 
 
 def test_image_counters_error_not_double_counted(tmp_path, monkeypatch, capsys):
