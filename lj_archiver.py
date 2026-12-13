@@ -267,6 +267,13 @@ def normalize_url(url: str) -> str:
         p = urlparse(url)
     return f"https://{p.netloc}{p.path}".rstrip("/")
 
+def _is_livejournal_host(host) -> bool:
+    """True for livejournal.com itself and any of its subdomains."""
+    if not host:
+        return False
+    host = str(host).lower().rstrip(".")
+    return host == "livejournal.com" or host.endswith(".livejournal.com")
+
 def extract_post_id(url: str) -> Optional[str]:
     """Extract the numeric LJ post ID from a post URL, if present.
 
@@ -493,6 +500,106 @@ def _validate_image_url(url: str) -> list[str]:
         if ip_text not in validated:
             validated.append(ip_text)
     return validated
+
+
+_CHROMIUM_LOCAL_SCHEMES = frozenset({"data", "about", "blob"})
+
+
+def _chromium_egress_blocked(url: str) -> bool:
+    """True when a Chromium request to ``url`` must be aborted.
+
+    Local schemes (data/about/blob) and http(s) URLs whose host
+    resolves only to globally routable IPs are allowed; file: and
+    every other scheme are refused, as is any http(s) URL whose
+    resolution fails or yields ANY non-global address (private,
+    loopback, link-local, reserved, multicast, unspecified or
+    CGNAT — ``is_global`` is False for all of them).
+
+    Honest limit: this is hostname-only routing. Chromium
+    re-resolves the hostname itself when connecting, so a DNS
+    rebinding TOCTOU window remains — exactly like the pinned
+    image downloader's legacy "system" mode, and unlike its
+    pinned modes which connect to a checked IP. This policy
+    stops a page from making Chromium fetch obviously internal
+    targets; it is not a pinning / re-resolution defense.
+    """
+    try:
+        parsed = urlparse(str(url or ""))
+        scheme = (parsed.scheme or "").lower()
+        if scheme in _CHROMIUM_LOCAL_SCHEMES:
+            return False
+        if scheme not in ("http", "https"):
+            return True
+        host = parsed.hostname
+        if not host:
+            return True
+        host = host.lower().rstrip(".")
+        if host == "localhost" or host.endswith(".localhost"):
+            return True
+        try:
+            literal = ipaddress.ip_address(host)
+        except ValueError:
+            literal = None
+        if literal is not None:
+            return not literal.is_global
+        port = parsed.port or (443 if scheme == "https" else 80)
+        infos = socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
+        if not infos:
+            return True
+        for info in infos:
+            ip = ipaddress.ip_address(info[4][0])
+            if not ip.is_global:
+                return True
+        return False
+    except Exception:
+        return True
+
+
+async def _chromium_egress_route_handler(route, request) -> None:
+    """Playwright route handler enforcing _chromium_egress_blocked.
+
+    Never raises: any error aborts the request (best effort — if
+    even abort fails there is nothing left to do).
+    """
+    try:
+        if _chromium_egress_blocked(getattr(request, "url", "")):
+            await route.abort()
+        else:
+            await route.continue_()
+    except Exception:
+        try:
+            await route.abort()
+        except Exception:
+            pass
+
+
+async def install_chromium_egress_policy(context) -> bool:
+    """Register the egress route handler on a browser context.
+
+    Returns True when a handler was registered. Contexts without
+    a callable ``route`` (test fakes) are skipped so existing
+    stubs keep working; real Playwright contexts await
+    ``route()``, plain sync fakes just record the call.
+
+    Register this BEFORE any other route handler (before login
+    in run()): Playwright invokes handlers in reverse
+    registration order, so a handler registered later still wins
+    for the requests it fulfills, while everything it passes
+    over falls through to this policy. The DNS-rebinding TOCTOU
+    limit documented on _chromium_egress_blocked applies too.
+    """
+    route = getattr(context, "route", None)
+    if not callable(route):
+        return False
+    try:
+        result = route("**/*", _chromium_egress_route_handler)
+        if inspect.isawaitable(result):
+            await result
+    except Exception as e:
+        if logger is not None:
+            logger.warning(f"Chromium egress policy not installed: {e}")
+        return False
+    return True
 
 
 def _close_response(resp) -> None:
@@ -4989,6 +5096,17 @@ def parse_month_page(html: str, year: int, month: int) -> list[dict]:
             href = link_match.group(1)
             title = html_unescape(re.sub(r'<[^>]+>', '', link_match.group(2))).strip()
             url = normalize_url(href)
+            # Calendar links must stay on LiveJournal: normalize_url
+            # already forces https and resolves relative hrefs
+            # against livejournal.com, so only absolute foreign
+            # (or lookalike) hosts are dropped here. Skip, never crash.
+            parsed_url = urlparse(url)
+            if parsed_url.scheme != "https" or not _is_livejournal_host(
+                    parsed_url.hostname):
+                if logger is not None:
+                    logger.warning(
+                        f"Skipping non-LiveJournal calendar link: {url}")
+                continue
 
             # Time only from the immediately preceding text segment
             # (last HH:MM in it); never walk back across other links.
@@ -7282,6 +7400,7 @@ class _RecoveryBrowser:
                 user_agent='Mozilla/5.0 (Windows NT 10.0; Win64; x64)'
                            ' AppleWebKit/537.36'
             )
+            await install_chromium_egress_policy(self.context)
         return self.context
 
     async def ensure_login(self, username, password):
@@ -8700,6 +8819,10 @@ async def run(args):
                 context_kwargs["storage_state"] = str(
                     storage_state_path)
             context = await browser.new_context(**context_kwargs)
+            # Egress policy before login: handlers registered later
+            # (login doubles) win per Playwright's reverse order,
+            # everything else falls through to this policy.
+            await install_chromium_egress_policy(context)
             page = await context.new_page()
 
             # Login (no progress bar for this short stage)

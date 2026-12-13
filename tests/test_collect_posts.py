@@ -93,7 +93,8 @@ def test_parse_html_entities_in_title_decoded():
     <html><body>
     <dt><a href="https://example.livejournal.com/2020/03/15/">15</a></dt>
     <dd class="viewsubjects">09:05:
-    <a href="https://example.com/2020/03/15/42.html">Tom &amp; Jerry</a></dd>
+    <a href="https://example.livejournal.com/2020/03/15/42.html"
+    >Tom &amp; Jerry</a></dd>
     </body></html>
     """
     posts = parse_month_page(html, 2020, 3)
