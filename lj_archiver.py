@@ -903,8 +903,10 @@ def convert_pdf_to_pdfa(pdf_path: Path, pdfa_dir: Path) -> Optional[Path]:
 
     Returns the PDF/A path only when Ghostscript exits 0 within the
     LJ_GS_TIMEOUT budget (default 300s) AND the output passes
-    validate_pdfa_file; gs missing / failure / invalid output -> None
-    (partial output removed).
+    validate_pdfa_file; gs missing / failure / invalid output -> None.
+    Ghostscript writes to a same-directory tmp path; only a validated
+    tmp file is os.replace()d onto the final path, so a failure never
+    destroys a previously valid PDF/A file (only the tmp is removed).
     """
     pdfa_dir.mkdir(parents=True, exist_ok=True)
     pdfa_path = pdfa_dir / pdf_path.name
@@ -918,6 +920,7 @@ def convert_pdf_to_pdfa(pdf_path: Path, pdfa_dir: Path) -> Optional[Path]:
         timeout = int(os.environ.get("LJ_GS_TIMEOUT", "300"))
     except (TypeError, ValueError):
         timeout = 300
+    tmp_path = _tmp_artifact_path(pdfa_path)
     try:
         result = subprocess.run([
             gs_executable,
@@ -928,28 +931,35 @@ def convert_pdf_to_pdfa(pdf_path: Path, pdfa_dir: Path) -> Optional[Path]:
             "-sColorConversionStrategy=RGB",
             "-dPDFACompatibilityPolicy=1",
             "-sDEVICE=pdfwrite",
-            f"-sOutputFile={pdfa_path}",
+            f"-sOutputFile={tmp_path}",
             str(pdf_path)
         ], capture_output=True, text=True, timeout=timeout)
     except FileNotFoundError:
         logger.error("Ghostscript not found. PDF/A conversion "
                      "skipped. Install from "
                      "https://www.ghostscript.com/")
+        tmp_path.unlink(missing_ok=True)
         return None
     except subprocess.TimeoutExpired as e:
         logger.error(f"PDF/A conversion timed out after {timeout}s: {e}")
-        pdfa_path.unlink(missing_ok=True)
+        tmp_path.unlink(missing_ok=True)
         return None
     if getattr(result, "returncode", 1) != 0:
         logger.error(
             f"PDF/A conversion failed: "
             f"{getattr(result, 'stderr', '') or ''}")
-        pdfa_path.unlink(missing_ok=True)
+        tmp_path.unlink(missing_ok=True)
         return None
-    if not validate_pdfa_file(pdfa_path):
+    if not validate_pdfa_file(tmp_path):
         logger.error(
             f"PDF/A output failed validation: {pdfa_path.name}")
-        pdfa_path.unlink(missing_ok=True)
+        tmp_path.unlink(missing_ok=True)
+        return None
+    try:
+        os.replace(tmp_path, pdfa_path)
+    except OSError as e:
+        logger.error(f"PDF/A conversion could not be stored: {e}")
+        tmp_path.unlink(missing_ok=True)
         return None
     logger.info(f"Converted to PDF/A: {pdfa_path.name}")
     return pdfa_path
@@ -2124,6 +2134,19 @@ async def retry_pending_epub_images(base_dir, checkpoint) -> dict:
                     attempts = int(row.get("attempt_count") or 0) \
                         + int(outcome.get("attempts") or 0)
                     if outcome["status"] == "downloaded":
+                        ok, _mime, verdict = _validate_image_content(
+                            outcome.get("data"),
+                            outcome.get("declared_mime"))
+                        if not ok:
+                            logger.warning(
+                                f"Invalid image content from {src}: "
+                                f"{verdict}")
+                            outcome = {
+                                **outcome, "status": "retryable_failed",
+                                "data": None,
+                                "error": f"invalid image content: "
+                                         f"{verdict}"}
+                    if outcome["status"] == "downloaded":
                         info = store.store_image_bytes(
                             outcome["data"], "", src)
                         store.record_image_result(
@@ -2667,9 +2690,30 @@ def _clear_failed(cp: dict, url: str) -> None:
 FAILURE_KINDS = {"transient", "permanent", "blocked", "suspect"}
 
 _BLOCKED_MARKERS = (
-    "captcha", "login", "401", "403", "adult",
-    "access denied", "credentials",
+    "captcha", "login", "adult", "access denied", "credentials",
 )
+
+# Status codes only count when explicitly phrased as HTTP statuses
+# ("HTTP 404", "status 410", "404:", "gone: 410", "403 Forbidden") --
+# never as bare substrings, so digits inside longer numbers (LJ post
+# IDs in URLs like /140404.html) cannot misclassify a failure.
+_STATUS_CODE_TEXT_RE = re.compile(
+    r"\b(?:http|status|code)[^0-9]{0,3}(404|410|401|403)\b"
+    r"|\b(404|410|401|403)\s*[:\-]"
+    r"|[:=]\s*(404|410|401|403)\b"
+    r"|\b(404|410|401|403)\b(?=\s+(?:unauthorized|forbidden|"
+    r"not\s+found|gone)\b)",
+    re.IGNORECASE)
+
+
+def _text_status_code(text) -> Optional[int]:
+    """Explicitly phrased HTTP status code in failure text, or None."""
+    match = _STATUS_CODE_TEXT_RE.search(str(text or ""))
+    if match is None:
+        return None
+    return int(next(g for g in match.groups() if g))
+
+
 _SUSPECT_MARKERS = ("selector", "entry", "layout", "unexpected")
 
 
@@ -2708,9 +2752,10 @@ def classify_failure(fmt, *, status=None, exception=None,
     if exception is not None:
         text = f"{text} {exception}".strip()
     lowered = text.lower()
-    if status_code in (404, 410) or "404" in text or "410" in text:
+    text_code = _text_status_code(text)
+    if status_code in (404, 410) or text_code in (404, 410):
         return "permanent"
-    if status_code in (401, 403) or any(
+    if status_code in (401, 403) or text_code in (401, 403) or any(
             marker in lowered for marker in _BLOCKED_MARKERS):
         return "blocked"
     if status_code in (408, 425, 429) or (
@@ -4515,6 +4560,7 @@ async def archive_post(
 
     requested = _requested_formats(pdf, md, epub, warc, pdfa)
     created_this_run: set[str] = set()
+    pdf_created_this_run = False
     # fmt -> (error text, exception, status) captured at each
     # per-format except site, threaded into the failure ledger.
     format_errors: dict = {}
@@ -4580,15 +4626,46 @@ async def archive_post(
             logger.debug(f"DB fingerprint lookup failed: {e}")
             return None
 
-    def _record_manifest(fmt, sha):
-        fingerprint = capture_fingerprint
-        if fingerprint is None:
-            fingerprint = _db_fingerprint()
+    _fp_unset = object()
+
+    def _record_manifest(fmt, sha, fingerprint=_fp_unset):
+        if fingerprint is _fp_unset:
+            fingerprint = capture_fingerprint
+            if fingerprint is None:
+                fingerprint = _db_fingerprint()
         record_artifact(checkpoint, post_identity_key(post_info), fmt,
                         sha, fingerprint, _utc_now_iso())
 
+    def _apply_refresh_changed(final):
+        """Refresh-changed: a format counts satisfied only if it was
+        created this run or its manifest source_fingerprint equals
+        the current capture fingerprint. Preserved stale artifacts
+        (whose manifest still matches their own old bytes) must not
+        mask a failed regeneration."""
+        if refresh_status != "changed" \
+                or capture_fingerprint is None:
+            return final
+        pid = post_identity_key(post_info)
+        artifacts = checkpoint.get("artifacts")
+        manifest = artifacts.get(pid) \
+            if isinstance(artifacts, dict) else None
+        adjusted = dict(final)
+        for fmt_key in list(adjusted):
+            if fmt_key in created_this_run:
+                continue
+            if fmt_key == "epub":
+                satisfied = _db_fingerprint() == capture_fingerprint
+            else:
+                entry = manifest.get(fmt_key) \
+                    if isinstance(manifest, dict) else None
+                satisfied = isinstance(entry, dict) and entry.get(
+                    "source_fingerprint") == capture_fingerprint
+            if not satisfied:
+                adjusted[fmt_key] = False
+        return adjusted
+
     def _finish():
-        final = _assess()
+        final = _apply_refresh_changed(_assess())
         unsatisfied = [f for f, ok in final.items() if not ok]
         pid = post_identity_key(post_info)
         for fmt_key, ok in final.items():
@@ -4908,6 +4985,7 @@ async def archive_post(
                 logger.info(f"Saved PDF: {post_pdf_path.name}")
                 _record_manifest("pdf", pdf_sha)
                 add_unique(checkpoint, "pdf_done", url)
+                pdf_created_this_run = True
                 if pdf:
                     created_this_run.add("pdf")
             except Exception as e:
@@ -4918,13 +4996,26 @@ async def archive_post(
         # on success.
         if "pdfa" in missing_set:
             if _file_present(post_pdf_path):
+                # Refresh-changed but the PDF was not regenerated this
+                # run: converting the stale PDF must not stamp the
+                # new capture fingerprint, nor count as created.
+                stale_source = refresh_status == "changed" \
+                    and not pdf_created_this_run
                 try:
                     pdfa_result = convert_pdf_to_pdfa(post_pdf_path, pdfa_dir)
                     if pdfa_result is not None:
-                        _record_manifest(
-                            "pdfa", _sha256_file(pdfa_result))
-                        add_unique(checkpoint, "pdfa_done", url)
-                        created_this_run.add("pdfa")
+                        if stale_source:
+                            _record_manifest(
+                                "pdfa", _sha256_file(pdfa_result),
+                                fingerprint=_db_fingerprint())
+                            format_errors["pdfa"] = format_errors.get(
+                                "pdf", ("PDF/A source PDF is stale "
+                                        "(not regenerated)", None, None))
+                        else:
+                            _record_manifest(
+                                "pdfa", _sha256_file(pdfa_result))
+                            add_unique(checkpoint, "pdfa_done", url)
+                            created_this_run.add("pdfa")
                 except Exception as e:
                     format_errors["pdfa"] = (str(e), e, None)
                     logger.error(f"Failed to convert to PDF/A: {e}", exc_info=True)
@@ -5012,15 +5103,22 @@ async def archive_post(
                     # SHA-256); the checkpoint keeps no per-post ref.
                     # MD-only captures still write the image ledger
                     # (Ruling 7) so MD image recovery works locally.
-                    with YearEpubStore(base_dir, int(year)) as store:
-                        _old_fp = store.get_post_fingerprint(
-                            epub_entry_id(url, stored_title, epub_date))
-                        store.upsert_post(epub_entry, image_records)
-                    if _old_fp != capture_fingerprint:
-                        _note_epub_source_change(checkpoint, year)
-                    source_upserted = True
-                    if need_epub:
-                        created_this_run.add("epub")
+                    # Refresh-changed captures defer the upsert until
+                    # every requested format has succeeded (below), so
+                    # the stored fingerprint is never advanced past a
+                    # failed regeneration.
+                    if refresh_status == "changed":
+                        pass
+                    else:
+                        with YearEpubStore(base_dir, int(year)) as store:
+                            _old_fp = store.get_post_fingerprint(
+                                epub_entry_id(url, stored_title, epub_date))
+                            store.upsert_post(epub_entry, image_records)
+                        if _old_fp != capture_fingerprint:
+                            _note_epub_source_change(checkpoint, year)
+                        source_upserted = True
+                        if need_epub:
+                            created_this_run.add("epub")
 
             except Exception as e:
                 # Image-download failures alone never land here (the
@@ -5072,6 +5170,8 @@ async def archive_post(
                 if _old_fp != capture_fingerprint:
                     _note_epub_source_change(checkpoint, year)
                 source_upserted = True
+                if "epub" in requested:
+                    created_this_run.add("epub")
             except Exception as e:
                 logger.error(f"Could not store refreshed source: {e}")
 
@@ -5081,15 +5181,15 @@ async def archive_post(
         logger.error(f"Failed to archive {url}: {e}", exc_info=True)
         if refresh_post:
             _status = getattr(e, "status", None)
-            if _status in (404, 410) or "404" in str(e) \
-                    or "410" in str(e):
+            if _status in (404, 410) or _text_status_code(
+                    str(e)) in (404, 410):
                 refresh_status = "unavailable"
             else:
                 refresh_status = "failed"
-        if "404" in str(e) or "410" in str(e):
+        if _text_status_code(str(e)) in (404, 410):
             _mark_source_unavailable()
         try:
-            final = _assess()
+            final = _apply_refresh_changed(_assess())
             unsatisfied = [f for f, ok in final.items() if not ok]
         except Exception:
             unsatisfied = [f for f in requested
@@ -5342,7 +5442,9 @@ async def _run_recovery(args, base_dir, checkpoint):
     """Archive-wide --retry-failed-only mode (no calendar, no range).
 
     Years come from existing epub/<year>/epub-data/index.sqlite3
-    directories. Work per year: checkpoint post_failures for that
+    directories plus the months/failure ledgers (a year with no DB
+    uses the reopen-source path only, with no EPUB rebuild).
+    Work per year: checkpoint post_failures for that
     year's posts (PDF from stored HTML when available, other formats
     via one archive_post visit) and due post_images retries (local
     download only, never refetching successful media). Affected
@@ -5374,6 +5476,37 @@ async def _run_recovery(args, base_dir, checkpoint):
                 continue
             if epub_db_path(base_dir, year_val).exists():
                 years.append(year_val)
+    # Years with failures but no EPUB DB (e.g. PDF/MD-only archives)
+    # must not be silently skipped: derive years from the months
+    # ledger keys, the known-post dates, and the failure ledger.
+    extra_years = set()
+    months_map = checkpoint.get("months")
+    if isinstance(months_map, dict):
+        for month_key_str in months_map:
+            try:
+                extra_years.add(int(str(month_key_str)[:4]))
+            except (TypeError, ValueError):
+                continue
+    for post in checkpoint.get("posts") or []:
+        if not isinstance(post, dict):
+            continue
+        try:
+            extra_years.add(int(str(post.get("date") or "")[:4]))
+        except (TypeError, ValueError):
+            continue
+    for key, rec in (checkpoint.get("post_failures") or {}).items():
+        if not isinstance(rec, dict):
+            continue
+        fpost = ledger_by_url.get(
+            normalize_url(str(rec.get("url") or ""))) \
+            or ledger_by_identity.get(str(key))
+        if fpost is None:
+            continue
+        try:
+            extra_years.add(int(str(fpost.get("date") or "")[:4]))
+        except (TypeError, ValueError):
+            continue
+    years = sorted(set(years) | extra_years)
 
     pending_posts, still_failed_posts = set(), set()
     still_detail = []
@@ -5394,6 +5527,106 @@ async def _run_recovery(args, base_dir, checkpoint):
         for year in years:
             if stopped:
                 break
+            if not epub_db_path(base_dir, year).exists():
+                # No-DB year: no stored HTML/media to work from, so
+                # format failures go through the reopen-source path
+                # (one archive_post visit); no EPUB rebuild here.
+                nodb_groups = {}
+                nodb_failures = checkpoint.get("post_failures") or {}
+                for fkey, frec in list(nodb_failures.items()):
+                    if not isinstance(frec, dict):
+                        continue
+                    furl = str(frec.get("url") or "")
+                    fpost = ledger_by_url.get(normalize_url(furl)) \
+                        or ledger_by_identity.get(str(fkey))
+                    if fpost is None:
+                        continue
+                    if str(fpost.get("date") or "")[:4] != str(year):
+                        continue
+                    fgroup = nodb_groups.setdefault(str(fkey), {
+                        "post_info": fpost, "items": []})
+                    fmts = frec.get("formats")
+                    if isinstance(fmts, dict):
+                        fgroup["items"].extend(fmts.items())
+                for identity, fgroup in nodb_groups.items():
+                    if stopped:
+                        break
+                    fpost = fgroup["post_info"]
+                    pending_posts.add(identity)
+                    furl = str(fpost.get("url") or "")
+                    source_items, reported_items = [], []
+                    for fmt_key, fmt_rec in fgroup["items"]:
+                        if not isinstance(fmt_rec, dict):
+                            continue
+                        fkind = str(fmt_rec.get("kind") or "transient")
+                        if _format_eligible(
+                                fkind, fmt_rec, retry_permanent):
+                            source_items.append((fmt_key, fkind))
+                        else:
+                            reported_items.append((fmt_key, fkind))
+                    attempted = False
+                    post_still_eligible = False
+                    if source_items:
+                        attempted = True
+                        wanted = {f for f, _k in source_items}
+                        context = await browser.ensure_login(
+                            getattr(args, "username", ""),
+                            getattr(args, "password", ""))
+                        if context is None:
+                            logger.error(
+                                f"Recovery login failed for {furl}")
+                            for fmt_key, fkind in source_items:
+                                _still(identity, f"{furl} format="
+                                       f"{fmt_key} kind={fkind}")
+                                eligible_still_failed = True
+                                post_still_eligible = True
+                        else:
+                            try:
+                                await archive_post(
+                                    context, dict(fpost), base_dir,
+                                    checkpoint,
+                                    pdf=bool(getattr(args, "pdf", False))
+                                    or "pdf" in wanted,
+                                    md=bool(getattr(args, "md", False))
+                                    or "md" in wanted,
+                                    epub=bool(getattr(args, "epub", False))
+                                    or "epub" in wanted,
+                                    warc=bool(getattr(args, "warc", False))
+                                    or "warc" in wanted,
+                                    pdfa=bool(getattr(args, "pdfa", False))
+                                    or "pdfa" in wanted,
+                                    read_only=False,
+                                    pbar=_NullProgressBar())
+                            except Exception as e:
+                                logger.error(
+                                    f"Recovery archive_post failed "
+                                    f"for {furl}: {e}")
+                            live = (checkpoint.get("post_failures")
+                                    or {}).get(identity) or {}
+                            live_fmts = live.get("formats") \
+                                if isinstance(live, dict) else {}
+                            for fmt_key, fkind0 in source_items:
+                                if not isinstance(live_fmts, dict) \
+                                        or fmt_key not in live_fmts:
+                                    continue
+                                now_kind = str(
+                                    (live_fmts.get(fmt_key) or {})
+                                    .get("kind") or fkind0)
+                                _still(identity, f"{furl} format="
+                                       f"{fmt_key} kind={now_kind}")
+                                if now_kind in ("transient", "suspect") \
+                                        or (now_kind == "permanent"
+                                            and retry_permanent):
+                                    eligible_still_failed = True
+                                    post_still_eligible = True
+                    for fmt_key, fkind in reported_items:
+                        _still(identity, f"{furl} format={fmt_key}"
+                               f" kind={fkind}")
+                    if attempted:
+                        _save()
+                    if strict and post_still_eligible:
+                        stopped = True
+                continue
             probe = None
             try:
                 probe = YearEpubStore(base_dir, year, create=False)
@@ -5645,6 +5878,19 @@ async def _run_recovery(args, base_dir, checkpoint):
                     total = int(row.get("attempt_count") or 0) \
                         + int(outcome.get("attempts") or 0)
                     if outcome.get("status") == "downloaded":
+                        ok, _mime, verdict = _validate_image_content(
+                            outcome.get("data"),
+                            outcome.get("declared_mime"))
+                        if not ok:
+                            logger.warning(
+                                f"Invalid image content from {src}: "
+                                f"{verdict}")
+                            outcome = {
+                                **outcome, "status": "retryable_failed",
+                                "data": None,
+                                "error": f"invalid image content: "
+                                         f"{verdict}"}
+                    if outcome.get("status") == "downloaded":
                         info = store.store_image_bytes(
                             outcome["data"], "", src)
                         store.record_image_result(
@@ -5687,7 +5933,9 @@ async def _run_recovery(args, base_dir, checkpoint):
             finally:
                 store.close()
 
-            if epub_affected and not stopped:
+            # Rebuild this year even when --strict stopped processing
+            # here; subsequent years are skipped by the loop guard.
+            if epub_affected:
                 expected_ids = [p["id"] for p in db_posts]
                 report = build_year_epub(
                     base_dir, args.username, year, expected_ids)
@@ -5757,7 +6005,16 @@ def _materialize_recovered_md_image(store, db_row, post_info, base_dir,
 async def run(args):
     """Main execution function."""
     global logger
-    
+
+    if getattr(args, "retry_failed_only", False) \
+            and getattr(args, "read_only", False):
+        _log = logger or logging.getLogger("lj_archiver")
+        _log.error(
+            "--retry-failed-only and --read-only are mutually "
+            "exclusive: recovery rewrites artifacts and the "
+            "checkpoint. Re-run with only one of the two flags.")
+        return 1
+
     base_dir = Path(args.output).resolve()
     base_dir.mkdir(parents=True, exist_ok=True)
     

@@ -124,7 +124,7 @@ def test_retry_pending_images_recovers(tmp_path, monkeypatch):
 
     class Resp:
         status_code = 200
-        content = b"RECOVERED-IMG"
+        content = b"\xff\xd8\xff\xe0RECOVERED-IMG"
         headers = {}
 
         def iter_content(self, chunk_size=65536):
@@ -144,7 +144,7 @@ def test_retry_pending_images_recovers(tmp_path, monkeypatch):
     with lj_archiver.YearEpubStore(tmp_path, 2020, create=False) as store:
         post = store.get_post(pid)
         assert post["images"][0]["status"] == "downloaded"
-        sha = hashlib.sha256(b"RECOVERED-IMG").hexdigest()
+        sha = hashlib.sha256(b"\xff\xd8\xff\xe0RECOVERED-IMG").hexdigest()
         assert f"./images/{sha}.jpg" in post["html"]
         ok, _ = store.verify_post(pid)
         assert ok is True

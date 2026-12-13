@@ -200,7 +200,7 @@ def _seed_db(tmp_path, year, post_info, html, images=(),
     return pid
 
 
-def _fetch_stub(monkeypatch, calls, data=b"RECOVERED-BYTES"):
+def _fetch_stub(monkeypatch, calls, data=b"\xff\xd8\xff\xe0RECOVERED"):
     async def fake_fetch(src):
         calls.append(src)
         return {"data": data, "status": "downloaded", "error": "",
@@ -475,7 +475,7 @@ def test_recovery_md_image_rewrites_markdown(tmp_path, monkeypatch):
         f"Hi there.\n\n![My Alt]({src})\n\nTail text.\n",
         encoding="utf-8")
     calls = []
-    _fetch_stub(monkeypatch, calls, data=b"RECOVERED-PNG")
+    _fetch_stub(monkeypatch, calls, data=b"\x89PNG\r\n\x1a\nRECOVERED")
     built = []
     _build_stub(monkeypatch, built)
     code = asyncio.run(lj_archiver.run(_make_args(tmp_path)))
@@ -487,7 +487,7 @@ def test_recovery_md_image_rewrites_markdown(tmp_path, monkeypatch):
     assert src not in content
     assert "Hi there." in content and "Tail text." in content
     img = tmp_path / "md" / "2024" / base / "images" / "2024-03-02-1.jpg"
-    assert img.read_bytes() == b"RECOVERED-PNG"
+    assert img.read_bytes() == b"\x89PNG\r\n\x1a\nRECOVERED"
     with lj_archiver.YearEpubStore(
             tmp_path, 2024, create=False) as store:
         row = store.get_post(pid)["images"][0]
