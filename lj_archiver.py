@@ -44,6 +44,7 @@ import hashlib
 import html
 from html import unescape as html_unescape
 import inspect
+import io
 import ipaddress
 import json
 import logging
@@ -902,23 +903,31 @@ async def embed_images_and_save(soup: BeautifulSoup, md_post_dir: Path,
 
     return downloaded, records
 
-def validate_pdfa_file(path) -> bool:
-    """PDF/A completeness (Ruling 6): structural PDF shape, plus a
-    veraPDF pass when veraPDF is on PATH (absent -> structural only;
-    full compliance is then not guaranteed)."""
+def validate_pdfa_level(path):
+    """PDF/A validation level: 'validated' (veraPDF on PATH and it
+    passed), 'unverified' (structural check only, veraPDF absent),
+    or None (invalid)."""
     path = Path(path)
     if not _pdf_file_present(path):
-        return False
+        return None
     if shutil.which("verapdf") is None:
-        return True
+        return "unverified"
     try:
         result = subprocess.run(
             ["verapdf", "--format", "text", str(path)],
             capture_output=True, text=True, timeout=120)
     except (OSError, subprocess.TimeoutExpired) as e:
         logger.error(f"veraPDF validation failed for {path}: {e}")
-        return False
-    return getattr(result, "returncode", None) == 0
+        return None
+    return "validated" if getattr(result, "returncode", None) == 0 \
+        else None
+
+
+def validate_pdfa_file(path) -> bool:
+    """PDF/A completeness (Ruling 6): structural PDF shape, plus a
+    veraPDF pass when veraPDF is on PATH (absent -> structural only;
+    full compliance is then not guaranteed)."""
+    return validate_pdfa_level(path) is not None
 
 
 def convert_pdf_to_pdfa(pdf_path: Path, pdfa_dir: Path) -> Optional[Path]:
@@ -1420,15 +1429,30 @@ async def commit_artifact_async(path, write_fn, validator=None) -> str:
 
 def validate_pdf_bytes(data: bytes) -> bool:
     """Structural PDF check: %PDF- header, %%EOF in the last 1024
-    bytes, and at least one page (/Type /Page or /Count >= 1)."""
+    bytes, and at least one page (/Type /Page or /Count >= 1). When
+    the optional pypdf package is importable, also deep-parse with
+    pypdf.PdfReader (valid iff >= 1 page and no exception); without
+    pypdf only the structural checks above apply."""
     if not data or not data.startswith(b"%PDF-"):
         return False
     if b"%%EOF" not in data[-1024:]:
         return False
     if re.search(rb"/Type\s*/Page[^s]", data):
+        structural = True
+    else:
+        match = re.search(rb"/Count\s+(\d+)", data)
+        structural = bool(match and int(match.group(1)) >= 1)
+    if not structural:
+        return False
+    try:
+        import pypdf
+    except ImportError:
         return True
-    match = re.search(rb"/Count\s+(\d+)", data)
-    return bool(match and int(match.group(1)) >= 1)
+    try:
+        reader = pypdf.PdfReader(io.BytesIO(data), strict=False)
+        return len(reader.pages) >= 1
+    except Exception:
+        return False
 
 
 def _pdf_bytes_present(path) -> bool:
@@ -4430,6 +4454,10 @@ class FormatStats:
         self.posts_total = 0
         self.fully_archived = 0
         self.partially_archived = 0
+        # PDF/A validation split among this run's complete PDF/A
+        # (see note_pdfa_validation); unverified never fails a run.
+        self.pdfa_validated = 0
+        self.pdfa_unverified = 0
         self.epub_image_stats = {
             "downloaded": 0, "unavailable": 0, "retryable_failed": 0,
         }
@@ -4446,6 +4474,16 @@ class FormatStats:
         row[outcome] += 1
         if outcome != "failed":
             row["complete"] += 1
+
+    def note_pdfa_validation(self, validation):
+        """Count one complete PDF/A by validation level. Anything
+        other than 'validated' (incl. legacy manifest entries with
+        no 'validation' key) counts as unverified: those files were
+        produced before levels existed, in structural-only mode."""
+        if validation == "validated":
+            self.pdfa_validated += 1
+        else:
+            self.pdfa_unverified += 1
 
     def record_result(self, result, enabled):
         if isinstance(result, bool):
@@ -4482,11 +4520,47 @@ def format_summary(stats, epub_year_reports, base_dir, args,
         f"Partially archived: {partially_archived}",
     ]
 
+    def pdfa_validation_counts():
+        # Per-run counters (set by run()) take precedence; otherwise
+        # derive from the checkpoint manifest. Legacy entries with
+        # no 'validation' key count as unverified (conservative:
+        # pre-level files came from structural-only mode).
+        validated = getattr(stats, "pdfa_validated", 0) or 0
+        unverified = getattr(stats, "pdfa_unverified", 0) or 0
+        if validated + unverified:
+            return validated, unverified
+        if not isinstance(checkpoint, dict):
+            return 0, 0
+        if not stats.rows.get("pdfa", {}).get("complete"):
+            return 0, 0
+        artifacts = checkpoint.get("artifacts")
+        if not isinstance(artifacts, dict):
+            return 0, 0
+        for per_post in artifacts.values():
+            entry = per_post.get("pdfa") \
+                if isinstance(per_post, dict) else None
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("validation") == "validated":
+                validated += 1
+            else:
+                unverified += 1
+        return validated, unverified
+
     def row_line(fmt):
         r = stats.rows[fmt]
-        return (f"{labels[fmt]}: {r['complete']}/{r['total']} complete "
+        line = (f"{labels[fmt]}: {r['complete']}/{r['total']} complete "
                 f"({r['created']} created, {r['reused']} reused, "
                 f"{r['failed']} failed)")
+        if fmt == "pdfa":
+            validated, unverified = pdfa_validation_counts()
+            if unverified:
+                line = (f"{labels[fmt]}: {r['complete']} complete "
+                        f"({validated} validated, {unverified} "
+                        f"unverified (no veraPDF); {r['created']} "
+                        f"created, {r['reused']} reused, "
+                        f"{r['failed']} failed)")
+        return line
 
     for fmt in ("pdf", "pdfa", "md"):
         if fmt in stats.enabled:
@@ -4789,10 +4863,13 @@ def _entry_html_with_comments(entry_html, comments_html) -> str:
 
 
 def record_artifact(checkpoint, post_id, fmt, sha256,
-                    source_fingerprint=None, generated_at_iso=None):
+                    source_fingerprint=None, generated_at_iso=None,
+                    validation=None):
     """Record one committed artifact in the checkpoint manifest:
     checkpoint['artifacts'][post_id][fmt] = {sha256,
-    source_fingerprint, generated_at, valid}. Returns the entry."""
+    source_fingerprint, generated_at, valid}. Returns the entry.
+    ``validation`` (PDF/A level: 'validated'/'unverified') is stored
+    only when given, so non-PDF/A entries keep their legacy shape."""
     if not isinstance(checkpoint.get("artifacts"), dict):
         checkpoint["artifacts"] = {}
     per_post = checkpoint["artifacts"].setdefault(str(post_id), {})
@@ -4805,6 +4882,8 @@ def record_artifact(checkpoint, post_id, fmt, sha256,
         "generated_at": generated_at_iso or _utc_now_iso(),
         "valid": True,
     }
+    if validation is not None:
+        entry["validation"] = validation
     per_post[str(fmt)] = entry
     return entry
 
@@ -5164,13 +5243,15 @@ async def archive_post(
 
     _fp_unset = object()
 
-    def _record_manifest(fmt, sha, fingerprint=_fp_unset):
+    def _record_manifest(fmt, sha, fingerprint=_fp_unset,
+                         validation=None):
         if fingerprint is _fp_unset:
             fingerprint = capture_fingerprint
             if fingerprint is None:
                 fingerprint = _db_fingerprint()
         record_artifact(checkpoint, post_identity_key(post_info), fmt,
-                        sha, fingerprint, _utc_now_iso())
+                        sha, fingerprint, _utc_now_iso(),
+                        validation=validation)
 
     def _apply_refresh_changed(final):
         """Refresh-changed: a format counts satisfied only if it was
@@ -5279,7 +5360,9 @@ async def archive_post(
             try:
                 pdfa_result = convert_pdf_to_pdfa(post_pdf_path, pdfa_dir)
                 if pdfa_result is not None:
-                    _record_manifest("pdfa", _sha256_file(pdfa_result))
+                    _record_manifest(
+                        "pdfa", _sha256_file(pdfa_result),
+                        validation=validate_pdfa_level(pdfa_result))
                     add_unique(checkpoint, "pdfa_done", url)
                     created_this_run.add("pdfa")
             except Exception as e:
@@ -5550,16 +5633,19 @@ async def archive_post(
                 try:
                     pdfa_result = convert_pdf_to_pdfa(post_pdf_path, pdfa_dir)
                     if pdfa_result is not None:
+                        pdfa_level = validate_pdfa_level(pdfa_result)
                         if stale_source:
                             _record_manifest(
                                 "pdfa", _sha256_file(pdfa_result),
-                                fingerprint=_db_fingerprint())
+                                fingerprint=_db_fingerprint(),
+                                validation=pdfa_level)
                             format_errors["pdfa"] = format_errors.get(
                                 "pdf", ("PDF/A source PDF is stale "
                                         "(not regenerated)", None, None))
                         else:
                             _record_manifest(
-                                "pdfa", _sha256_file(pdfa_result))
+                                "pdfa", _sha256_file(pdfa_result),
+                                validation=pdfa_level)
                             add_unique(checkpoint, "pdfa_done", url)
                             created_this_run.add("pdfa")
                 except Exception as e:
@@ -6051,9 +6137,11 @@ async def _attempt_local_pdf(browser, base_dir, checkpoint, post_info,
             converted = convert_pdf_to_pdfa(pdf_path, paths["pdfa_dir"])
             if converted is not None \
                     and _pdf_file_present(Path(converted)):
-                record_artifact(checkpoint, identity, "pdfa",
-                                _sha256_file(converted), fingerprint,
-                                _utc_now_iso())
+                record_artifact(
+                    checkpoint, identity, "pdfa",
+                    _sha256_file(converted), fingerprint,
+                    _utc_now_iso(),
+                    validation=validate_pdfa_level(converted))
                 return True
             return False
 
@@ -6074,9 +6162,10 @@ async def _attempt_local_pdf(browser, base_dir, checkpoint, post_info,
         converted = convert_pdf_to_pdfa(pdf_path, paths["pdfa_dir"])
         if converted is not None \
                 and _pdf_file_present(Path(converted)):
-            record_artifact(checkpoint, identity, "pdfa",
-                            _sha256_file(converted), fingerprint,
-                            _utc_now_iso())
+            record_artifact(
+                checkpoint, identity, "pdfa",
+                _sha256_file(converted), fingerprint, _utc_now_iso(),
+                validation=validate_pdfa_level(converted))
             return True
         return False
     finally:
@@ -7076,6 +7165,21 @@ async def run(args):
                 )
 
                 stats.record_result(result, enabled_formats)
+                if "pdfa" in enabled_formats:
+                    pdfa_outcome = result.get("pdfa") \
+                        if isinstance(result, dict) else (
+                            "reused" if result else "failed")
+                    if pdfa_outcome in ("created", "reused"):
+                        _artifacts = checkpoint.get("artifacts")
+                        _per_post = _artifacts.get(
+                            post_identity_key(post_info)) \
+                            if isinstance(_artifacts, dict) else None
+                        _entry = _per_post.get("pdfa") \
+                            if isinstance(_per_post, dict) else None
+                        _level = _entry.get("validation") \
+                            if isinstance(_entry, dict) else None
+                        # No entry / no key (legacy): unverified.
+                        stats.note_pdfa_validation(_level)
                 if _post_fully_archived(result):
                     success_count += 1
                     stats.fully_archived += 1
