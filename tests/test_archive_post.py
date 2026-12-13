@@ -142,22 +142,25 @@ def test_epub_only_no_md_file_and_no_duplicate_on_rerun(tmp_path, monkeypatch):
 
     assert list(tmp_path.rglob("*.md")) == []
     assert cp["md_done"] == []
-    assert len(cp["epub_data"]) == 1
-    ref = cp["epub_data"][0]
-    assert set(ref) == {"id", "url", "title", "date"}
-    assert ref["url"] == URL
-    assert ref["title"] == "T"
-    assert ref["date"] == "2020-01-01 10:00"
-    loaded = lj_archiver.load_epub_entry(tmp_path, ref)
+    assert cp["epub_data"] == []  # DB is authoritative, no checkpoint ref
+    with lj_archiver.YearEpubStore(tmp_path, 2020) as store:
+        loaded = store.get_post(URL)
+    assert loaded is not None
+    assert loaded["title"] == "T"
+    assert loaded["date"] == "2020-01-01 10:00"
     assert "hello" in loaded["html"]
     assert loaded["images"] == []
 
-    # Second run with the same args must not duplicate epub_data.
-    assert _fully(run_archive(FakeContext(), cp, tmp_path, md=False, epub=True))
+    # Second run with the same args: preflight-complete, no page,
+    # no duplicate DB entry.
+    ctx2 = FakeContext()
+    assert _fully(run_archive(ctx2, cp, tmp_path, md=False, epub=True))
+    assert ctx2.pages == []
 
     assert list(tmp_path.rglob("*.md")) == []
     assert cp["md_done"] == []
-    assert len(cp["epub_data"]) == 1
+    with lj_archiver.YearEpubStore(tmp_path, 2020, create=False) as store:
+        assert len(store.list_posts()) == 1
     assert cp["checked"] == [URL]
 
 
@@ -227,10 +230,11 @@ def test_read_only_all_files_present_returns_true(tmp_path, monkeypatch):
     cp["pdfa_done"] = [URL]
     cp["md_done"] = [URL]
     cp["warc_done"] = [URL]
-    cp["epub_data"] = [{
-        "url": URL, "title": "T", "date": "2020-01-01 10:00",
-        "html": "<p>x</p>", "images": [],
-    }]
+    with lj_archiver.YearEpubStore(tmp_path, 2020) as store:
+        store.upsert_post({
+            "url": URL, "title": "T", "date": "2020-01-01 10:00",
+            "html": "<p>x</p>",
+        }, [])
     ctx = FakeContext()
     assert _fully(run_archive(
         ctx, cp, tmp_path, pdf=True, md=True, epub=True, warc=True,
@@ -459,13 +463,15 @@ def test_epub_only_does_not_create_md_dir(tmp_path, monkeypatch):
 
     assert not (tmp_path / "md").exists()
     assert list(tmp_path.rglob("*.md")) == []
-    assert len(cp["epub_data"]) == 1
-    loaded = lj_archiver.load_epub_entry(
-        tmp_path, cp["epub_data"][0]
-    )
-    assert loaded["images"]  # base64 collected for EPUB
-    # src rewritten to ./images/<name> in the collected html
+    assert cp["epub_data"] == []
+    with lj_archiver.YearEpubStore(tmp_path, 2020) as store:
+        loaded = store.get_post(URL)
+    assert loaded is not None
+    assert len(loaded["images"]) == 1  # binary media stored for EPUB
+    assert loaded["images"][0]["status"] == "downloaded"
+    # src rewritten to the content-addressed media name in stored html
     assert "./images/" in loaded["html"]
+    assert "2020-01-01-1.jpg" not in loaded["html"]
 
 
 def test_no_pdf_dir_when_pdf_and_pdfa_disabled(tmp_path, monkeypatch):
@@ -488,11 +494,11 @@ def test_no_warc_dir_when_warc_disabled(tmp_path, monkeypatch):
 
 def _cp_with_epub_entry(tmp_path):
     cp = lj_archiver._empty_checkpoint()
-    ref = lj_archiver.write_epub_entry(tmp_path, {
-        "url": URL, "title": "T", "date": "2020-01-01 10:00",
-        "html": "<p>x</p>", "images": [],
-    })
-    lj_archiver._epub_note_ref(cp, ref)
+    with lj_archiver.YearEpubStore(tmp_path, 2020) as store:
+        store.upsert_post({
+            "url": URL, "title": "T", "date": "2020-01-01 10:00",
+            "html": "<p>x</p>",
+        }, [])
     return cp
 
 

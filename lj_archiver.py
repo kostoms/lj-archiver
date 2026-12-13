@@ -45,8 +45,10 @@ import html
 from html import unescape as html_unescape
 import json
 import logging
+import mimetypes
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import time
@@ -692,6 +694,433 @@ def create_epub(posts_data: list[dict], username: str, output_path: Path) -> boo
     except Exception as e:
         logger.error(f"Failed to create EPUB: {e}", exc_info=True)
         return False
+
+# -------------------- Yearly EPUB SQLite Store --------------------
+# Layout (assignment §7), per calendar year of post publication:
+#   epub/<year>/epub-data/index.sqlite3      posts + image metadata
+#   epub/<year>/epub-data/images/<sha256>.<ext>  binary media, SHA-256 deduped
+#   epub/<year>/<UserName>.<year>.epub       built book (Task 8)
+EPUB_YEAR_DIRNAME = "epub"
+EPUB_DB_FILENAME = "index.sqlite3"
+EPUB_SCHEMA_VERSION = "1"
+
+_YEAR_SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS posts (
+    id TEXT PRIMARY KEY,
+    url TEXT,
+    year INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    date TEXT NOT NULL,
+    html TEXT NOT NULL,
+    content_sha256 TEXT NOT NULL,
+    captured_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_posts_url
+    ON posts(url) WHERE url IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_posts_year_date ON posts(year, date);
+CREATE TABLE IF NOT EXISTS images (
+    sha256 TEXT PRIMARY KEY,
+    relative_path TEXT NOT NULL,
+    mime_type TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS post_images (
+    post_id TEXT NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+    ordinal INTEGER NOT NULL,
+    source_url TEXT NOT NULL,
+    image_sha256 TEXT REFERENCES images(sha256),
+    status TEXT NOT NULL,
+    attempt_count INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    PRIMARY KEY (post_id, ordinal)
+);
+"""
+
+
+def epub_year_dir(base_dir, year) -> Path:
+    return Path(base_dir) / EPUB_YEAR_DIRNAME / str(int(year))
+
+
+def epub_db_path(base_dir, year) -> Path:
+    return epub_year_dir(base_dir, year) / "epub-data" / EPUB_DB_FILENAME
+
+
+def epub_media_dir(base_dir, year) -> Path:
+    return epub_year_dir(base_dir, year) / "epub-data" / "images"
+
+
+def epub_book_path(base_dir, username, year) -> Path:
+    safe_user = sanitize_filename(str(username))
+    return epub_year_dir(base_dir, year) / f"{safe_user}.{int(year)}.epub"
+
+
+def _image_ext(local_name: str, mime_type: str) -> str:
+    suffix = Path(str(local_name or "")).suffix.lower()
+    if re.fullmatch(r"\.[a-z0-9]{1,5}", suffix):
+        return suffix
+    guessed = mimetypes.guess_extension(mime_type or "")
+    if guessed and re.fullmatch(r"\.[a-z0-9]{1,5}", guessed):
+        return guessed
+    return ".bin"
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(
+        f"{path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex}")
+    try:
+        with open(tmp_path, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise
+
+
+class YearEpubStore:
+    """Per-year SQLite EPUB source store (stdlib sqlite3 only).
+
+    create=True: opens/creates the DB (schema v1) under
+    epub/<year>/epub-data/. create=False: opens an existing DB
+    read-only (URI mode=ro); a missing DB yields a missing-state
+    store whose reads return empty/False and which creates nothing
+    (used by preflight and read-only mode).
+    """
+
+    def __init__(self, base_dir, year, *, create=True):
+        self.base_dir = Path(base_dir)
+        self.year = int(year)
+        self.db_path = epub_db_path(base_dir, year)
+        self.media_dir = epub_media_dir(base_dir, year)
+        self._conn = None
+        self.missing = False
+        if create:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            self._conn = sqlite3.connect(str(self.db_path))
+            self._conn.row_factory = sqlite3.Row
+            self._conn.execute("PRAGMA foreign_keys=ON")
+            # Default (DELETE) journal mode: read-only opens must
+            # create no -wal/-shm sidecar files.
+            self._conn.executescript(_YEAR_SCHEMA)
+            self._conn.execute(
+                "INSERT OR IGNORE INTO meta(key, value) VALUES"
+                " ('schema_version', ?)",
+                (EPUB_SCHEMA_VERSION,),
+            )
+            self._conn.commit()
+        elif self.db_path.exists():
+            uri = f"file:{self.db_path.as_posix()}?mode=ro"
+            self._conn = sqlite3.connect(uri, uri=True)
+            self._conn.row_factory = sqlite3.Row
+            self._conn.execute("PRAGMA foreign_keys=ON")
+        else:
+            self.missing = True
+
+    def close(self):
+        if self._conn is not None:
+            self._conn.close()
+            self._conn = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+    # -- media ------------------------------------------------------
+    def store_image_bytes(self, data: bytes, local_name: str = "",
+                          source_url: str = "") -> dict:
+        """Store binary image bytes deduplicated by SHA-256.
+
+        Returns {"sha256", "relative_path", "mime_type", "size_bytes"}.
+        The file is written atomically; an existing file with the
+        same hash is verified by size and left untouched.
+        """
+        sha = hashlib.sha256(data).hexdigest()
+        basis = local_name or source_url
+        mime = mimetypes.guess_type(basis)[0] or "application/octet-stream"
+        ext = _image_ext(basis, mime)
+        relative_path = f"images/{sha}{ext}"
+        target = self.media_dir / f"{sha}{ext}"
+        if not (target.exists()
+                and target.stat().st_size == len(data)):
+            _atomic_write_bytes(target, data)
+        return {"sha256": sha, "relative_path": relative_path,
+                "mime_type": mime, "size_bytes": len(data)}
+
+    # -- posts ------------------------------------------------------
+    def upsert_post(self, entry: dict, image_records) -> str:
+        """Insert/replace one post and its image rows; return post id.
+
+        entry: {"url", "title", "date" (YYYY-MM-DD HH:MM), "html"}
+        plus optional "id". image_records follow Task 5's shape
+        ({"ordinal", "source_url", "local_name", "status", "data",
+        "error", "attempts"}); downloaded records have their media
+        stored (atomically, before the DB transaction) and their
+        html src rewritten ./images/<local> -> ./images/<sha><ext>.
+        """
+        url = entry.get("url") or ""
+        title = entry.get("title") or ""
+        date = entry.get("date") or ""
+        html_text = entry.get("html") or ""
+        post_id = entry.get("id") or epub_entry_id(url, title, date)
+        try:
+            year = int(str(date)[:4])
+        except (TypeError, ValueError):
+            year = self.year
+
+        # Media first: binary files are durable before any DB row
+        # references them; one shared implementation for dedup.
+        per_record = []
+        for rec in image_records or []:
+            row = {
+                "ordinal": int(rec.get("ordinal") or 0),
+                "source_url": rec.get("source_url") or "",
+                "status": rec.get("status") or "unavailable",
+                "error": rec.get("error") or "",
+                "attempts": int(rec.get("attempts") or 0),
+                "sha256": None, "relative_path": None,
+                "mime_type": None, "size_bytes": None,
+                "local_name": rec.get("local_name") or "",
+            }
+            if row["status"] == "downloaded" and rec.get("data") is not None:
+                info = self.store_image_bytes(
+                    rec["data"], row["local_name"], row["source_url"])
+                row.update(info)
+                row["sha256"] = info["sha256"]
+            per_record.append(row)
+
+        # Rewrite downloaded srcs to content-addressed media names.
+        for row in per_record:
+            if row["sha256"] and row["local_name"] and row["relative_path"]:
+                stored_name = row["relative_path"].split("/", 1)[-1]
+                html_text = html_text.replace(
+                    f"./images/{row['local_name']}",
+                    f"./images/{stored_name}",
+                )
+
+        content_sha = hashlib.sha256(html_text.encode("utf-8")).hexdigest()
+        conn = self._conn
+        with conn:  # transaction
+            conn.execute(
+                """
+                INSERT INTO posts(id, url, year, title, date, html,
+                                  content_sha256, captured_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    url=excluded.url, year=excluded.year,
+                    title=excluded.title, date=excluded.date,
+                    html=excluded.html,
+                    content_sha256=excluded.content_sha256,
+                    captured_at=excluded.captured_at
+                """,
+                (post_id, url or None, year, title, date, html_text,
+                 content_sha, _utc_now_iso()),
+            )
+            conn.execute(
+                "DELETE FROM post_images WHERE post_id = ?", (post_id,))
+            for row in per_record:
+                if row["sha256"]:
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO images
+                            (sha256, relative_path, mime_type, size_bytes)
+                        VALUES (?, ?, ?, ?)
+                        """,
+                        (row["sha256"], row["relative_path"],
+                         row["mime_type"], row["size_bytes"]),
+                    )
+                conn.execute(
+                    """
+                    INSERT INTO post_images
+                        (post_id, ordinal, source_url, image_sha256,
+                         status, attempt_count, last_error)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (post_id, row["ordinal"], row["source_url"],
+                     row["sha256"], row["status"], row["attempts"],
+                     row["error"] or None),
+                )
+        return post_id
+
+    def get_post(self, post_id_or_url) -> dict | None:
+        if self._conn is None:
+            return None
+        row = self._conn.execute(
+            "SELECT * FROM posts WHERE id = ?", (post_id_or_url,)
+        ).fetchone()
+        if row is None and post_id_or_url:
+            row = self._conn.execute(
+                "SELECT * FROM posts WHERE url = ?", (post_id_or_url,)
+            ).fetchone()
+        if row is None:
+            return None
+        post = dict(row)
+        images = self._conn.execute(
+            """
+            SELECT pi.ordinal, pi.source_url, pi.image_sha256,
+                   pi.status, pi.attempt_count, pi.last_error,
+                   im.relative_path, im.mime_type
+            FROM post_images pi
+            LEFT JOIN images im ON im.sha256 = pi.image_sha256
+            WHERE pi.post_id = ?
+            ORDER BY pi.ordinal
+            """,
+            (post["id"],),
+        ).fetchall()
+        post["images"] = [dict(r) for r in images]
+        return post
+
+    def verify_post(self, post_id) -> tuple[bool, str]:
+        """(ok, reason): row valid, html hash matches, downloaded
+        media present with matching SHA-256. Failed image rows do
+        not invalidate the entry (reported via counters)."""
+        if self._conn is None:
+            return False, "database missing"
+        try:
+            post = self.get_post(post_id)
+        except sqlite3.Error as e:
+            return False, f"database error: {e}"
+        if post is None:
+            return False, "post missing"
+        if not (post.get("title") or "").strip():
+            return False, "empty title"
+        if len(str(post.get("date") or "")) < 4:
+            return False, "invalid date"
+        digest = hashlib.sha256(
+            (post.get("html") or "").encode("utf-8")).hexdigest()
+        if digest != post.get("content_sha256"):
+            return False, "content hash mismatch"
+        for img in post["images"]:
+            if img["status"] != "downloaded":
+                continue
+            sha = img.get("image_sha256")
+            rel = img.get("relative_path")
+            if not sha or not rel:
+                return False, f"image ordinal {img['ordinal']} has no media"
+            media_path = self.media_dir / Path(rel).name
+            try:
+                data = media_path.read_bytes()
+            except OSError:
+                return False, f"image file missing: {rel}"
+            if hashlib.sha256(data).hexdigest() != sha:
+                return False, f"image hash mismatch: {rel}"
+        return True, "ok"
+
+    def list_posts(self) -> list[dict]:
+        if self._conn is None:
+            return []
+        rows = self._conn.execute(
+            "SELECT id, url, year, title, date FROM posts"
+            " ORDER BY date, title"
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def pending_image_retries(self, post_id) -> list[dict]:
+        if self._conn is None:
+            return []
+        rows = self._conn.execute(
+            """
+            SELECT ordinal, source_url, status, attempt_count, last_error
+            FROM post_images
+            WHERE post_id = ? AND status = 'retryable_failed'
+            ORDER BY ordinal
+            """,
+            (post_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def record_image_result(self, post_id, ordinal, sha256_or_None,
+                            status, error, attempts, mime_type=None,
+                            size_bytes=None, relative_path=None):
+        """Flip one post_images row after a verified local retry store."""
+        if self._conn is None:
+            return
+        with self._conn:
+            if sha256_or_None and relative_path:
+                self._conn.execute(
+                    """
+                    INSERT OR IGNORE INTO images
+                        (sha256, relative_path, mime_type, size_bytes)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (sha256_or_None, relative_path,
+                     mime_type or "application/octet-stream",
+                     size_bytes or 0),
+                )
+            self._conn.execute(
+                """
+                UPDATE post_images
+                SET image_sha256 = ?, status = ?, attempt_count = ?,
+                    last_error = ?
+                WHERE post_id = ? AND ordinal = ?
+                """,
+                (sha256_or_None, status, attempts,
+                 error or None, post_id, ordinal),
+            )
+
+    def image_counters(self, post_id=None) -> dict:
+        counters = {"downloaded": 0, "unavailable": 0,
+                    "retryable_failed": 0}
+        if self._conn is None:
+            return counters
+        if post_id:
+            rows = self._conn.execute(
+                "SELECT status, COUNT(*) c FROM post_images"
+                " WHERE post_id = ? GROUP BY status", (post_id,),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT status, COUNT(*) c FROM post_images"
+                " GROUP BY status"
+            ).fetchall()
+        for r in rows:
+            if r["status"] in counters:
+                counters[r["status"]] = int(r["c"])
+        return counters
+
+    def stats(self) -> dict:
+        return self.image_counters()
+
+
+def epub_entry_complete(base_dir, post_info) -> bool:
+    """Preflight EPUB clause: valid yearly-DB entry for this post.
+
+    Opens the year store read-only; a missing DB/entry or failed
+    verification means incomplete. Failed/retryable image rows do
+    not invalidate the entry (they are retried locally later).
+    """
+    date_str = str(post_info.get("date") or "")
+    try:
+        year = int(date_str[:4])
+    except (TypeError, ValueError):
+        return False
+    post_id = epub_entry_id(
+        str(post_info.get("url") or ""),
+        str(post_info.get("title") or ""),
+        f"{date_str} {post_info.get('time') or '00:00'}",
+    )
+    try:
+        store = YearEpubStore(base_dir, year, create=False)
+    except sqlite3.Error:
+        return False
+    try:
+        ok, _reason = store.verify_post(post_id)
+        return ok
+    finally:
+        store.close()
+
+
 
 # -------------------- Checkpoint --------------------
 def epub_entry_id(url: str, title: str = "", date: str = "") -> str:
@@ -1580,8 +2009,7 @@ def assess_post_outputs(base_dir, post_info, checkpoint, *, pdf, md, epub,
                      and (paths["legacy_md_dir"] / "images").is_dir())
         result["md"] = bool(new_ok or legacy_ok)
     if epub:
-        result["epub"] = _legacy_epub_entry_complete(
-            base_dir, checkpoint, url, title, paths["epub_date"])
+        result["epub"] = epub_entry_complete(base_dir, post_info)
     if warc:
         result["warc"] = (_file_present(paths["warc_path"])
                           or _file_present(paths["legacy_warc_path"]))
@@ -1688,6 +2116,7 @@ async def archive_post(
     paths = _post_paths(base_dir, post_info, checkpoint)
     filename_base = paths["filename_base"]
     legacy_base = paths["legacy_base"]
+    year = paths["year"]
     epub_date = paths["epub_date"]
     pdf_dir = paths["pdf_dir"]
     pdfa_dir = paths["pdfa_dir"]
@@ -1877,25 +2306,17 @@ async def archive_post(
                     created_this_run.add("md")
 
                 if need_epub:
-                    # Interim (Task 6 replaces this with the yearly
-                    # SQLite store): legacy (name, base64) pairs.
-                    epub_images = [
-                        (r["local_name"],
-                         base64.b64encode(r["data"]).decode("utf-8"))
-                        for r in image_records
-                        if r["status"] == "downloaded" and r["data"] is not None
-                    ]
                     epub_entry = {
                         "url": url,
                         "title": stored_title,
                         "date": epub_date,
                         "html": str(entry_div),
-                        "images": epub_images
                     }
-                    # Content goes to epub-data/<id>.json immediately;
-                    # only the small ref joins the checkpoint.
-                    ref = write_epub_entry(base_dir, epub_entry)
-                    _epub_note_ref(checkpoint, ref)
+                    # Content goes to the yearly SQLite store
+                    # immediately (binary media deduplicated by
+                    # SHA-256); the checkpoint keeps no per-post ref.
+                    with YearEpubStore(base_dir, int(year)) as store:
+                        store.upsert_post(epub_entry, image_records)
                     created_this_run.add("epub")
 
             except Exception as e:
