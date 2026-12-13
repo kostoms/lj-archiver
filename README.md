@@ -5,7 +5,9 @@
 
 A comprehensive tool for archiving LiveJournal posts **with comments** into multiple formats: PDF, Markdown, EPUB, and WARC. Designed for reliability with resumable operation, comprehensive logging, progress visualization, and rate limiting to respect server resources.
 
-> **⚠️ Speed is NOT a goal.** This tool deliberately works slowly and politely: requests are sequential and rate-limited so as not to overload LiveJournal's servers. Archiving a large year range may take **days** of wall-clock time — plan accordingly (overnight runs, cron, resuming from checkpoints). In a hurry, you can run several processes in parallel, but **each process must use its own output directory and its own disjoint year range** (each directory keeps its own `checkpoint.json`); never point two processes at the same output directory.
+> **⚠️ Speed is NOT a goal.** This tool deliberately works slowly and politely: requests are sequential and rate-limited so as not to overload LiveJournal's servers. Archiving a large year range may take **days** of wall-clock time — plan accordingly (overnight runs, cron, resuming from checkpoints).
+>
+> Several processes **may run in parallel into the same archive directory** safely: per-post claims prevent duplicate downloads and checkpoint saves are locked and merged, so no updates are lost (see "Running Several Processes in Parallel" below).
 
 ## Features
 
@@ -144,7 +146,10 @@ archive/
 ├── logs/
 │   ├── archiver_20250104_143022.log
 │   └── errors.log
-└── checkpoint.json
+├── .claims/            # only during parallel runs (see below)
+│   └── <hash>.claim
+├── checkpoint.json
+└── checkpoint.json.lock
 ```
 
 - **pdf/**: PDF files organized by year
@@ -155,6 +160,8 @@ archive/
 - **logs/**: Detailed operation logs and error tracking
 - **epub/**: Per-year EPUB storage and books (only with `--epub`): `epub/<year>/epub-data/index.sqlite3` holds post HTML/metadata per calendar year, `epub/<year>/epub-data/images/` holds binary images deduplicated by SHA-256 (identical images are stored once), and `epub/<year>/<username>.<year>.epub` is that year's book, built atomically from the local DB. There is no single all-years book and no per-post JSON files; `checkpoint.json` no longer stores EPUB content
 - **checkpoint.json**: Resume state (automatically managed, schema v2: month ledger, done-lists, per-format failure ledger, artifact manifest); records the owner username — the program exits with an error if `--username` does not match it (use a separate output directory per journal)
+- **.claims/**: Per-post (and per-month) process claim files for parallel runs into this directory (see "Running Several Processes in Parallel" below); normally empty between runs and never created in read-only mode
+- **checkpoint.json.lock**: Lock file serialising checkpoint saves between parallel processes (saves are merged under it); it may remain after a run, which is harmless
 
 ## Command Line Options
 
@@ -494,6 +501,17 @@ connection pooling were considered and rejected on purpose.
    no identity-unification migration will be built. Delete the old
    data (`checkpoint.json`, `epub/` databases) and re-download; there
    are currently no other users to migrate for.
+
+### Running Several Processes in Parallel
+
+Several processes may archive into **one archive directory** at the same time — with any year ranges, even overlapping ones. All processes must still use the same username: the owner guard in `checkpoint.json` still applies.
+
+- Before a process downloads a post (or fetches a due month), it creates `.claims/<hash>.claim` containing its pid and refreshes the file's heartbeat every 20 seconds. Another process that finds a live claim skips that post instead of downloading it again; the run summary reports `Skipped (claimed by another process): N`, and this does not fail the run.
+- If the owning process has died (its pid no longer exists) or its heartbeat has stopped for over 180 seconds, the claim is taken over automatically. No manual cleanup is normally needed: stale claim files left by a crash are reclaimed on later runs.
+- Claims are separate files rather than entries inside `checkpoint.json` because creating them is atomic and race-free. The checkpoint itself is rewritten as a whole file, so saves are serialised with `checkpoint.json.lock`: under the lock the on-disk state is re-read and merged, so updates from parallel processes are not lost.
+- Claims assume a local filesystem on a single machine — pid liveness is machine-local. Do not share one archive directory over NFS (or similar) between machines.
+- Read-only mode (`--read-only`) creates no claims and no lock files.
+- The yearly EPUB databases use SQLite `busy_timeout` and WAL; `index.sqlite3-wal` / `index.sqlite3-shm` sidecar files next to `index.sqlite3` during parallel runs are normal.
 
 ### Corrupted Checkpoint
 

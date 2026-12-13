@@ -17,6 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Markdown/EPUB content safety: `.md` files get YAML front matter (`title`, `date`, `time`, `url`, `post_id`, `tags`, `security`, `comment_count`, omitted when empty, JSON-quoted values); EPUB chapter HTML is sanitized (scripts, `iframe`/`form`/etc., `on*` handlers, `srcdoc`, `javascript:` URLs stripped) while the original HTML stays unchanged in the yearly database
 - Atomic validated artifacts and manifest: generated files are written to a temp file, validated, then `os.replace`d (previous valid file preserved on failure) and recorded in the checkpoint artifact manifest (`sha256`, `source_fingerprint`, `generated_at`, `valid`; a hash mismatch is treated as missing). PDF output is structurally validated; PDF/A uses a full Ghostscript config with `LJ_GS_TIMEOUT` (default 300 s) and veraPDF validation when available (without veraPDF only structural validation — full compliance is not guaranteed); WARC files are a valid WARC 1.0 container with block/payload digests holding an HTML snapshot, not a replayable full network capture. Image downloads validate content signatures against the declared MIME type and reject HTML payloads
 - Headless rule: `--no-headless` combined with PDF or PDF/A enabled is rejected with exit code 1 before browser launch (Playwright `page.pdf()` requires headless)
+- Multi-process archiving into one archive directory: any number of processes (any, even overlapping, year ranges; same username — the owner guard still applies) may now run concurrently against a single archive directory instead of requiring a separate output directory per process
+- Checkpoint saves are lock-protected and merged (`checkpoint.json.lock`): under an exclusive file lock the on-disk checkpoint is re-read and merged with the saving process's state, so parallel updates are not lost when `checkpoint.json` is rewritten as a whole
+- Per-post and per-month process claims in `.claims/<hash>.claim` (pid + 20 s heartbeat, taken over when the owner pid is gone or the heartbeat is older than 180 s): a process that finds a live claim skips that post/month (`Skipped (claimed by another process): N` in the summary, without failing the run), so parallel processes no longer download the same post twice; stale claims left by a crash are reclaimed automatically, and read-only mode creates no claims or lock files
+- Yearly EPUB SQLite stores now use `busy_timeout` (30 s) and WAL, so concurrent writers wait instead of failing with "database is locked"; `-wal`/`-shm` sidecar files next to `index.sqlite3` during parallel runs are normal. EPUB build temp files are unique per process
 
 ### Changed
 - `urllib3` lower bound widened to `>=2.0.0,<3.0.0` (was `>=2.8.0`): urllib3 2.8 requires Python >= 3.10, which made `requirements.txt` unsatisfiable on Python 3.9. Verified on CPython 3.9.25 (resolver picks urllib3 2.6.3): full test suite passes; the two real-Chromium tests skip in that environment (bundled browser driver mismatch)
@@ -31,9 +35,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   download speed is explicitly not a goal
 - Docs: README banner (EN/RU) now states prominently at the top that
   speed is not a goal and archiving a large year range may take days;
-  parallel speedup is possible only as several processes with separate
-  output directories and disjoint year ranges (never two processes on
-  the same output directory — checkpoint races)
+  several processes may run in parallel into the same archive directory
+  (per-post claims, locked merged checkpoint saves — see Added above)
 - Hygiene: `lj_archiver.py` is pyflakes-clean (unused locals `url`/`title`/`success_count` removed, no behavior change); `pyflakes` added to `requirements-dev.txt`
 - Added `requirements.lock.txt`: universal uv lock targeting the Python 3.9 floor (urllib3 2.6.3 on <3.10, 2.8.0 on >=3.10) for reproducible installs; `requirements.txt` remains the minimum-version source of truth
 
