@@ -21,6 +21,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - `urllib3` lower bound widened to `>=2.0.0,<3.0.0` (was `>=2.8.0`): urllib3 2.8 requires Python >= 3.10, which made `requirements.txt` unsatisfiable on Python 3.9. Verified on CPython 3.9.25 (resolver picks urllib3 2.6.3): full test suite passes; the two real-Chromium tests skip in that environment (bundled browser driver mismatch)
 - Docs accuracy: README network wording now states the tool connects to LiveJournal for pages/login/calendar and to image hosts for post images (with SSRF protections); permanent-failure wording notes normal runs skip permanently-gone posts as `Permanent gaps`; cron examples create `logs/` first (`mkdir -p logs`) so the shell redirection works on first run; removed the stale "without a public remote" clause
+- Docs (#11): backward compatibility for pre-`877ce26` legacy URL-less
+  EPUB entries is not supported (no identity-unification migration
+  will be built); README recommends deleting the old archive data
+  (`checkpoint.json`, `epub/` databases) and re-downloading
+- Docs (#12): sequential image downloads are deliberate (one at a
+  time, fresh connection per request, server politeness); bounded
+  concurrency/connection pooling were considered and rejected, and
+  download speed is explicitly not a goal
 - Hygiene: `lj_archiver.py` is pyflakes-clean (unused locals `url`/`title`/`success_count` removed, no behavior change); `pyflakes` added to `requirements-dev.txt`
 - Added `requirements.lock.txt`: universal uv lock targeting the Python 3.9 floor (urllib3 2.6.3 on <3.10, 2.8.0 on >=3.10) for reproducible installs; `requirements.txt` remains the minimum-version source of truth
 

@@ -471,6 +471,11 @@ The checkpoint identity is the username only (schema v2 month ledger). The year 
 
 Images are retried within a run for temporary failures (connection errors, timeouts, HTTP 408/425/429/5xx, honoring `Retry-After`); other HTTP errors (e.g. 404/410) are not retried repeatedly in the same run. A temporarily failed image is recorded in the year's yearly database (the image ledger is maintained there even for Markdown-only runs, which write their image records to the same yearly DB) and retried automatically — locally, without revisiting the post — on the next run. For PDF/PDF-A/WARC-only runs (no EPUB/Markdown, hence no yearly DB), a changed capture whose regeneration partially fails is instead held as a checkpoint pending revision (`pending_revisions` in `checkpoint.json`) and completed locally by `--retry-failed-only`. The post is still archived in the meantime (the failed image keeps its original reference and is counted separately in the summary statistics as unavailable/retryable). Permanent failures are never silently shown as downloaded. To force Markdown regeneration, delete the post's `.md` file (and its companion `images/` directory) as before.
 
+Image downloads are deliberately sequential — one at a time, with a
+fresh connection per request. Speed is explicitly not a goal: this
+avoids overloading LiveJournal's servers; bounded concurrency and
+connection pooling were considered and rejected on purpose.
+
 ### Known Trade-offs
 
 1. If one month fails to load after all retry attempts (3 attempts; 5s and 10s waits by default), the failure is recorded in the month ledger and collection continues with the remaining months; previously collected months and posts are kept, and the checkpoint is saved after every month. The failed month has no `last_success`, so it is retried on the next run. A month that was never successfully fetched is never treated as known-empty.
@@ -480,6 +485,13 @@ Images are retried within a run for temporary failures (connection errors, timeo
 5. During month discovery `checkpoint.json` is saved after every month, but during the post loop it is saved periodically (every 10 posts) and once more at the end, instead of after every post. If the program is interrupted between two post-loop saves, up to 9 already-processed posts are not recorded and will be redone on the next run; EPUB sources are written to the yearly SQLite databases immediately and are not lost.
 6. Legacy EPUB data (root `epub-data/<id>.json` files and/or inline checkpoint entries from older versions) is migrated automatically on the first normal (non-read-only) run into the per-year SQLite stores; the legacy files and any old all-years `<username>_lj_archive.epub` book are left in place untouched but are no longer regenerated. Migration is idempotent and safe to repeat after interruption; missing/corrupt legacy entries are reported and remain recoverable online. Downgrade compatibility is not provided: an older version reading a migrated checkpoint would not find the EPUB content in it — keep a backup if you need to roll back.
 7. Existing archives are migrated to the ID-suffixed filenames automatically on the next normal run: files are renamed in place (including Markdown `images/` folders, with links inside the `.md` files fixed), nothing is re-downloaded if the checkpoint already marks posts done. If two posts collided under the old naming, one file was already overwritten in the past and cannot be recovered by renaming — after migration, delete a suspect file (and for Markdown its `images/` folder) and re-run; it will be regenerated because a format counts as done only when its file exists.
+8. Compatibility cutoff (`877ce26`): archives from earlier versions are
+   not supported for legacy URL-less EPUB entries (pre-SQLite JSON-era,
+   keyed by title|date in the yearly DB). If such a post's title/date
+   changes, a duplicate row can appear and leak into the yearly EPUB;
+   no identity-unification migration will be built. Delete the old
+   data (`checkpoint.json`, `epub/` databases) and re-download; there
+   are currently no other users to migrate for.
 
 ### Corrupted Checkpoint
 
