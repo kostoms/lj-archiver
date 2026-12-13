@@ -111,6 +111,7 @@ def test_extract_post_meta_tags_dedup_order_and_security():
     assert lj_archiver.extract_post_meta(soup) == {
         "tags": ["alpha", "beta", "gamma", "delta"],
         "security": "friends-only",
+        "title": "",
     }
 
 
@@ -131,9 +132,9 @@ def test_extract_post_meta_security_title_preferred_over_text():
 def test_extract_post_meta_absent_markers_no_crash():
     soup = BeautifulSoup(_entry_html("hello"), "html.parser")
     assert lj_archiver.extract_post_meta(soup) == {
-        "tags": [], "security": ""}
+        "tags": [], "security": "", "title": ""}
     assert lj_archiver.extract_post_meta(None) == {
-        "tags": [], "security": ""}
+        "tags": [], "security": "", "title": ""}
 
 
 def test_fingerprint_differs_when_tag_added_or_security_changes():

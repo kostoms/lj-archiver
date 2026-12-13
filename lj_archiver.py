@@ -821,7 +821,8 @@ async def _fetch_image(src: str) -> dict:
 
 async def embed_images_and_save(soup: BeautifulSoup, md_post_dir: Path,
                               date_str: str, write_files: bool = True,
-                              post_url: str = "") -> tuple[int, list[dict]]:
+                              post_url: str = "",
+                              comments_soup=None) -> tuple[int, list[dict]]:
     """Download images for a post and rewrite img srcs locally.
 
     Source candidate per <img> (see _image_candidate_url): srcset
@@ -844,6 +845,12 @@ async def embed_images_and_save(soup: BeautifulSoup, md_post_dir: Path,
     EPUB store and retried on later runs (assignment §9); a post
     with a permanently unavailable image is still archived (the
     image gap is reported in statistics, not hidden).
+
+    ``comments_soup`` (H3): an optional parsed comments fragment
+    processed through the same pipeline after ``soup``; ordinals
+    continue across both (entry imgs first, then comment imgs, in
+    stored combined-html order) and its tags are rewritten in
+    place like the entry's. The return shape is unchanged.
     """
     images_dir = md_post_dir / "images"
     if write_files:
@@ -852,7 +859,16 @@ async def embed_images_and_save(soup: BeautifulSoup, md_post_dir: Path,
     downloaded = 0
     records: list[dict] = []
 
-    for idx, img_tag, src in _image_candidates(soup, post_url):
+    candidates = _image_candidates(soup, post_url)
+    if comments_soup is not None:
+        try:
+            offset = len(soup.find_all("img")) if soup is not None else 0
+        except Exception:
+            offset = 0
+        candidates += _image_candidates(
+            comments_soup, post_url, start=offset + 1)
+
+    for idx, img_tag, src in candidates:
         ext = Path(urlparse(src).path).suffix or ".jpg"
         local_name = f"{date_str}-{idx}{ext}"
         record = {
@@ -1297,14 +1313,15 @@ def _image_candidate_url(img_tag, post_url=""):
     return None
 
 
-def _image_candidates(container, post_url=""):
+def _image_candidates(container, post_url="", start=1):
     """Ordered (ordinal, img_tag, url) embed candidates in container.
 
     Shared by embed_images_and_save and the content-refresh
     fingerprint probe so both pick exactly the same source per
     <img> (see _image_candidate_url). Ordinal is the 1-based index
     among ALL <img> tags (the embed local-name rule); only
-    http/https URLs are candidates.
+    http/https URLs are candidates. ``start`` offsets ordinals so
+    a following fragment (comments) continues the combined order.
     """
     candidates = []
     if container is None:
@@ -1313,7 +1330,7 @@ def _image_candidates(container, post_url=""):
         img_tags = container.find_all("img")
     except Exception:
         return candidates
-    for idx, img_tag in enumerate(img_tags, start=1):
+    for idx, img_tag in enumerate(img_tags, start=start):
         src = _image_candidate_url(img_tag, post_url)
         if src and src.startswith(("http://", "https://")):
             candidates.append((idx, img_tag, src))
@@ -4974,20 +4991,68 @@ def _post_paths(base_dir: Path, post_info: dict, checkpoint: dict) -> dict:
 
 
 def extract_post_meta(soup) -> dict:
-    """Best-effort post tags/security from page markup.
+    """Best-effort post tags/security/title from page markup.
 
-    Returns {"tags": [...], "security": str}: tag texts from
-    a[rel~=tag], .post-tags a and [class*='tags'] a anchors
-    (deduplicated, stripped, in document order), and security
+    Returns {"tags": [...], "security": str, "title": str}: tag
+    texts from a[rel~=tag], .post-tags a and [class*='tags'] a
+    anchors (deduplicated, stripped, in document order), security
     from a [class*='security'] element's title/text, else a
-    .post-meta [class*='lock'] (then any lock marker) title/text.
-    Limitation: selector-based and best-effort only; when the
-    markup differs (or soup is None) tags=[] and security=""
-    are returned, never an exception.
+    .post-meta [class*='lock'] (then any lock marker) title/text,
+    and title (H3) as the first non-empty text among '.entry-title',
+    '[class*="entry-title"]', an h1 inside the entry container
+    (CONTENT_SELECTORS), then any document h1. Limitation:
+    selector-based and best-effort only; when the markup differs
+    (or soup is None) tags=[], security="" and title="" are
+    returned, never an exception.
     """
     tags: list[str] = []
     if soup is None:
-        return {"tags": tags, "security": ""}
+        return {"tags": tags, "security": "", "title": ""}
+
+    def _clean_text(element):
+        try:
+            text = re.sub(r"\s+", " ",
+                          element.get_text(" ", strip=True)).strip()
+        except Exception:
+            return ""
+        return text
+
+    title = ""
+    for selector in (".entry-title", '[class*="entry-title"]'):
+        try:
+            elements = soup.select(selector) or []
+        except Exception:
+            continue
+        for element in elements:
+            title = _clean_text(element)
+            if title:
+                break
+        if title:
+            break
+    if not title:
+        for selector in CONTENT_SELECTORS:
+            try:
+                container = soup.select_one(selector)
+            except Exception:
+                continue
+            if container is None:
+                continue
+            heading = None
+            try:
+                heading = container.find("h1")
+            except Exception:
+                heading = None
+            if heading is not None:
+                title = _clean_text(heading)
+            if title:
+                break
+    if not title:
+        try:
+            heading = soup.find("h1")
+        except Exception:
+            heading = None
+        if heading is not None:
+            title = _clean_text(heading)
     # Collect matching anchors from every selector, then walk the
     # document once so tag order is document order (deduplicated).
     matched: set[int] = set()
@@ -5049,7 +5114,7 @@ def extract_post_meta(soup) -> dict:
                 break
         if security:
             break
-    return {"tags": tags, "security": security}
+    return {"tags": tags, "security": security, "title": title}
 
 
 def calculate_content_fingerprint(capture: dict) -> str:
@@ -5818,12 +5883,22 @@ async def archive_post(
         # Fingerprint parity: images use the embed pipeline's own
         # candidate rules (srcset>src>data-src>data-original), and
         # tags/security come from best-effort markup extraction
-        # (see extract_post_meta), not hard-coded empties.
+        # (see extract_post_meta), not hard-coded empties. Comment
+        # images join the probe in combined order (entry first,
+        # then comments — H3), and the capture title is the page
+        # title when present so title-only edits are detectable.
+        # Filename bases stay ledger-derived (computed above from
+        # post_info): a page-title edit never renames files here.
         post_meta = extract_post_meta(soup)
+        capture_title = post_meta.get("title") or stored_title
+        comments_soup = (BeautifulSoup(comments_html, "html.parser")
+                         if comments_html else None)
         capture_images = _image_candidate_urls(entry_div, url)
+        if comments_soup is not None:
+            capture_images += _image_candidate_urls(comments_soup, url)
         capture_fingerprint = calculate_content_fingerprint({
             "html": str(entry_div), "comments": comments_html,
-            "title": stored_title, "date": date_str, "time": time_str,
+            "title": capture_title, "date": date_str, "time": time_str,
             "tags": post_meta["tags"],
             "security": post_meta["security"],
             "images": capture_images,
@@ -5948,9 +6023,25 @@ async def archive_post(
         need_images = need_md or need_epub
         if need_images:
             try:
-                img_count, image_records = await embed_images_and_save(
+                # H3: comment images go through the same pipeline
+                # (comments_soup is rewritten in place, ordinals
+                # continue). Signature-aware dispatch keeps older
+                # embed callables (test stubs) on the legacy path.
+                _embed = embed_images_and_save
+                _embed_kwargs = {}
+                try:
+                    _params = inspect.signature(_embed).parameters
+                    if "comments_soup" in _params or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD
+                            for p in _params.values()):
+                        _embed_kwargs["comments_soup"] = comments_soup
+                except (TypeError, ValueError):
+                    _embed_kwargs = {}
+                img_count, image_records = await _embed(
                     entry_div, md_post_dir, date_str,
-                    write_files=need_md, post_url=url)
+                    write_files=need_md, post_url=url, **_embed_kwargs)
+                if _embed_kwargs and comments_soup is not None:
+                    comments_html = str(comments_soup)
                 # Image ledger: every fetched image is recorded in
                 # the yearly DB for the formats it was fetched for
                 # (Ruling 7), so later recovery never reopens the post.
@@ -5976,13 +6067,18 @@ async def archive_post(
                     if comment_count > 0 and comments_html:
                         comments_md = markdownify(
                             comments_html, heading_style="ATX").strip()
+                        # Comment images were embedded like entry
+                        # images (./images/...); point them at the
+                        # per-post images dir like the entry links.
+                        comments_md = comments_md.replace(
+                            "./images/", f"./{filename_base}/images/")
                         if comments_md:
                             md_content = (
                                 md_content.rstrip()
                                 + "\n\n## Comments\n\n"
                                 + comments_md + "\n")
                     front_matter = build_markdown_front_matter(
-                        title=stored_title, date=date_str,
+                        title=capture_title, date=date_str,
                         time=time_str, url=url,
                         post_id=extract_post_id(url),
                         tags=post_meta["tags"],
@@ -6003,7 +6099,7 @@ async def archive_post(
                 if need_epub or (need_md and image_records):
                     epub_entry = {
                         "url": url,
-                        "title": stored_title,
+                        "title": capture_title,
                         "date": epub_date,
                         "html": _entry_html_with_comments(
                             str(entry_div), comments_html),
@@ -6075,7 +6171,7 @@ async def archive_post(
                     _pid_epub = epub_entry_id(url, stored_title, epub_date)
                     _old_fp = store.get_post_fingerprint(_pid_epub)
                     store.upsert_post({
-                        "url": url, "title": stored_title,
+                        "url": url, "title": capture_title,
                         "date": epub_date,
                         "html": _entry_html_with_comments(
                             str(entry_div), comments_html),
@@ -6130,7 +6226,7 @@ async def archive_post(
                         # Row must exist for the pending UPDATE; park
                         # the capture as an unfingerprinted main row.
                         store.upsert_post({
-                            "url": url, "title": stored_title,
+                            "url": url, "title": capture_title,
                             "date": epub_date, "html": _combined,
                             "fingerprint": None,
                             "last_checked_at": _utc_now_iso(),
@@ -6956,14 +7052,20 @@ async def _run_recovery(args, base_dir, checkpoint):
                         eligible = _format_eligible(
                             kind, fmt_rec, retry_permanent)
                         kind_eff = kind
+                        # H3: a gone source only blocks actions that
+                        # require reopening the post page. Local
+                        # PDF/PDF-A generation from stored DB html
+                        # needs no visit and proceeds regardless.
+                        is_local_pdf = fmt_key in ("pdf", "pdfa") \
+                            and full_row and (full_row.get("html") or "")
                         if source_status == "unavailable" \
-                                and not retry_permanent:
+                                and not retry_permanent \
+                                and not is_local_pdf:
                             eligible = False
                             kind_eff = "permanent"
                         if not eligible:
                             reported.append((fmt_key, kind_eff))
-                        elif fmt_key in ("pdf", "pdfa") and full_row \
-                                and (full_row.get("html") or ""):
+                        elif is_local_pdf:
                             local_items.append((fmt_key, kind))
                         else:
                             source_items.append((fmt_key, kind))
@@ -7089,14 +7191,16 @@ async def _run_recovery(args, base_dir, checkpoint):
                     kind = row.get("kind")
                     is_permanent = kind == "permanent" or (
                         kind is None and row.get("status") == "unavailable")
-                    source_gone = (full_row or {}).get("source_status") \
-                        == "unavailable" and not retry_permanent
+                    # H3: image URLs are stored in the ledger, so
+                    # retries need no post visit and proceed even
+                    # when the source is gone; only the row's own
+                    # permanent/blocked kind gates them.
                     src = row.get("source_url") or ""
                     if is_permanent and not retry_permanent \
-                            or source_gone or (
-                                kind == "blocked" and not retry_permanent):
+                            or kind == "blocked" \
+                            and not retry_permanent:
                         eff_kind = "permanent" if is_permanent \
-                            or source_gone else str(kind)
+                            else str(kind)
                         if "epub" in consumers:
                             epub_img_still += 1
                         if "md" in consumers:
