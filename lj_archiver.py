@@ -1069,6 +1069,35 @@ class YearEpubStore:
                  error or None, post_id, ordinal),
             )
 
+    def rewrite_post_image_src(self, post_id, source_url,
+                               relative_path):
+        """Point a recovered image's <img src> at the stored media.
+
+        Failed downloads keep their original remote src in the html;
+        after a later successful local retry the src is rewritten to
+        ./images/<sha><ext> and content_sha256 recomputed.
+        """
+        if self._conn is None or not source_url or not relative_path:
+            return
+        post = self.get_post(post_id)
+        if post is None:
+            return
+        stored_name = Path(relative_path).name
+        new_html = (post.get("html") or "")
+        new_html = new_html.replace(
+            f'src="{source_url}"', f'src="./images/{stored_name}"')
+        new_html = new_html.replace(
+            f"src='{source_url}'", f"src='./images/{stored_name}'")
+        if new_html == post.get("html"):
+            return
+        digest = hashlib.sha256(new_html.encode("utf-8")).hexdigest()
+        with self._conn:
+            self._conn.execute(
+                "UPDATE posts SET html = ?, content_sha256 = ?"
+                " WHERE id = ?",
+                (new_html, digest, post_id),
+            )
+
     def image_counters(self, post_id=None) -> dict:
         counters = {"downloaded": 0, "unavailable": 0,
                     "retryable_failed": 0}
@@ -1119,6 +1148,171 @@ def epub_entry_complete(base_dir, post_info) -> bool:
         return ok
     finally:
         store.close()
+
+
+
+# -------------------- Legacy EPUB migration + local image retry ----
+def migrate_legacy_epub(base_dir, checkpoint) -> dict:
+    """Migrate legacy EPUB entries into the yearly SQLite stores.
+
+    Sources: checkpoint epub_data refs (root epub-data/<id>.json via
+    load_epub_entry) and inline entries with html. Per entry: year
+    from date, base64 images decoded to binary records, upserted
+    into epub/<year>/, verified; only then is the checkpoint entry
+    removed (DB becomes authoritative). Legacy JSON files are never
+    deleted or modified. Idempotent: entries already verifying in
+    the DB count as "already". Failures keep the legacy entry in
+    the checkpoint and are reported (post stays recoverable online).
+
+    Returns {"migrated": int, "already": int,
+             "failed": [{"url": str, "error": str}]}.
+    """
+    report = {"migrated": 0, "already": 0, "failed": []}
+    remaining = []
+    for entry in list(checkpoint.get("epub_data") or []):
+        if not isinstance(entry, dict):
+            remaining.append(entry)
+            continue
+        url = str(entry.get("url") or "")
+        title = str(entry.get("title") or "")
+        date = str(entry.get("date") or "")
+        label = url or title or entry.get("id") or "?"
+        try:
+            year = int(date[:4])
+        except (TypeError, ValueError):
+            report["failed"].append(
+                {"url": label, "error": f"unparseable date: {date!r}"})
+            remaining.append(entry)
+            continue
+        post_id = entry.get("id") or epub_entry_id(url, title, date)
+
+        # Already migrated? (DB verifies -> drop the legacy ref.)
+        try:
+            with YearEpubStore(base_dir, year, create=False) as store:
+                ok, _reason = store.verify_post(post_id)
+        except sqlite3.Error:
+            ok = False
+        if ok:
+            report["already"] += 1
+            continue
+
+        full = entry if "html" in entry else load_epub_entry(
+            base_dir, entry)
+        if full is None:
+            report["failed"].append(
+                {"url": label, "error": "legacy entry file missing/corrupt"})
+            remaining.append(entry)
+            continue
+
+        records = []
+        decode_error = None
+        for idx, img in enumerate(full.get("images") or [], start=1):
+            try:
+                name, b64 = img[0], img[1]
+                data = base64.b64decode(b64)
+            except Exception as e:  # bad shape or bad base64
+                decode_error = str(e)
+                break
+            records.append({
+                "ordinal": idx, "source_url": str(name),
+                "local_name": str(name), "status": "downloaded",
+                "data": data, "error": "", "attempts": 0,
+            })
+        if decode_error is not None:
+            report["failed"].append(
+                {"url": label, "error": f"image decode failed: {decode_error}"})
+            remaining.append(entry)
+            continue
+
+        try:
+            with YearEpubStore(base_dir, year) as store:
+                store.upsert_post({
+                    "url": str(full.get("url") or url),
+                    "title": str(full.get("title") or title),
+                    "date": str(full.get("date") or date),
+                    "html": full.get("html") or "",
+                }, records)
+                ok, reason = store.verify_post(post_id)
+        except Exception as e:
+            report["failed"].append({"url": label, "error": str(e)})
+            remaining.append(entry)
+            continue
+        if not ok:
+            report["failed"].append(
+                {"url": label, "error": f"verification failed: {reason}"})
+            remaining.append(entry)
+            continue
+        report["migrated"] += 1
+
+    checkpoint["epub_data"] = remaining
+    return report
+
+
+async def retry_pending_epub_images(base_dir, checkpoint) -> dict:
+    """Locally retry retryable_failed images from stored source URLs.
+
+    No browser involved: downloads use the same HTTP retry policy
+    as embed_images_and_save; media is stored and verified before
+    the DB row flips to "downloaded". Returns
+    {"retried", "recovered", "still_failed"} counts.
+    """
+    counts = {"retried": 0, "recovered": 0, "still_failed": 0}
+    by_year: dict[int, list[dict]] = {}
+    for post in checkpoint.get("posts") or []:
+        if not isinstance(post, dict):
+            continue
+        try:
+            year = int(str(post.get("date") or "")[:4])
+        except (TypeError, ValueError):
+            continue
+        by_year.setdefault(year, []).append(post)
+
+    for year in sorted(by_year):
+        if not epub_db_path(base_dir, year).exists():
+            continue
+        try:
+            store = YearEpubStore(base_dir, year, create=True)
+        except sqlite3.Error:
+            continue
+        with store:
+            for post in by_year[year]:
+                post_id = epub_entry_id(
+                    str(post.get("url") or ""),
+                    str(post.get("title") or ""),
+                    f"{post.get('date') or ''} {post.get('time') or '00:00'}",
+                )
+                try:
+                    ok, _ = store.verify_post(post_id)
+                    pending = (store.pending_image_retries(post_id)
+                               if ok else [])
+                except sqlite3.Error:
+                    continue
+                for row in pending:
+                    src = row.get("source_url") or ""
+                    if not src.startswith("http"):
+                        counts["still_failed"] += 1
+                        continue
+                    counts["retried"] += 1
+                    outcome = await _fetch_image(src)
+                    attempts = int(row.get("attempt_count") or 0) \
+                        + int(outcome.get("attempts") or 0)
+                    if outcome["status"] == "downloaded":
+                        info = store.store_image_bytes(
+                            outcome["data"], "", src)
+                        store.record_image_result(
+                            post_id, row["ordinal"], info["sha256"],
+                            "downloaded", "", attempts,
+                            info["mime_type"], info["size_bytes"],
+                            info["relative_path"])
+                        store.rewrite_post_image_src(
+                            post_id, src, info["relative_path"])
+                        counts["recovered"] += 1
+                    else:
+                        store.record_image_result(
+                            post_id, row["ordinal"], None,
+                            outcome["status"], outcome["error"], attempts)
+                        counts["still_failed"] += 1
+    return counts
 
 
 
@@ -1192,39 +1386,6 @@ def load_epub_entry(base_dir: Path, ref: dict) -> dict | None:
     return data
 
 
-def migrate_epub_data(base_dir: Path, cp: dict) -> dict:
-    """Replace inline legacy epub_data entries with refs, in place.
-
-    Idempotent: entries that are already refs (id, no html) are kept.
-    On a per-entry write error the inline entry is kept as-is so no
-    data is lost; the next save/load retries the migration.
-    """
-    refs = []
-    for entry in cp.get("epub_data", []):
-        if not isinstance(entry, dict):
-            refs.append(entry)
-            continue
-        if "html" not in entry and "id" in entry:
-            refs.append({
-                "id": entry.get("id", ""),
-                "url": entry.get("url", "") or "",
-                "title": entry.get("title", "") or "",
-                "date": entry.get("date", "") or "",
-            })
-            continue
-        try:
-            refs.append(write_epub_entry(base_dir, entry))
-        except Exception as e:
-            logger.error(
-                f"EPUB entry migration failed for "
-                f"{entry.get('url') or entry.get('title')}: {e}; "
-                "keeping inline entry"
-            )
-            refs.append(entry)
-    cp["epub_data"] = refs
-    return cp
-
-
 def load_checkpoint(base_dir: Path) -> dict:
     """Load checkpoint from JSON file."""
     path = base_dir / CHECKPOINT_FILE
@@ -1241,12 +1402,8 @@ def load_checkpoint(base_dir: Path) -> dict:
                         data[key] = {}
                 elif not isinstance(data.get(key), list):
                     data[key] = []
-            # Split legacy inline EPUB entries into epub-data/ files;
-            # refs are persisted by the next save_checkpoint.
-            try:
-                migrate_epub_data(base_dir, data)
-            except Exception as e:
-                logger.error(f"EPUB entry migration failed: {e}")
+            # Loading is pure: legacy EPUB migration into the yearly
+            # SQLite stores happens in run() (normal mode only).
             logger.info(f"Loaded checkpoint: {len(data.get('posts', []))} posts tracked")
             return data
         except (OSError, TypeError, ValueError) as e:
@@ -1324,7 +1481,6 @@ def refresh_checkpoint_meta(cp: dict, username: str, start_year: int, end_year: 
     cp["posts"] = []
     if old_username != username:
         cp["epub_data"] = []
-        cp.pop("_epub_url_set", None)
     cp["meta"] = {
         "username": username,
         "start_year": start_year,
@@ -1371,52 +1527,11 @@ def _clear_failed(cp: dict, url: str) -> None:
             if not (isinstance(entry, dict) and entry.get("url") == url)
         ]
 
-def _epub_url_set(cp: dict) -> set:
-    """Lazily built, cached set of urls in epub_data refs (O(1) lookups).
-
-    The cache lives under the private "_epub_url_set" key, which
-    save_checkpoint strips before serialization.
-    """
-    cached = cp.get("_epub_url_set")
-    if isinstance(cached, set):
-        return cached
-    urls = set()
-    for entry in cp.get("epub_data", []):
-        if isinstance(entry, dict) and entry.get("url"):
-            urls.add(entry["url"])
-    cp["_epub_url_set"] = urls
-    return urls
-
-
-def _epub_note_ref(cp: dict, ref: dict) -> None:
-    """Append an epub ref and keep the cached url set in sync."""
-    cp.setdefault("epub_data", []).append(ref)
-    if ref.get("url"):
-        _epub_url_set(cp).add(ref["url"])
-
-
-def _epub_data_contains(cp: dict, url: str, title: str, date: str) -> bool:
-    """Return True if epub_data already holds this post.
-
-    Steady state is O(1) via the cached url set. Legacy entries
-    without a url (kept inline only if migration failed) fall back
-    to a title+date scan over those entries.
-    """
-    if url in _epub_url_set(cp):
-        return True
-    for entry in cp.get("epub_data", []):
-        if not isinstance(entry, dict):
-            continue
-        if not entry.get("url") and entry.get("title") == title \
-                and entry.get("date") == date:
-            return True
-    return False
-
 def save_checkpoint(base_dir: Path, checkpoint: dict) -> None:
     """Save checkpoint atomically: write temp file in same dir, then os.replace."""
     path = base_dir / CHECKPOINT_FILE
     tmp_path = path.with_name(f"{path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex}")
-    # Private in-memory keys (e.g. "_epub_url_set") are never persisted.
+    # Private in-memory keys (starting with "_") are never persisted.
     to_save = {
         k: v for k, v in checkpoint.items() if not k.startswith("_")
     }
@@ -1953,31 +2068,6 @@ def _post_paths(base_dir: Path, post_info: dict, checkpoint: dict) -> dict:
         "legacy_warc_path": warc_dir / f"{legacy_base}.warc",
         "epub_date": f"{date_str} {time_str}",
     }
-
-
-def _legacy_epub_entry_complete(base_dir, checkpoint, url, title,
-                                date) -> bool:
-    """Interim EPUB completeness via legacy JSON/inline entries.
-
-    Replaced by yearly-DB verification in Task 6 behind the same
-    assess_post_outputs signature.
-    """
-    post_id = epub_entry_id(url, title, date)
-    for entry in checkpoint.get("epub_data", []):
-        if not isinstance(entry, dict):
-            continue
-        matches = (
-            entry.get("id") == post_id
-            or (url and entry.get("url") == url)
-            or (not entry.get("url") and entry.get("title") == title
-                and entry.get("date") == date)
-        )
-        if not matches:
-            continue
-        full = entry if "html" in entry else load_epub_entry(base_dir, entry)
-        if full and full.get("html"):
-            return True
-    return False
 
 
 def assess_post_outputs(base_dir, post_info, checkpoint, *, pdf, md, epub,
