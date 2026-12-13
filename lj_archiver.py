@@ -238,8 +238,10 @@ EXPANDER_SELECTOR = (
     ".b-tree button, .comments-wrapper button, .comments-content button"
 )
 
-# Global logger
-logger: Optional[logging.Logger] = None
+# Global logger. Initialised (not None) so helpers are safe to
+# call before run()/setup_logging() in a fresh interpreter;
+# setup_logging reconfigures this same named logger.
+logger: logging.Logger = logging.getLogger("lj_archiver")
 
 # -------------------- Utilities --------------------
 # Full filename adds ~17B ``{date}_{time}.`` prefix + <=5B extension;

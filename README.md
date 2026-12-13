@@ -146,8 +146,8 @@ archive/
 ├── logs/
 │   ├── archiver_20250104_143022.log
 │   └── errors.log
-├── .claims/            # only during parallel runs (see below)
-│   └── <hash>.claim
+├── .claims/            # advisory lock files for parallel runs (see below)
+│   └── <post-hash>.lock
 ├── checkpoint.json
 └── checkpoint.json.lock
 ```
@@ -160,8 +160,8 @@ archive/
 - **logs/**: Detailed operation logs and error tracking
 - **epub/**: Per-year EPUB storage and books (only with `--epub`): `epub/<year>/epub-data/index.sqlite3` holds post HTML/metadata per calendar year, `epub/<year>/epub-data/images/` holds binary images deduplicated by SHA-256 (identical images are stored once), and `epub/<year>/<username>.<year>.epub` is that year's book, built atomically from the local DB. There is no single all-years book and no per-post JSON files; `checkpoint.json` no longer stores EPUB content
 - **checkpoint.json**: Resume state (automatically managed, schema v2: month ledger, done-lists, per-format failure ledger, artifact manifest); records the owner username — the program exits with an error if `--username` does not match it (use a separate output directory per journal)
-- **.claims/**: Per-post (and per-month) process claim files for parallel runs into this directory (see "Running Several Processes in Parallel" below); normally empty between runs and never created in read-only mode
-- **checkpoint.json.lock**: Lock file serialising checkpoint saves between parallel processes (saves are merged under it); it may remain after a run, which is harmless
+- **.claims/**: Stable per-post (and per-month) advisory lock files (`<post-hash>.lock`) for parallel runs into this directory (see "Running Several Processes in Parallel" below); the files are permanent and never deleted (an unlocked leftover is harmless), and `.claims/` is never created in read-only mode
+- **checkpoint.json.lock**: Lock file serialising checkpoint saves between parallel processes (saves are merged under it); it may remain after a run, which is harmless. The lock is fail-closed: if it cannot be taken, the save fails and the run aborts instead of writing unlocked
 
 ## Command Line Options
 
@@ -504,12 +504,13 @@ connection pooling were considered and rejected on purpose.
 
 ### Running Several Processes in Parallel
 
-Several processes may archive into **one archive directory** at the same time — with any year ranges, even overlapping ones. All processes must still use the same username: the owner guard in `checkpoint.json` still applies.
+Several processes may archive into **one archive directory** at the same time — with any year ranges, even overlapping ones. All processes must still use the same username: the owner guard in `checkpoint.json` still applies, and the owner is claimed atomically at startup under the checkpoint lock, so when two fresh processes with different usernames race one new directory the first init wins and the second is refused before downloading anything.
 
-- Before a process downloads a post (or fetches a due month), it creates `.claims/<hash>.claim` containing its pid and refreshes the file's heartbeat every 20 seconds. Another process that finds a live claim skips that post instead of downloading it again; the run summary reports `Skipped (claimed by another process): N`, and this does not fail the run.
-- If the owning process has died (its pid no longer exists) or its heartbeat has stopped for over 180 seconds, the claim is taken over automatically. No manual cleanup is normally needed: stale claim files left by a crash are reclaimed on later runs.
-- Claims are separate files rather than entries inside `checkpoint.json` because creating them is atomic and race-free. The checkpoint itself is rewritten as a whole file, so saves are serialised with `checkpoint.json.lock`: under the lock the on-disk state is re-read and merged, so updates from parallel processes are not lost.
-- Claims assume a local filesystem on a single machine — pid liveness is machine-local. Do not share one archive directory over NFS (or similar) between machines.
+- **Per-post claims are OS advisory locks.** Before downloading a post (or fetching a due month) a process takes an exclusive `flock` on a stable `.claims/<post-hash>.lock` file and holds the open fd for the duration; the diagnostic pid/timestamp written into the file is informational only. Lock files are permanent and never deleted — an unlocked leftover is harmless. When the holder process dies or is killed, the OS releases the lock automatically as its fd closes (crash included), so a dead process never leaves a post blocked and no manual cleanup is needed; leftover files from the old lease scheme are removed at startup.
+- **Busy posts are reclaimed in a second pass.** A process that finds a post's lock held skips it on the first pass (reported as `Skipped (claimed by another process): N`) and retries it in a reclaim pass at the end of the run — if a peer completed the post for other formats, this run then processes its own missing formats. A post still busy at the end counts as failed, so the run exits 1: nothing is silently skipped.
+- **Checkpoint saves are fail-closed.** The checkpoint is rewritten as a whole file, so saves are serialised with `checkpoint.json.lock`: under the lock the on-disk state is re-read and merged (with persisted tombstones, so a stale peer cannot resurrect a cleared failure when it saves later), so updates from parallel processes are not lost. If the lock cannot be taken, the save fails and the run aborts (exit 1) instead of writing unlocked.
+- **EPUB publishing is generation-checked.** Yearly books are built from a single snapshot and published under a per-year lock only when the source generation has not moved, so a slower process can never overwrite a newer book with a stale snapshot.
+- Claims and locks assume a local filesystem on a single machine (advisory locking is not reliable over NFS). Do not share one archive directory over NFS (or similar) between machines.
 - Read-only mode (`--read-only`) creates no claims and no lock files.
 - The yearly EPUB databases use SQLite `busy_timeout` and WAL; `index.sqlite3-wal` / `index.sqlite3-shm` sidecar files next to `index.sqlite3` during parallel runs are normal.
 
