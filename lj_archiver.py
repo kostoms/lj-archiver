@@ -1899,26 +1899,57 @@ def load_checkpoint(base_dir: Path) -> dict:
             if not isinstance(data, dict):
                 logger.error("Corrupted checkpoint file: not an object. Starting fresh.")
                 return _empty_checkpoint()
+            raw_schema = data.get("schema")
+            if (isinstance(raw_schema, int)
+                    and not isinstance(raw_schema, bool)
+                    and raw_schema > 2):
+                logger.error(
+                    f"Unsupported checkpoint schema {raw_schema} (> 2). "
+                    "Starting fresh.")
+                return _empty_checkpoint()
             empty = _empty_checkpoint()
-            for key in empty:
-                if key == "meta":
+            for key, default in empty.items():
+                if key == "schema":
+                    # Absent/invalid schema means a v1 file: mark it 1
+                    # so the v1 -> v2 migration below triggers.
+                    if not isinstance(data.get(key), int) \
+                            or isinstance(data.get(key), bool):
+                        data[key] = 1
+                elif isinstance(default, dict):
                     if not isinstance(data.get(key), dict):
                         data[key] = {}
                 elif not isinstance(data.get(key), list):
                     data[key] = []
-            # Loading is pure: legacy EPUB migration into the yearly
-            # SQLite stores happens in run() (normal mode only).
+            data.setdefault("months", {})
+            data.setdefault("post_failures", {})
+            data.setdefault("artifacts", {})
+            data.setdefault("schema", 1)
+            try:
+                data = migrate_checkpoint_v2(data, path)
+            except RuntimeError as e:
+                # Backup failure: abort before anything is written.
+                logger.error(f"Checkpoint migration aborted: {e}")
+                raise
+            except Exception as e:
+                logger.error(f"Checkpoint migration failed: {e}")
+            # Loading is pure apart from the v1 backup above: legacy
+            # EPUB migration into the yearly SQLite stores happens
+            # in run() (normal mode only).
             logger.info(f"Loaded checkpoint: {len(data.get('posts', []))} posts tracked")
             return data
+        except RuntimeError:
+            raise
         except (OSError, TypeError, ValueError) as e:
             logger.error(f"Corrupted checkpoint file: {e}. Starting fresh.")
             return _empty_checkpoint()
     return _empty_checkpoint()
 
 def _empty_checkpoint() -> dict:
-    """Return empty checkpoint structure."""
+    """Return empty checkpoint structure (schema v2)."""
     return {
+        "schema": 2,
         "meta": {},
+        "months": {},
         "posts": [],  # List of {"url": str, "date": str, "time": str, "title": str}
         "pdf_done": [],
         "md_done": [],
@@ -1926,7 +1957,9 @@ def _empty_checkpoint() -> dict:
         "warc_done": [],
         "pdfa_done": [],
         "checked": [],
-        "failed": []
+        "failed": [],
+        "post_failures": {},
+        "artifacts": {},
     }
 
 def checkpoint_matches(cp: dict, username: str, start_year: int, end_year: int) -> bool:
@@ -1964,29 +1997,29 @@ def foreign_checkpoint_owner(cp: dict, username: str) -> Optional[str]:
     return None
 
 def refresh_checkpoint_meta(cp: dict, username: str, start_year: int, end_year: int) -> dict:
-    """Refresh checkpoint meta on mismatch, keeping per-post progress.
+    """Refresh checkpoint meta, keeping per-post progress.
 
-    If meta already matches, return cp unchanged (posts intact). Otherwise
-    clear the cached post list and set the new meta; done-lists are
-    retained (keys ensured via setdefault), because they are keyed by
-    full URL. Un-migrated legacy EPUB refs (epub_data), however, are
-    cleared when the username changes (including legacy checkpoints
-    without meta, whose owner is unknown): legacy entries carry no
-    username stamp, so keeping them could leak a previous user's
-    posts. Yearly SQLite DBs are not referenced from the checkpoint;
-    books are built per requested year from the checkpoint post list
-    plus stored DB posts, and the foreign-owner guard in run()
-    refuses to mix two journals in one directory.
+    Checkpoint identity is the username only: if meta already
+    matches, return cp unchanged. On a canonical username mismatch
+    (including legacy checkpoints without a username, whose owner
+    is unknown) the cached post list and un-migrated legacy EPUB
+    refs are cleared, because legacy entries carry no username
+    stamp and could leak a previous user's posts. On the SAME
+    username with a different year range, posts/epub_data/months
+    and done-lists are all preserved (the range is a run parameter,
+    not identity). Meta keeps username + years for now.
     """
     if checkpoint_matches(cp, username, start_year, end_year):
         return cp
-    old_username = (cp.get("meta") or {}).get("username")
+    meta = cp.get("meta")
+    old_username = meta.get("username") if isinstance(meta, dict) else None
     for key, default in _empty_checkpoint().items():
         if key != "meta":
             cp.setdefault(key, default)
-    cp["posts"] = []
-    if old_username != username:
+    if _canonical_username(old_username) != _canonical_username(username):
+        cp["posts"] = []
         cp["epub_data"] = []
+        cp.pop("_epub_url_set", None)
     cp["meta"] = {
         "username": username,
         "start_year": start_year,
@@ -2051,6 +2084,271 @@ def save_checkpoint(base_dir: Path, checkpoint: dict) -> None:
         # Propagate: callers must not report success when progress was
         # not persisted (main() turns this into a non-zero exit).
         raise
+
+# -------------------- Month ledger (schema v2) --------------------
+
+def month_key(year, month) -> str:
+    """Return the zero-padded ``YYYY-MM`` key for a year/month."""
+    return f"{int(year):04d}-{int(month):02d}"
+
+
+def post_identity_key(post) -> str:
+    """Stable identity for a post dict: post_id if truthy, else URL."""
+    if isinstance(post, dict):
+        pid = post.get("post_id")
+        if pid:
+            return str(pid)
+        url = post.get("url", "") or ""
+    else:
+        url = ""
+    return normalize_url(str(url))
+
+
+def _month_skeleton() -> dict:
+    return {"known_posts": {}, "last_success": None,
+            "last_attempt": None}
+
+
+def _ensure_month(checkpoint: dict, month_key_str: str) -> dict:
+    months = checkpoint.get("months")
+    if not isinstance(months, dict):
+        months = {}
+        checkpoint["months"] = months
+    month = months.get(month_key_str)
+    if not isinstance(month, dict):
+        month = _month_skeleton()
+        months[month_key_str] = month
+        return month
+    if not isinstance(month.get("known_posts"), dict):
+        month["known_posts"] = {}
+    month.setdefault("last_success", None)
+    month.setdefault("last_attempt", None)
+    return month
+
+
+def merge_month_posts(checkpoint, month_key_str, observed_posts,
+                      fetched_at) -> int:
+    """Merge observed posts into a month; return newly added count.
+
+    Absent previously known posts are never deleted. Sets
+    ``last_success``/``last_attempt`` for this month.
+    """
+    month = _ensure_month(checkpoint, month_key_str)
+    known = month["known_posts"]
+    observed = list(observed_posts) if observed_posts else []
+    added = 0
+    for post in observed:
+        if not isinstance(post, dict):
+            continue
+        pid = post_identity_key(post)
+        prev = known.get(pid)
+        if not isinstance(prev, dict):
+            prev = None
+        is_new = prev is None
+        merged = {
+            **(prev or {}),
+            **post,
+            "post_id": post.get("post_id") or pid,
+            "first_seen": (prev or {}).get("first_seen") or fetched_at,
+            "last_seen": fetched_at,
+        }
+        known[pid] = merged
+        if is_new:
+            added += 1
+    month["last_success"] = {
+        "fetched_at": fetched_at,
+        "observed_count": len(observed),
+    }
+    month["last_attempt"] = {
+        "status": "ok",
+        "attempts": 0,
+        "last_try": fetched_at,
+        "error": "",
+    }
+    return added
+
+
+def record_month_failure(checkpoint, month_key_str, error,
+                         attempted_at) -> None:
+    """Record a failed month fetch without touching known data."""
+    month = _ensure_month(checkpoint, month_key_str)
+    prev_attempt = month.get("last_attempt")
+    prev_attempts = 0
+    if isinstance(prev_attempt, dict):
+        try:
+            prev_attempts = int(prev_attempt.get("attempts") or 0)
+        except (TypeError, ValueError):
+            prev_attempts = 0
+    month["last_attempt"] = {
+        "status": "failed",
+        "attempts": prev_attempts + 1,
+        "last_try": attempted_at,
+        "error": str(error),
+    }
+
+
+def month_keys_due(checkpoint, start_year, end_year, today,
+                   refresh_months=2, rescan=None) -> list:
+    """Month keys in range due for (re)fetch, newest first.
+
+    Months after today's month are clamped out. A month is due if
+    rescan covers it, it has no ``last_success``, or it is within
+    the refresh window ending at today's month.
+    """
+    try:
+        refresh = max(0, int(refresh_months))
+    except (TypeError, ValueError):
+        refresh = 0
+    today_index = int(today.year) * 12 + (int(today.month) - 1)
+    window_index = today_index - refresh
+    threshold = month_key(window_index // 12, window_index % 12 + 1)
+    current = month_key(today.year, today.month)
+    months = checkpoint.get("months") if isinstance(
+        checkpoint, dict) else None
+    if not isinstance(months, dict):
+        months = {}
+    rescan_str = str(rescan) if rescan is not None else None
+    due = []
+    for year in range(int(end_year), int(start_year) - 1, -1):
+        for month_num in range(12, 0, -1):
+            key = month_key(year, month_num)
+            if key > current:
+                continue
+            month = months.get(key)
+            has_success = isinstance(month, dict) and bool(
+                month.get("last_success"))
+            if (rescan_str == "all"
+                    or (rescan_str is not None
+                        and rescan_str == str(year))
+                    or not has_success
+                    or key >= threshold):
+                due.append(key)
+    return due
+
+
+def _post_year_in_range(post, start_year, end_year) -> bool:
+    date_str = str(post.get("date", "") or "")
+    year_part = date_str[:4]
+    if len(year_part) < 4 or not year_part.isdigit():
+        return False
+    return int(start_year) <= int(year_part) <= int(end_year)
+
+
+def known_posts_in_range(checkpoint, start_year, end_year) -> list:
+    """Known posts (month ledger, or legacy list) in the year range.
+
+    Sorted by (date, time, url). Posts with an unparseable date
+    year are excluded.
+    """
+    months = checkpoint.get("months") if isinstance(
+        checkpoint, dict) else None
+    candidates = []
+    if isinstance(months, dict) and months:
+        for month in months.values():
+            if not isinstance(month, dict):
+                continue
+            known = month.get("known_posts")
+            if isinstance(known, dict):
+                candidates.extend(
+                    p for p in known.values() if isinstance(p, dict))
+            elif isinstance(known, list):
+                candidates.extend(
+                    p for p in known if isinstance(p, dict))
+    else:
+        legacy = checkpoint.get("posts") if isinstance(
+            checkpoint, dict) else None
+        if isinstance(legacy, list):
+            candidates = [p for p in legacy if isinstance(p, dict)]
+    result = [p for p in candidates
+              if _post_year_in_range(p, start_year, end_year)]
+    result.sort(key=lambda p: (str(p.get("date") or ""),
+                               str(p.get("time") or ""),
+                               str(p.get("url") or "")))
+    return result
+
+
+def migrate_checkpoint_v2(checkpoint, checkpoint_path):
+    """Migrate a v1 (schema-less/1) checkpoint to schema v2.
+
+    Backs up the on-disk file to ``checkpoint.json.v1.bak`` once
+    (atomic copy) before mutating anything; a backup failure
+    raises RuntimeError so the caller aborts untouched.
+    Idempotent: schema-2 checkpoints are returned unchanged.
+    """
+    if not isinstance(checkpoint, dict):
+        return checkpoint
+    if checkpoint.get("schema") == 2:
+        return checkpoint
+    if checkpoint_path is not None:
+        path = Path(checkpoint_path)
+        if path.exists():
+            bak = path.parent / (path.name + ".v1.bak")
+            if not bak.exists():
+                tmp_path = bak.with_name(
+                    f"{bak.name}.tmp.{os.getpid()}."
+                    f"{uuid.uuid4().hex}")
+                try:
+                    payload = path.read_bytes()
+                    with open(tmp_path, "wb") as fh:
+                        fh.write(payload)
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                    os.replace(tmp_path, bak)
+                except Exception as e:
+                    try:
+                        tmp_path.unlink(missing_ok=True)
+                    except Exception:
+                        pass
+                    raise RuntimeError(
+                        f"checkpoint v1 backup failed: {e}") from e
+    checkpoint["schema"] = 2
+    meta = checkpoint.get("meta")
+    if not isinstance(meta, dict):
+        meta = {}
+        checkpoint["meta"] = meta
+    meta.setdefault("username", "")
+    if not isinstance(checkpoint.get("months"), dict):
+        checkpoint["months"] = {}
+    legacy_posts = checkpoint.get("posts")
+    if isinstance(legacy_posts, list):
+        for post in legacy_posts:
+            if not isinstance(post, dict):
+                continue
+            date_str = str(post.get("date", "") or "")
+            bucket = date_str[:7]
+            if not re.fullmatch(r"\d{4}-\d{2}", bucket):
+                continue
+            month = _ensure_month(checkpoint, bucket)
+            pid = post_identity_key(post)
+            month["known_posts"][pid] = {
+                **post,
+                "post_id": post.get("post_id") or pid,
+                "first_seen": post.get("first_seen", ""),
+                "last_seen": post.get("last_seen", ""),
+            }
+    post_failures = checkpoint.get("post_failures")
+    if not isinstance(post_failures, dict):
+        post_failures = {}
+        checkpoint["post_failures"] = post_failures
+    failed = checkpoint.get("failed")
+    if isinstance(failed, list):
+        for entry in failed:
+            if isinstance(entry, str):
+                url = entry
+            elif isinstance(entry, dict):
+                url = entry.get("url", "") or ""
+            else:
+                continue
+            if not url:
+                continue
+            url = str(url)
+            key = post_identity_key({"url": url})
+            post_failures.setdefault(
+                key, {"url": url, "first_failed": "", "formats": {}})
+    if not isinstance(checkpoint.get("artifacts"), dict):
+        checkpoint["artifacts"] = {}
+    return checkpoint
+
 
 # -------------------- Login --------------------
 async def login(page: Page, username: str, password: str) -> bool:

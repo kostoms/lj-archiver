@@ -67,7 +67,9 @@ def test_old_format_checkpoint_loads_and_does_not_match(tmp_path):
     loaded = load_checkpoint(tmp_path)
 
     assert loaded["posts"] == old["posts"]
-    assert loaded["meta"] == {}
+    # v1 -> v2 migration ensures a username key in meta (default '').
+    assert loaded["meta"] == {"username": ""}
+    assert loaded["schema"] == 2
     assert loaded["md_done"] == []
     assert loaded["checked"] == []
     assert checkpoint_matches(loaded, "alice", 2020, 2021) is False
@@ -94,14 +96,19 @@ def test_load_type_corrupt_posts_int_normalized(tmp_path):
     path = tmp_path / lj_archiver.CHECKPOINT_FILE
     path.write_text(json.dumps({"posts": 123}), encoding="utf-8")
     loaded = load_checkpoint(tmp_path)
-    assert loaded == _empty_checkpoint()
+    # Schema-less files are migrated to v2, which stamps meta username.
+    expected = _empty_checkpoint()
+    expected["meta"] = {"username": ""}
+    assert loaded == expected
 
 
 def test_load_type_corrupt_meta_null_and_pdf_done_str_normalized(tmp_path):
     path = tmp_path / lj_archiver.CHECKPOINT_FILE
     path.write_text(json.dumps({"meta": None, "pdf_done": "x"}), encoding="utf-8")
     loaded = load_checkpoint(tmp_path)
-    assert loaded == _empty_checkpoint()
+    expected = _empty_checkpoint()
+    expected["meta"] = {"username": ""}
+    assert loaded == expected
 
 
 def test_refresh_checkpoint_meta_legacy_clears_epub_data_keeps_done_lists():
@@ -138,7 +145,9 @@ def test_refresh_checkpoint_meta_different_username_clears_epub_data():
     assert out["epub_data"] == []
 
 
-def test_refresh_checkpoint_meta_same_username_range_change_keeps_epub_data():
+def test_refresh_checkpoint_meta_same_username_range_change_keeps_posts():
+    # Username-only identity (F1a): a range change for the same user
+    # must not discard the collected posts / epub_data anymore.
     cp = _empty_checkpoint()
     cp["posts"] = [{"url": "https://x/1.html"}]
     cp["epub_data"] = [{
@@ -147,8 +156,10 @@ def test_refresh_checkpoint_meta_same_username_range_change_keeps_epub_data():
     }]
     cp["meta"] = {"username": "alice", "start_year": 2019, "end_year": 2021}
     out = lj_archiver.refresh_checkpoint_meta(cp, "alice", 2020, 2021)
-    assert out["posts"] == []
+    assert out["posts"] == [{"url": "https://x/1.html"}]
     assert out["epub_data"] == cp["epub_data"]
+    assert out["meta"] == {
+        "username": "alice", "start_year": 2020, "end_year": 2021}
 
 
 def test_refresh_checkpoint_meta_matching_leaves_posts_intact():
