@@ -29,6 +29,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   time, fresh connection per request, server politeness); bounded
   concurrency/connection pooling were considered and rejected, and
   download speed is explicitly not a goal
+- Docs: README banner (EN/RU) now states prominently at the top that
+  speed is not a goal and archiving a large year range may take days;
+  parallel speedup is possible only as several processes with separate
+  output directories and disjoint year ranges (never two processes on
+  the same output directory — checkpoint races)
 - Hygiene: `lj_archiver.py` is pyflakes-clean (unused locals `url`/`title`/`success_count` removed, no behavior change); `pyflakes` added to `requirements-dev.txt`
 - Added `requirements.lock.txt`: universal uv lock targeting the Python 3.9 floor (urllib3 2.6.3 on <3.10, 2.8.0 on >=3.10) for reproducible installs; `requirements.txt` remains the minimum-version source of truth
 

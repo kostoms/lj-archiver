@@ -5,6 +5,8 @@
 
 A comprehensive tool for archiving LiveJournal posts **with comments** into multiple formats: PDF, Markdown, EPUB, and WARC. Designed for reliability with resumable operation, comprehensive logging, progress visualization, and rate limiting to respect server resources.
 
+> **⚠️ Speed is NOT a goal.** This tool deliberately works slowly and politely: requests are sequential and rate-limited so as not to overload LiveJournal's servers. Archiving a large year range may take **days** of wall-clock time — plan accordingly (overnight runs, cron, resuming from checkpoints). In a hurry, you can run several processes in parallel, but **each process must use its own output directory and its own disjoint year range** (each directory keeps its own `checkpoint.json`); never point two processes at the same output directory.
+
 ## Features
 
 - ✅ **Multiple Formats**: PDF (with optional PDF/A), Markdown with locally saved images, EPUB books, WARC snapshots
