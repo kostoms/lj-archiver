@@ -2571,7 +2571,8 @@ async def run(args):
                 logger.error(f"Post collection failed: {e}")
                 await browser.close()
                 return 1
-            save_checkpoint(base_dir, checkpoint)
+            if not args.read_only:
+                save_checkpoint(base_dir, checkpoint)
 
         await page.close()
 
@@ -2610,7 +2611,7 @@ async def run(args):
                 # the checkpoint after every post is wasted work. A
                 # crash loses at most CHECKPOINT_SAVE_EVERY - 1
                 # done-list updates; those posts redo idempotently.
-                if idx % CHECKPOINT_SAVE_EVERY == 0:
+                if not args.read_only and idx % CHECKPOINT_SAVE_EVERY == 0:
                     save_checkpoint(base_dir, checkpoint)
 
                 # Rate limiting (skipped when nothing was fetched:
@@ -2622,8 +2623,10 @@ async def run(args):
                 if idx < total and not all_reused:
                     await asyncio.sleep(DEFAULT_RATE_LIMIT)
 
-        # Final save so a completed run persists all progress.
-        save_checkpoint(base_dir, checkpoint)
+        # Final save so a completed run persists all progress
+        # (read-only runs never modify the checkpoint).
+        if not args.read_only:
+            save_checkpoint(base_dir, checkpoint)
 
         await browser.close()
 

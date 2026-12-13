@@ -502,23 +502,24 @@ def _cp_with_epub_entry(tmp_path):
     return cp
 
 
-def test_read_only_epub_book_file_missing_returns_false(tmp_path, monkeypatch):
+def test_read_only_epub_db_entry_present_returns_true(tmp_path, monkeypatch):
+    # Per-post read-only EPUB completeness is the verified yearly-DB
+    # entry; the yearly book file is checked per year by run().
     monkeypatch.setattr(lj_archiver, "embed_images_and_save", _embed_stub)
     cp = _cp_with_epub_entry(tmp_path)
-    epub_path = tmp_path / "alice_lj_archive.epub"
+    ctx = FakeContext()
     assert _fully(run_archive(
-        FakeContext(), cp, tmp_path, epub=True, read_only=True, epub_path=epub_path
-    )) is False
-
-
-def test_read_only_epub_book_file_present_returns_true(tmp_path, monkeypatch):
-    monkeypatch.setattr(lj_archiver, "embed_images_and_save", _embed_stub)
-    cp = _cp_with_epub_entry(tmp_path)
-    epub_path = tmp_path / "alice_lj_archive.epub"
-    epub_path.write_bytes(b"EPUB-fake")
-    assert _fully(run_archive(
-        FakeContext(), cp, tmp_path, epub=True, read_only=True, epub_path=epub_path
+        ctx, cp, tmp_path, epub=True, read_only=True
     ))
+    assert ctx.pages == []
+
+
+def test_read_only_epub_db_entry_missing_returns_false(tmp_path, monkeypatch):
+    monkeypatch.setattr(lj_archiver, "embed_images_and_save", _embed_stub)
+    cp = lj_archiver._empty_checkpoint()
+    assert _fully(run_archive(
+        FakeContext(), cp, tmp_path, epub=True, read_only=True
+    )) is False
 
 
 # --- #8 archive_post goto timeout -------------------------------------------
