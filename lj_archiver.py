@@ -2185,23 +2185,48 @@ class YearEpubStore:
     def _migrate_schema_v2(self) -> None:
         """Add v2 columns to a v1 database (idempotent) and stamp
         meta schema_version='2'. Only called on the create=True path;
-        create=False opens never write."""
-        for table, additions in (
-                ("posts", _SCHEMA_V2_POSTS_COLUMNS),
-                ("post_images", _SCHEMA_V2_POST_IMAGES_COLUMNS)):
-            existing = self._table_columns(table)
-            for name, decl in additions:
-                if name not in existing:
-                    self._conn.execute(
-                        f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
-        # Pending-revision images table (H1) for pre-existing venues.
-        self._conn.execute(_PENDING_POST_IMAGES_DDL)
-        self._conn.execute(
-            "INSERT INTO meta(key, value) VALUES ('schema_version', ?)"
-            " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            (EPUB_SCHEMA_VERSION,),
-        )
-        self._conn.commit()
+        create=False opens never write.
+
+        The check-and-alter runs inside one BEGIN IMMEDIATE
+        transaction (re-checking the columns under the write lock),
+        so concurrent creators serialize instead of racing ALTERs;
+        a 'duplicate column' error means a peer already migrated
+        and is swallowed as already-migrated."""
+        # End any implicit transaction left by executescript so
+        # BEGIN IMMEDIATE can start cleanly.
+        if self._conn.in_transaction:
+            self._conn.commit()
+        try:
+            self._conn.execute("BEGIN IMMEDIATE")
+            for table, additions in (
+                    ("posts", _SCHEMA_V2_POSTS_COLUMNS),
+                    ("post_images", _SCHEMA_V2_POST_IMAGES_COLUMNS)):
+                existing = self._table_columns(table)
+                for name, decl in additions:
+                    if name not in existing:
+                        try:
+                            self._conn.execute(
+                                f"ALTER TABLE {table} ADD COLUMN "
+                                f"{name} {decl}")
+                        except sqlite3.OperationalError as e:
+                            if "duplicate column" not in str(e).lower():
+                                raise
+            # Pending-revision images table (H1) for old venues.
+            self._conn.execute(_PENDING_POST_IMAGES_DDL)
+            self._conn.execute(
+                "INSERT INTO meta(key, value)"
+                " VALUES ('schema_version', ?)"
+                " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (EPUB_SCHEMA_VERSION,),
+            )
+            self._conn.commit()
+        except sqlite3.OperationalError as e:
+            self._conn.rollback()
+            if "duplicate column" not in str(e).lower():
+                raise
+        except BaseException:
+            self._conn.rollback()
+            raise
 
     def set_source_status(self, post_id, status) -> bool:
         """Set posts.source_status for one row; True if a row matched."""
@@ -4964,6 +4989,46 @@ def _read_raw_checkpoint(path: Path) -> dict:
     return data if isinstance(data, dict) else {}
 
 
+def _save_checkpoint_locked(base_dir: Path, checkpoint: dict) -> None:
+    """Save without acquiring the checkpoint lock.
+
+    The caller must already hold ``_checkpoint_lock(base_dir)``
+    (a second fd flock would deadlock). Same merge/atomic-write/
+    converge semantics as ``save_checkpoint``.
+    """
+    path = base_dir / CHECKPOINT_FILE
+    merged = merge_checkpoints(_read_raw_checkpoint(path), checkpoint)
+    # Private in-memory keys (starting with "_") never persist.
+    to_save = {
+        k: v for k, v in merged.items() if not k.startswith("_")
+    }
+    tmp_path = path.with_name(
+        f"{path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex}")
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            f.write(json.dumps(to_save, indent=2, ensure_ascii=False))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+        try:
+            dir_fd = os.open(base_dir, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
+    except Exception as e:
+        logger.error(f"Failed to save checkpoint: {e}", exc_info=True)
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise
+    _converge_checkpoint(checkpoint, merged)
+    logger.debug("Checkpoint saved")
+
+
 def save_checkpoint(base_dir: Path, checkpoint: dict) -> None:
     """Save checkpoint atomically, merging with the on-disk state.
 
@@ -4976,41 +5041,55 @@ def save_checkpoint(base_dir: Path, checkpoint: dict) -> None:
     progress was not persisted) and ``checkpoint`` is left
     unmodified.
     """
-    path = base_dir / CHECKPOINT_FILE
     with _checkpoint_lock(base_dir):
-        merged = merge_checkpoints(_read_raw_checkpoint(path),
-                                   checkpoint)
-        # Private in-memory keys (starting with "_") never persist.
-        to_save = {
-            k: v for k, v in merged.items() if not k.startswith("_")
-        }
-        tmp_path = path.with_name(
-            f"{path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex}")
-        try:
-            with open(tmp_path, "w", encoding="utf-8") as f:
-                f.write(json.dumps(to_save, indent=2,
-                                   ensure_ascii=False))
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp_path, path)
-            try:
-                dir_fd = os.open(base_dir, os.O_RDONLY)
-                try:
-                    os.fsync(dir_fd)
-                finally:
-                    os.close(dir_fd)
-            except OSError:
-                pass
-        except Exception as e:
-            logger.error(f"Failed to save checkpoint: {e}",
-                         exc_info=True)
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except Exception:
-                pass
-            raise
-        _converge_checkpoint(checkpoint, merged)
-        logger.debug("Checkpoint saved")
+        _save_checkpoint_locked(base_dir, checkpoint)
+
+
+def _ensure_checkpoint_owner(base_dir: Path, checkpoint: dict,
+                             username: str, start_year=None,
+                             end_year=None) -> bool:
+    """Atomically claim a fresh archive for ``username`` at startup.
+
+    Under the checkpoint lock, re-read the RAW on-disk checkpoint:
+    a stored foreign owner (canonical compare) refuses (False,
+    disk untouched); a stored canonical-equal owner proceeds
+    without touching disk; no stored owner persists the initial
+    checkpoint NOW (first writer wins — a concurrent second
+    process with a different username then sees the stored owner
+    at its locked re-check and is refused before downloading).
+    Memory is converged by the locked save. Years default to the
+    checkpoint meta years (or 0) when not given by the caller.
+    """
+    path = Path(base_dir) / CHECKPOINT_FILE
+    with _checkpoint_lock(base_dir):
+        raw = _read_raw_checkpoint(path)
+        if foreign_checkpoint_owner(raw, username) is not None:
+            return False
+        meta = raw.get("meta") if isinstance(raw, dict) else None
+        stored = meta.get("username") if isinstance(meta, dict) else None
+        if isinstance(stored, str) and stored.strip():
+            return True  # canonical-equal owner already on disk
+        mem_meta = checkpoint.get("meta") \
+            if isinstance(checkpoint, dict) else None
+        if not isinstance(mem_meta, dict):
+            mem_meta = {}
+        if not isinstance(start_year, int) \
+                or isinstance(start_year, bool):
+            start_year = mem_meta.get("start_year")
+            if not isinstance(start_year, int) \
+                    or isinstance(start_year, bool):
+                start_year = 0
+        if not isinstance(end_year, int) \
+                or isinstance(end_year, bool):
+            end_year = mem_meta.get("end_year")
+            if not isinstance(end_year, int) \
+                    or isinstance(end_year, bool):
+                end_year = 0
+        refresh_checkpoint_meta(checkpoint, username,
+                                start_year, end_year)
+        _save_checkpoint_locked(base_dir, checkpoint)
+        return True
+
 
 # -------------------- Month ledger (schema v2) --------------------
 
@@ -9651,6 +9730,29 @@ async def run(args):
         # kept so the invariant below does not depend on that proof.
         base_dir.mkdir(parents=True, exist_ok=True)
 
+    # Atomic owner init (writable modes only): claim a fresh
+    # archive on disk NOW under the checkpoint lock, so a second
+    # process started with a different --username (whose in-memory
+    # load raced the first writer) is refused here — before the
+    # browser and before recovery — instead of silently converging
+    # via the disk-username-wins merge rule at first save.
+    if not getattr(args, "read_only", False):
+        if not _ensure_checkpoint_owner(
+                base_dir, checkpoint, args.username,
+                args.start_year, args.end_year):
+            disk_owner = foreign_checkpoint_owner(
+                _read_raw_checkpoint(base_dir / CHECKPOINT_FILE),
+                args.username)
+            logger.error(
+                f"Archive directory {base_dir} already belongs to "
+                f"user '{disk_owner}' (stored in checkpoint.json), "
+                f"but --username '{args.username}' was given. "
+                "Refusing to mix two journals in one archive "
+                "directory. Use a separate --output directory per "
+                f"journal, or run with --username {disk_owner} "
+                "for this directory.")
+            return 1
+
     # Remove pre-flock lease litter (*.claim) from older versions.
     # Flock .lock files are stable and never deleted. Writable
     # modes only — read-only runs must modify nothing.
@@ -9734,10 +9836,28 @@ async def run(args):
         )
         for fmt in enabled_formats:
             stats.set_total(fmt, total)
+        # First-pass busy posts ((idx, post_info)), for the reclaim
+        # pass after the main loop.
+        skipped_posts = []
 
         with tqdm(total=total, desc="Archiving posts",
                   unit="post") as pbar:
-            for idx, post_info in enumerate(checkpoint["posts"], 1):
+            async def _process_one(post_info, idx, *, is_reclaim=False,
+                                   pos=None, count=None):
+                """Claim + archive one post; True = stop (strict).
+
+                Reused by the main pass and the reclaim pass.
+                ``pos``/``count`` gate the rate-limit sleep (after
+                every item except the last of its own pass).
+                """
+                nonlocal success_count, failed_count, skipped_shared
+                nonlocal strict_abort, refresh_checked
+                nonlocal refresh_unchanged, refresh_changed
+                nonlocal refresh_failed, refresh_unavailable
+                if pos is None:
+                    pos = idx
+                if count is None:
+                    count = total
                 claim_identity = None
                 if not args.read_only:
                     claim_identity = post_identity_key(post_info)
@@ -9749,29 +9869,69 @@ async def run(args):
                         logger.error(
                             f"Cannot claim post {claim_url}: {e}")
                         _record_failure(checkpoint, claim_url, str(e))
+                        if is_reclaim:
+                            # Undo the first-pass provisional skip
+                            # exclusion from the format denominators.
+                            for fmt in enabled_formats:
+                                stats.rows[fmt]["total"] += 1
                         stats.record_result({}, enabled_formats)
                         failed_count += 1
                         stats.partially_archived += 1
-                        pbar.update(1)
+                        if not is_reclaim:
+                            pbar.update(1)
                         if strict:
                             logger.error(
                                 "Stopping after first failure "
                                 "(--strict)")
                             strict_abort = True
-                            break
-                        if idx % CHECKPOINT_SAVE_EVERY == 0:
+                            return True
+                        if not is_reclaim \
+                                and idx % CHECKPOINT_SAVE_EVERY == 0:
                             save_checkpoint(base_dir, checkpoint)
-                        continue
+                        return False
                     if claim == "busy":
+                        url = str(post_info.get("url") or "")
+                        if is_reclaim:
+                            # Still claimed at the reclaim pass:
+                            # counts as a failure (honest exit 1).
+                            # skipped_shared keeps counting the
+                            # first-pass skip, so both summary
+                            # lines appear for this post.
+                            logger.error(
+                                "Post still claimed by another "
+                                f"process at reclaim pass: {url}")
+                            _record_failure(
+                                checkpoint, url,
+                                "still claimed by another process "
+                                "(reclaim pass)")
+                            for fmt in enabled_formats:
+                                stats.rows[fmt]["total"] += 1
+                            stats.record_result({}, enabled_formats)
+                            failed_count += 1
+                            stats.partially_archived += 1
+                            if strict:
+                                logger.error(
+                                    "Stopping after first failure "
+                                    "(--strict)")
+                                strict_abort = True
+                                return True
+                            return False
                         skipped_shared += 1
                         stats.skipped_shared += 1
+                        skipped_posts.append((idx, post_info))
                         for fmt in enabled_formats:
                             stats.rows[fmt]["total"] -= 1
                         logger.info(
                             "Skipping post claimed by another "
                             f"process: {post_info.get('url', '')}")
                         pbar.update(1)
-                        continue
+                        return False
+                    if is_reclaim:
+                        # Reclaimed: re-include the post in the
+                        # format denominators (the skip excluded it
+                        # provisionally) before recording outcomes.
+                        for fmt in enabled_formats:
+                            stats.rows[fmt]["total"] += 1
                 is_refresh_candidate = False
                 if refresh_enabled:
                     if refresh_posts_all:
@@ -9869,18 +10029,21 @@ async def run(args):
                         refresh_failed += 1
                         refresh_post_failed = True
 
-                pbar.update(1)
+                # Reclaimed posts were already counted by the bar
+                # at their first-pass skip.
+                if not is_reclaim:
+                    pbar.update(1)
                 if strict and is_refresh_candidate and refresh_post_failed:
                     logger.error(
                         "Stopping after first refresh failure (--strict)")
                     strict_abort = True
-                    break
+                    return True
                 if strict and not permanent_gap \
                         and not _post_fully_archived(result):
                     logger.error(
                         "Stopping after first failure (--strict)")
                     strict_abort = True
-                    break
+                    return True
                 # Periodic saves: EPUB sources live in the yearly
                 # SQLite stores (durable per post), so serializing
                 # the checkpoint after every post is wasted work. A
@@ -9896,8 +10059,26 @@ async def run(args):
                         v == "reused" for k, v in result.items()
                         if k in FormatStats.FORMATS
                     ))
-                if idx < total and not all_reused:
+                if pos < count and not all_reused:
                     await asyncio.sleep(DEFAULT_RATE_LIMIT)
+                return False
+
+            for idx, post_info in enumerate(checkpoint["posts"], 1):
+                if await _process_one(post_info, idx):
+                    break
+
+            # Second-pass reclaim: retry each first-pass busy post
+            # once. Acquired posts are processed normally (same
+            # body); still-busy posts count as failed (see above).
+            if skipped_posts and not strict_abort:
+                logger.info(
+                    f"Reclaim pass: retrying {len(skipped_posts)} "
+                    "post(s) skipped as claimed")
+                for pos, (sidx, spost) in enumerate(skipped_posts, 1):
+                    if await _process_one(
+                            spost, sidx, is_reclaim=True, pos=pos,
+                            count=len(skipped_posts)):
+                        break
 
         # Final save so a completed run persists all progress
         # (read-only runs never modify the checkpoint).

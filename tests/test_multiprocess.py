@@ -715,7 +715,9 @@ def test_run_skips_post_claimed_by_peer_then_processes_after_unlock(
     identity1 = lj_archiver.post_identity_key(post1)
     claim1, peer_fh = _flock_claim(tmp_path, identity1)
     try:
-        assert asyncio.run(lj_archiver.run(_make_args(tmp_path))) == 0
+        # M4: the reclaim pass retries the skipped post, finds it
+        # still claimed, and counts it as failed -> exit 1.
+        assert asyncio.run(lj_archiver.run(_make_args(tmp_path))) == 1
         assert calls == [url2]
         log = _log_text(tmp_path)
         assert "Skipped (claimed by another process): 1" in log
@@ -1335,3 +1337,248 @@ def test_load_normalizes_partial_and_junk_tombstones(tmp_path):
                     encoding="utf-8")
     assert load_checkpoint(tmp_path)["tombstones"] == {
         "failed": {}, "failures": {}, "pending": {}}
+
+
+# ===========================================================================
+# M4: atomic owner init, transactional SQLite migration, reclaim pass
+# ===========================================================================
+
+# --- atomic checkpoint owner init -------------------------------------------
+
+def test_owner_init_persists_immediately_on_fresh_dir(tmp_path):
+    cp = _empty_checkpoint()
+    assert lj_archiver._ensure_checkpoint_owner(
+        tmp_path, cp, "alice", 2020, 2021) is True
+    # Disk meta is persisted NOW, not at the first later save.
+    assert _raw(tmp_path)["meta"] == {
+        "username": "alice", "start_year": 2020, "end_year": 2021}
+    assert cp["meta"]["username"] == "alice"
+
+
+def test_owner_init_second_user_refused_disk_unchanged(tmp_path):
+    assert lj_archiver._ensure_checkpoint_owner(
+        tmp_path, _empty_checkpoint(), "alice", 2020, 2021) is True
+    before = (tmp_path / lj_archiver.CHECKPOINT_FILE).read_bytes()
+    cp_b = _empty_checkpoint()
+    assert lj_archiver._ensure_checkpoint_owner(
+        tmp_path, cp_b, "bob", 2020, 2021) is False
+    assert (tmp_path / lj_archiver.CHECKPOINT_FILE).read_bytes() == before
+    assert _raw(tmp_path)["meta"]["username"] == "alice"
+
+
+def test_owner_init_canonical_variant_proceeds(tmp_path):
+    assert lj_archiver._ensure_checkpoint_owner(
+        tmp_path, _empty_checkpoint(), "Alice_Smith", 2020, 2021) is True
+    before = (tmp_path / lj_archiver.CHECKPOINT_FILE).read_bytes()
+    assert lj_archiver._ensure_checkpoint_owner(
+        tmp_path, _empty_checkpoint(), "alice-smith", 2020, 2021) is True
+    # The first writer's raw username stays on disk.
+    assert (tmp_path / lj_archiver.CHECKPOINT_FILE).read_bytes() == before
+    assert _raw(tmp_path)["meta"]["username"] == "Alice_Smith"
+
+
+def test_run_foreign_disk_owner_refused_before_browser(
+        tmp_path, monkeypatch):
+    from test_run import _make_args
+
+    save_checkpoint(tmp_path, _cp(
+        meta={"username": "bob", "start_year": 2020, "end_year": 2020}))
+    before = (tmp_path / lj_archiver.CHECKPOINT_FILE).read_bytes()
+
+    def exploding_playwright():
+        raise AssertionError("browser must not launch")
+
+    monkeypatch.setattr(lj_archiver, "async_playwright",
+                        exploding_playwright)
+    assert asyncio.run(lj_archiver.run(_make_args(tmp_path))) == 1
+    assert (tmp_path / lj_archiver.CHECKPOINT_FILE).read_bytes() == before
+
+
+# --- SQLite migration transaction ---------------------------------------------
+
+_M4_V1_SCHEMA = """
+CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE posts (
+    id TEXT PRIMARY KEY, url TEXT, year INTEGER NOT NULL,
+    title TEXT NOT NULL, date TEXT NOT NULL, html TEXT NOT NULL,
+    content_sha256 TEXT NOT NULL, captured_at TEXT NOT NULL);
+CREATE TABLE images (
+    sha256 TEXT PRIMARY KEY, relative_path TEXT NOT NULL,
+    mime_type TEXT NOT NULL, size_bytes INTEGER NOT NULL);
+CREATE TABLE post_images (
+    post_id TEXT NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+    ordinal INTEGER NOT NULL, source_url TEXT NOT NULL,
+    image_sha256 TEXT REFERENCES images(sha256), status TEXT NOT NULL,
+    attempt_count INTEGER NOT NULL DEFAULT 0, last_error TEXT,
+    PRIMARY KEY (post_id, ordinal));
+"""
+
+
+def _seed_v1_db(tmp_path, year=2024):
+    db = lj_archiver.epub_db_path(tmp_path, year)
+    db.parent.mkdir(parents=True)
+    conn = sqlite3.connect(str(db))
+    try:
+        conn.executescript(_M4_V1_SCHEMA)
+        conn.execute("INSERT INTO meta VALUES ('schema_version', '1')")
+        conn.execute(
+            "INSERT INTO posts VALUES ('abc', ?, 2024, 'T',"
+            " '2024-03-10 10:00', '<p>hi</p>', ?, '2024-03-11T00:00:00Z')",
+            ("https://alice.livejournal.com/abc.html",
+             hashlib.sha256(b"<p>hi</p>").hexdigest()))
+        conn.commit()
+    finally:
+        conn.close()
+    return db
+
+
+def test_migration_v1_db_opened_twice_sequentially(tmp_path):
+    _seed_v1_db(tmp_path)
+    for _ in range(2):
+        with lj_archiver.YearEpubStore(tmp_path, 2024,
+                                       create=True) as store:
+            cols = [r[1] for r in store._conn.execute(
+                "PRAGMA table_info(posts)")]
+            assert len(cols) == len(set(cols))  # each column once
+            for name, _decl in lj_archiver._SCHEMA_V2_POSTS_COLUMNS:
+                assert name in cols
+            img_cols = [r[1] for r in store._conn.execute(
+                "PRAGMA table_info(post_images)")]
+            for name, _decl in lj_archiver._SCHEMA_V2_POST_IMAGES_COLUMNS:
+                assert name in img_cols
+            assert store._read_schema_version() == "2"
+            assert store.get_post("abc")["title"] == "T"
+
+
+def test_migration_check_and_alter_inside_transaction(
+        tmp_path, monkeypatch):
+    _seed_v1_db(tmp_path)
+    seen = []
+    orig = lj_archiver.YearEpubStore._table_columns
+
+    def spy(self, table):
+        seen.append(self._conn.in_transaction)
+        return orig(self, table)
+
+    monkeypatch.setattr(lj_archiver.YearEpubStore, "_table_columns", spy)
+    with lj_archiver.YearEpubStore(tmp_path, 2024, create=True):
+        pass
+    assert seen and all(seen)  # BEGIN IMMEDIATE held during check+alter
+
+
+def test_migration_tolerates_duplicate_column_race(tmp_path, monkeypatch):
+    # A peer that migrated between our column check and ALTER leaves
+    # us with a stale empty column snapshot: duplicate-column errors
+    # must be swallowed as already-migrated, not crash the open.
+    with lj_archiver.YearEpubStore(tmp_path, 2024, create=True):
+        pass
+    orig = lj_archiver.YearEpubStore._table_columns
+    calls = {"n": 0}
+
+    def stale_once(self, table):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return set()
+        return orig(self, table)
+
+    monkeypatch.setattr(lj_archiver.YearEpubStore, "_table_columns",
+                        stale_once)
+    with lj_archiver.YearEpubStore(tmp_path, 2024, create=True) as store:
+        cols = {r[1] for r in store._conn.execute(
+            "PRAGMA table_info(posts)")}
+        assert {"fingerprint", "pending_html"} <= cols
+        assert store._read_schema_version() == "2"
+
+
+# --- second-pass reclaim of skipped posts --------------------------------------
+
+def _counting_acquire(mode):
+    """Fake acquire_post_claim; mode: 'busy-then-real'|'busy'|'err2'."""
+    real = lj_archiver.acquire_post_claim
+    counts = {}
+    order = []
+
+    def fake(base_dir, identity, *args, **kwargs):
+        counts[identity] = counts.get(identity, 0) + 1
+        order.append(identity)
+        if mode == "busy":
+            return "busy"
+        if counts[identity] == 1:
+            return "busy"
+        if mode == "err2":
+            raise OSError("claims dir vanished")
+        return real(base_dir, identity)
+
+    return fake, counts, order
+
+
+def test_run_reclaim_processes_post_released_after_first_pass(
+        tmp_path, monkeypatch):
+    from test_run import _make_args, _post, _setup_with_posts
+
+    url1 = "https://alice.livejournal.com/2020/01/01/1.html"
+    url2 = "https://alice.livejournal.com/2020/01/02/2.html"
+    post1, post2 = _post(url1), _post(url2)
+    calls = _setup_with_posts(
+        tmp_path, monkeypatch, [post1, post2], {url1: True, url2: True})
+    fake, _counts, _order = _counting_acquire("busy-then-real")
+    monkeypatch.setattr(lj_archiver, "acquire_post_claim", fake)
+
+    assert asyncio.run(lj_archiver.run(_make_args(tmp_path))) == 0
+    # Main pass archived nothing (both busy); reclaim pass got both,
+    # in original order.
+    assert calls == [url1, url2]
+    # First-pass skips still counted in the summary.
+    assert "Skipped (claimed by another process): 2" in _log_text(tmp_path)
+
+
+def test_run_reclaim_still_busy_counts_failed_exit1(tmp_path, monkeypatch):
+    from test_run import _make_args, _post, _setup_with_posts
+
+    url = "https://alice.livejournal.com/2020/01/01/1.html"
+    calls = _setup_with_posts(tmp_path, monkeypatch, [_post(url)],
+                              {url: True})
+    fake, _counts, _order = _counting_acquire("busy")
+    monkeypatch.setattr(lj_archiver, "acquire_post_claim", fake)
+
+    assert asyncio.run(lj_archiver.run(_make_args(tmp_path))) == 1
+    assert calls == []  # archive_post never attempted
+    log = _log_text(tmp_path)
+    assert "Skipped (claimed by another process): 1" in log
+    assert "Partially archived: 1" in log
+
+
+def test_run_reclaim_strict_still_busy_stops_second_pass(
+        tmp_path, monkeypatch):
+    from test_run import _make_args, _post, _setup_with_posts
+
+    url1 = "https://alice.livejournal.com/2020/01/01/1.html"
+    url2 = "https://alice.livejournal.com/2020/01/02/2.html"
+    post1, post2 = _post(url1), _post(url2)
+    calls = _setup_with_posts(
+        tmp_path, monkeypatch, [post1, post2], {url1: True, url2: True})
+    fake, _counts, order = _counting_acquire("busy")
+    monkeypatch.setattr(lj_archiver, "acquire_post_claim", fake)
+    args = _make_args(tmp_path)
+    args.strict = True
+
+    assert asyncio.run(lj_archiver.run(args)) == 1
+    assert calls == []
+    id1 = lj_archiver.post_identity_key(post1)
+    id2 = lj_archiver.post_identity_key(post2)
+    # First pass tries both; the reclaim pass stops after the first
+    # still-busy post under --strict.
+    assert order == [id1, id2, id1]
+
+
+def test_run_reclaim_acquire_oserror_counts_failed(tmp_path, monkeypatch):
+    from test_run import _make_args, _post, _setup_with_posts
+
+    url = "https://alice.livejournal.com/2020/01/01/1.html"
+    calls = _setup_with_posts(tmp_path, monkeypatch, [_post(url)],
+                              {url: True})
+    fake, _counts, _order = _counting_acquire("err2")
+    monkeypatch.setattr(lj_archiver, "acquire_post_claim", fake)
+
+    assert asyncio.run(lj_archiver.run(_make_args(tmp_path))) == 1
+    assert calls == []
