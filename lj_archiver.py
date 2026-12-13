@@ -365,22 +365,125 @@ async def retry_async(
             )
             await asyncio.sleep(delay)
 
-async def embed_images_and_save(soup: BeautifulSoup, md_post_dir: Path, date_str: str, write_files: bool = True) -> tuple[int, list[tuple[str, str]]]:
-    """Download images for Markdown post and rewrite img src locally.
+RETRYABLE_HTTP_STATUSES = frozenset({408, 425, 429})
+RETRY_AFTER_CAP_SECONDS = 120.0
 
-    Images that fail after retries are skipped: the result is partial
-    by design, and the caller still marks the post done (see README,
-    "Images That Fail to Download", for how to force a retry).
+
+def _parse_retry_after(value) -> float | None:
+    """Parse a Retry-After header (delta-seconds or HTTP-date), capped."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        return min(max(float(int(text)), 0.0), RETRY_AFTER_CAP_SECONDS)
+    except (TypeError, ValueError):
+        pass
+    try:
+        from email.utils import parsedate_to_datetime
+        when = parsedate_to_datetime(text)
+    except (TypeError, ValueError):
+        return None
+    if when is None:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=datetime.timezone.utc)
+    delta = (when - datetime.datetime.now(datetime.timezone.utc)).total_seconds()
+    return min(max(delta, 0.0), RETRY_AFTER_CAP_SECONDS)
+
+
+async def _fetch_image(src: str) -> dict:
+    """Download one image applying the retry policy (assignment §9).
+
+    Retryable: request exceptions (connection/timeout) and HTTP
+    408/425/429/5xx (honoring Retry-After, else exponential backoff
+    RETRY_DELAY * 2**attempt). Other non-200 statuses (404/410/...)
+    are "unavailable" after a single attempt in this run. Every
+    failed attempt is logged with URL and attempt number.
+    """
+    headers = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
+                      'AppleWebKit/537.36'
+    }
+    for attempt in range(MAX_RETRIES):
+        try:
+            r = await asyncio.to_thread(requests.get, src, timeout=15,
+                                        headers=headers)
+        except requests.RequestException as e:
+            if attempt < MAX_RETRIES - 1:
+                delay = RETRY_DELAY * (2 ** attempt)
+                logger.warning(
+                    f"Image download attempt {attempt + 1}/{MAX_RETRIES} "
+                    f"failed for {src}: {e}. Retrying in {delay}s..."
+                )
+                await asyncio.sleep(delay)
+                continue
+            logger.error(
+                f"Image download failed for {src} after "
+                f"{attempt + 1} attempts: {e}"
+            )
+            return {"data": None, "status": "retryable_failed",
+                    "error": str(e), "attempts": attempt + 1}
+        if r.status_code == 200:
+            return {"data": r.content, "status": "downloaded",
+                    "error": "", "attempts": attempt + 1}
+        status = r.status_code
+        retryable = status in RETRYABLE_HTTP_STATUSES or status >= 500
+        if retryable and attempt < MAX_RETRIES - 1:
+            resp_headers = getattr(r, "headers", None) or {}
+            retry_after = _parse_retry_after(
+                resp_headers.get("Retry-After")
+                if hasattr(resp_headers, "get") else None
+            )
+            delay = (retry_after if retry_after is not None
+                     else RETRY_DELAY * (2 ** attempt))
+            logger.warning(
+                f"Image download attempt {attempt + 1}/{MAX_RETRIES} "
+                f"failed for {src}: HTTP {status}. "
+                f"Retrying in {delay}s..."
+            )
+            await asyncio.sleep(delay)
+            continue
+        if retryable:
+            logger.error(
+                f"Image download failed for {src} after "
+                f"{attempt + 1} attempts: HTTP {status}"
+            )
+            return {"data": None, "status": "retryable_failed",
+                    "error": f"HTTP {status}", "attempts": attempt + 1}
+        logger.warning(
+            f"Image unavailable for {src}: HTTP {status} "
+            f"(not retried this run)"
+        )
+        return {"data": None, "status": "unavailable",
+                "error": f"HTTP {status}", "attempts": attempt + 1}
+    return {"data": None, "status": "retryable_failed",
+            "error": "retries exhausted", "attempts": MAX_RETRIES}
+
+
+async def embed_images_and_save(soup: BeautifulSoup, md_post_dir: Path, date_str: str, write_files: bool = True) -> tuple[int, list[dict]]:
+    """Download images for a post and rewrite img srcs locally.
 
     Returns:
-        Tuple of (downloaded_count, list of (filename, base64_data) for EPUB)
+        (downloaded_count, records) where each record is
+        {"ordinal", "source_url", "local_name",
+         "status": "downloaded"|"retryable_failed"|"unavailable",
+         "data": bytes|None, "error": str, "attempts": int}.
+
+    Only downloaded images get their <img src> rewritten to
+    ./images/<local_name>; failed images keep the original src so
+    the gap stays visible. Retryable failures are persisted by the
+    EPUB store and retried on later runs (assignment §9); a post
+    with a permanently unavailable image is still archived (the
+    image gap is reported in statistics, not hidden).
     """
     images_dir = md_post_dir / "images"
     if write_files:
         images_dir.mkdir(exist_ok=True, parents=True)
 
     downloaded = 0
-    epub_images = []
+    records: list[dict] = []
 
     for idx, img_tag in enumerate(soup.find_all("img"), start=1):
         src = img_tag.get("src")
@@ -391,41 +494,31 @@ async def embed_images_and_save(soup: BeautifulSoup, md_post_dir: Path, date_str
         if not src.startswith("http"):
             continue
 
+        ext = Path(urlparse(src).path).suffix or ".jpg"
+        local_name = f"{date_str}-{idx}{ext}"
+        record = {
+            "ordinal": idx, "source_url": src, "local_name": local_name,
+            "status": "retryable_failed", "data": None,
+            "error": "", "attempts": 0,
+        }
         try:
-            ext = Path(urlparse(src).path).suffix or ".jpg"
-            local_name = f"{date_str}-{idx}{ext}"
-            local_path = images_dir / local_name
-
-            # Download with retry (offloaded to a thread so the event
-            # loop is not blocked by the synchronous requests call)
-            for attempt in range(3):
-                try:
-                    r = await asyncio.to_thread(requests.get, src, timeout=15, headers={
-                        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
-                    })
-                    if r.status_code == 200:
-                        image_data = r.content
-                        if write_files:
-                            local_path.write_bytes(image_data)
-                        img_tag['src'] = f"./images/{local_name}"
-                        # Store as base64 for EPUB
-                        epub_images.append((local_name, base64.b64encode(image_data).decode('utf-8')))
-                        downloaded += 1
-                        logger.debug(f"Downloaded image: {local_name}")
-                        break
-                    else:
-                        logger.warning(f"Failed to download image {src}: HTTP {r.status_code}")
-                        break
-                except requests.RequestException as e:
-                    if attempt == 2:
-                        logger.error(f"Failed to download image {src} after 3 attempts: {e}")
-                    else:
-                        await asyncio.sleep(2 ** attempt)
+            outcome = await _fetch_image(src)
+            record.update(outcome)
+            records.append(record)
+            if outcome["status"] == "downloaded":
+                if write_files:
+                    (images_dir / local_name).write_bytes(outcome["data"])
+                img_tag['src'] = f"./images/{local_name}"
+                downloaded += 1
+                logger.debug(f"Downloaded image: {local_name}")
         except Exception as e:
-            logger.error(f"Error processing image {src}: {e}", exc_info=True)
+            logger.error(f"Error processing image {src}: {e}",
+                         exc_info=True)
+            record["error"] = str(e)
+            records.append(record)
             continue
 
-    return downloaded, epub_images
+    return downloaded, records
 
 def convert_pdf_to_pdfa(pdf_path: Path, pdfa_dir: Path) -> Optional[Path]:
     """Convert PDF to PDF/A format using Ghostscript.
@@ -1762,13 +1855,13 @@ async def archive_post(
 
         # Generate Markdown with images and collect EPUB data. Only
         # (re)download images when a needed format is missing.
-        epub_images = []
+        image_records = []
         need_md = "md" in missing_set
         need_epub = "epub" in missing_set
         need_images = need_md or need_epub
         if need_images:
             try:
-                img_count, epub_images = await embed_images_and_save(entry_div, md_post_dir, date_str, write_files=need_md)
+                img_count, image_records = await embed_images_and_save(entry_div, md_post_dir, date_str, write_files=need_md)
 
                 if need_md:
                     md_content = markdownify(str(entry_div), heading_style="ATX")
@@ -1784,6 +1877,14 @@ async def archive_post(
                     created_this_run.add("md")
 
                 if need_epub:
+                    # Interim (Task 6 replaces this with the yearly
+                    # SQLite store): legacy (name, base64) pairs.
+                    epub_images = [
+                        (r["local_name"],
+                         base64.b64encode(r["data"]).decode("utf-8"))
+                        for r in image_records
+                        if r["status"] == "downloaded" and r["data"] is not None
+                    ]
                     epub_entry = {
                         "url": url,
                         "title": stored_title,
