@@ -4446,6 +4446,50 @@ def _release_all_own_claims() -> None:
         _OWN_CLAIMS.discard(path)
 
 
+def _sweep_stale_claims(base_dir, pid=None) -> int:
+    """Delete stale claim files left by dead/hung processes.
+
+    Claims are normally released when their post finishes, and a
+    stale claim is taken over on collision — but a process killed
+    mid-post leaves its claim file behind forever unless something
+    reclaims it. This sweep removes every claim that is not ours
+    and is stale (owner pid dead, or heartbeat mtime older than
+    CLAIM_STALE_SECONDS; torn/unreadable files fall back to the
+    mtime-age rule). Fresh claims of live peers are never touched.
+    Returns the number of files removed. Never raises.
+    """
+    our_pid = os.getpid() if pid is None else int(pid)
+    claims_dir = Path(base_dir) / ".claims"
+    try:
+        entries = list(claims_dir.glob("*.claim"))
+    except OSError:
+        return 0
+    removed = 0
+    for path in entries:
+        if path in _OWN_CLAIMS:
+            continue
+        try:
+            claim_pid, mtime = _read_claim(path)
+            if claim_pid == our_pid or mtime is None:
+                continue
+            age = time.time() - mtime
+            if claim_pid is None:
+                stale = age > CLAIM_STALE_SECONDS
+            else:
+                stale = not _pid_alive(claim_pid) \
+                    or age > CLAIM_STALE_SECONDS
+            if not stale:
+                continue
+            path.unlink()
+            removed += 1
+        except OSError as e:
+            _claims_logger().debug(
+                f"Cannot sweep stale claim {path}: {e}")
+        except Exception as e:  # last-resort guard, sweep never fails a run
+            _claims_logger().debug(f"_sweep_stale_claims failed: {e}")
+    return removed
+
+
 async def _claim_heartbeat_loop(stop_event) -> None:
     """Touch own claims every CLAIM_HEARTBEAT_INTERVAL seconds."""
     while not stop_event.is_set():
@@ -9585,6 +9629,17 @@ async def run(args):
         # Harmless no-op (a suitable base_dir exists by definition);
         # kept so the invariant below does not depend on that proof.
         base_dir.mkdir(parents=True, exist_ok=True)
+
+    # Reclaim claim files left behind by processes that died
+    # mid-post (kill -9, crash, power loss): without this they
+    # would accumulate in .claims/ forever. Writable modes only —
+    # read-only runs must modify nothing.
+    if not getattr(args, "read_only", False):
+        swept = _sweep_stale_claims(base_dir)
+        if swept:
+            logger.info(
+                f"Removed {swept} stale claim file(s) from dead "
+                f"processes in {base_dir / '.claims'}")
 
     # Archive-wide failure recovery: no month collection, selected
     # year range ignored, fully-archived posts never opened.

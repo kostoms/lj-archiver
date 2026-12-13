@@ -1125,3 +1125,73 @@ def test_build_year_epub_tmp_path_unique_per_build(
     leftovers = [p for p in target.parent.iterdir()
                  if ".tmp." in p.name]
     assert leftovers == []
+
+
+# --- _sweep_stale_claims -------------------------------------------------------
+
+def test_sweep_removes_dead_pid_claim(tmp_path, monkeypatch):
+    path = _write_claim(tmp_path, "post:dead", 111)
+    monkeypatch.setattr(lj_archiver, "_pid_alive", lambda pid: False)
+    assert lj_archiver._sweep_stale_claims(tmp_path) == 1
+    assert not path.exists()
+
+
+def test_sweep_keeps_live_fresh_claim(tmp_path, monkeypatch):
+    path = _write_claim(tmp_path, "post:live", 111)
+    monkeypatch.setattr(lj_archiver, "_pid_alive", lambda pid: True)
+    assert lj_archiver._sweep_stale_claims(tmp_path) == 0
+    assert path.is_file()
+
+
+def test_sweep_removes_live_pid_stale_heartbeat(tmp_path, monkeypatch):
+    path = _write_claim(tmp_path, "post:hung", 111, mtime_age=1000)
+    monkeypatch.setattr(lj_archiver, "_pid_alive", lambda pid: True)
+    assert lj_archiver._sweep_stale_claims(tmp_path) == 1
+    assert not path.exists()
+
+
+def test_sweep_keeps_own_claim(tmp_path, monkeypatch):
+    path = _write_claim(tmp_path, "post:own", os.getpid())
+    monkeypatch.setattr(lj_archiver, "_pid_alive", lambda pid: False)
+    assert lj_archiver._sweep_stale_claims(tmp_path) == 0
+    assert path.is_file()
+
+
+def test_sweep_torn_claim_uses_mtime_age(tmp_path, monkeypatch):
+    stale = _write_claim(
+        tmp_path, "post:torn-old", None, raw="{ torn", mtime_age=1000)
+    fresh = _write_claim(tmp_path, "post:torn-new", None, raw="{ torn")
+    monkeypatch.setattr(lj_archiver, "_pid_alive", lambda pid: True)
+    assert lj_archiver._sweep_stale_claims(tmp_path) == 1
+    assert not stale.exists()
+    assert fresh.is_file()
+
+
+def test_sweep_missing_claims_dir_returns_zero(tmp_path):
+    assert lj_archiver._sweep_stale_claims(tmp_path) == 0
+    assert not (tmp_path / ".claims").exists()
+
+
+def test_run_sweeps_stale_claims_at_start(tmp_path, monkeypatch):
+    from test_run import _make_args, _post, _setup_with_posts
+
+    url = "https://alice.livejournal.com/2020/01/01/1.html"
+    calls = _setup_with_posts(
+        tmp_path, monkeypatch, [_post(url)], {url: True})
+    # Leftover from a killed process for a post this run never touches.
+    stale = _write_claim(tmp_path, "post:leftover", 111)
+    monkeypatch.setattr(
+        lj_archiver, "_pid_alive", lambda pid: pid == os.getpid())
+    assert asyncio.run(lj_archiver.run(_make_args(tmp_path))) == 0
+    assert calls == [url]
+    assert not stale.exists()
+
+
+def test_readonly_run_does_not_sweep_claims(tmp_path, monkeypatch):
+    from test_readonly import _run_level_setup
+
+    args, _url = _run_level_setup(tmp_path, monkeypatch, with_book=True)
+    stale = _write_claim(tmp_path, "post:leftover", 111)
+    monkeypatch.setattr(lj_archiver, "_pid_alive", lambda pid: False)
+    assert asyncio.run(lj_archiver.run(args)) == 0
+    assert stale.is_file()
