@@ -798,10 +798,16 @@ async def embed_images_and_save(soup: BeautifulSoup, md_post_dir: Path, date_str
             "ordinal": idx, "source_url": src, "local_name": local_name,
             "status": "retryable_failed", "data": None,
             "error": "", "attempts": 0,
+            "alt_text": img_tag.get("alt") or "",
+            "kind": None, "next_retry_at": None,
         }
         try:
             outcome = await _fetch_image(src)
             record.update(outcome)
+            kind, nxt = _image_kind_and_retry(
+                record["status"], record["error"], record["attempts"])
+            record["kind"] = kind
+            record["next_retry_at"] = nxt
             records.append(record)
             if outcome["status"] == "downloaded":
                 if write_files:
@@ -813,6 +819,10 @@ async def embed_images_and_save(soup: BeautifulSoup, md_post_dir: Path, date_str
             logger.error(f"Error processing image {src}: {e}",
                          exc_info=True)
             record["error"] = str(e)
+            kind, nxt = _image_kind_and_retry(
+                record["status"], str(e), record["attempts"])
+            record["kind"] = kind
+            record["next_retry_at"] = nxt
             records.append(record)
             continue
 
@@ -903,8 +913,8 @@ def write_warc(path: Path, url: str, html: str, date_iso: str) -> None:
 #   epub/<year>/<UserName>.<year>.epub       built book (Task 8)
 EPUB_YEAR_DIRNAME = "epub"
 EPUB_DB_FILENAME = "index.sqlite3"
-EPUB_SCHEMA_VERSION = "1"
-EPUB_SUPPORTED_SCHEMA_VERSIONS = frozenset({"1"})
+EPUB_SCHEMA_VERSION = "2"
+EPUB_SUPPORTED_SCHEMA_VERSIONS = frozenset({"1", "2"})
 
 _YEAR_SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -919,7 +929,11 @@ CREATE TABLE IF NOT EXISTS posts (
     date TEXT NOT NULL,
     html TEXT NOT NULL,
     content_sha256 TEXT NOT NULL,
-    captured_at TEXT NOT NULL
+    captured_at TEXT NOT NULL,
+    fingerprint TEXT,
+    last_checked_at TEXT,
+    source_status TEXT,
+    comment_count INTEGER
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_posts_url
     ON posts(url) WHERE url IS NOT NULL;
@@ -938,9 +952,29 @@ CREATE TABLE IF NOT EXISTS post_images (
     status TEXT NOT NULL,
     attempt_count INTEGER NOT NULL DEFAULT 0,
     last_error TEXT,
+    alt_text TEXT,
+    consumers TEXT NOT NULL DEFAULT 'epub,md',
+    next_retry_at TEXT,
+    kind TEXT,
     PRIMARY KEY (post_id, ordinal)
 );
 """
+
+# Schema v2 additions (Ruling 4), applied to v1 DBs via ALTER TABLE
+# when opened with create=True. comment_count was reserved here for
+# the F5 comments work.
+_SCHEMA_V2_POSTS_COLUMNS = (
+    ("fingerprint", "TEXT"),
+    ("last_checked_at", "TEXT"),
+    ("source_status", "TEXT"),
+    ("comment_count", "INTEGER"),
+)
+_SCHEMA_V2_POST_IMAGES_COLUMNS = (
+    ("alt_text", "TEXT"),
+    ("consumers", "TEXT NOT NULL DEFAULT 'epub,md'"),
+    ("next_retry_at", "TEXT"),
+    ("kind", "TEXT"),
+)
 
 
 def epub_year_dir(base_dir, year) -> Path:
@@ -1008,10 +1042,84 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
         raise
 
 
+_UNSET_SENTINEL = object()
+
+
+def _image_row_due(row, include_permanent, now_dt) -> bool:
+    """Due-for-retry predicate for one post_images row dict."""
+    kind = row.get("kind")
+    status = row.get("status")
+    if kind == "blocked":
+        return False
+    if kind == "permanent" or (kind is None and status == "unavailable"):
+        return bool(include_permanent)
+    next_retry_at = row.get("next_retry_at")
+    if not next_retry_at:
+        return True
+    due_dt = _parse_iso_datetime(next_retry_at)
+    if due_dt is None:
+        return True
+    moment = now_dt or datetime.datetime.now(datetime.timezone.utc)
+    return due_dt <= moment
+
+
+def _image_kind_and_retry(status, error, attempts):
+    """(kind, next_retry_at) for an image outcome; downloaded -> (None, None)."""
+    if status == "downloaded":
+        return None, None
+    kind = classify_failure("image", message=str(error or ""))
+    next_retry_at = None
+    if kind in ("transient", "suspect"):
+        base = datetime.datetime.now(datetime.timezone.utc)
+        nxt = base + datetime.timedelta(
+            seconds=failure_backoff_seconds(attempts))
+        next_retry_at = nxt.isoformat()
+    return kind, next_retry_at
+
+
+def pending_image_retries(store, include_permanent=False, now=None,
+                          post_id=None):
+    """Module-level wrapper: due failed image rows in ``store``."""
+    return store.pending_image_retries(
+        post_id, include_permanent=include_permanent, now=now)
+
+
+def record_image_result(store, post_id, ordinal, **fields):
+    """Module-level wrapper around YearEpubStore.record_image_result.
+
+    Accepts friendly field names: sha256/sha/image_sha256, status,
+    error/last_error, attempts/attempt_count, mime_type, size_bytes,
+    relative_path, kind, next_retry_at, alt_text, consumers.
+    """
+    sha = fields.pop("sha256", None)
+    if sha is None:
+        sha = fields.pop("sha", None)
+    if sha is None:
+        sha = fields.pop("image_sha256", None)
+    else:
+        fields.pop("sha", None)
+        fields.pop("image_sha256", None)
+    error = fields.pop("error", None)
+    if error is None:
+        error = fields.pop("last_error", None)
+    else:
+        fields.pop("last_error", None)
+    attempts = fields.pop("attempts", None)
+    if attempts is None:
+        attempts = fields.pop("attempt_count", None)
+    else:
+        fields.pop("attempt_count", None)
+    return store.record_image_result(
+        post_id, ordinal, sha, fields.pop("status", None), error,
+        attempts, fields.pop("mime_type", None),
+        fields.pop("size_bytes", None),
+        fields.pop("relative_path", None), **fields)
+
+
 class YearEpubStore:
     """Per-year SQLite EPUB source store (stdlib sqlite3 only).
 
-    create=True: opens/creates the DB (schema v1) under
+    create=True: opens/creates the DB (schema v2, migrating v1) under
     epub/<year>/epub-data/. create=False: opens an existing DB
     read-only (URI mode=ro); a missing DB yields a missing-state
     store whose reads return empty/False and which creates nothing
@@ -1033,15 +1141,14 @@ class YearEpubStore:
             # Default (DELETE) journal mode: read-only opens must
             # create no -wal/-shm sidecar files.
             self._conn.executescript(_YEAR_SCHEMA)
+            existing_version = self._read_schema_version()
+            if existing_version is None or \
+                    existing_version in EPUB_SUPPORTED_SCHEMA_VERSIONS:
+                # Fresh or v1/v2 DB: migrate in place to v2. A future
+                # schema version must be refused untouched (below).
+                self._migrate_schema_v2()
             version = self._read_schema_version()
-            if version is None:
-                self._conn.execute(
-                    "INSERT OR IGNORE INTO meta(key, value) VALUES"
-                    " ('schema_version', ?)",
-                    (EPUB_SCHEMA_VERSION,),
-                )
-                self._conn.commit()
-            elif version not in EPUB_SUPPORTED_SCHEMA_VERSIONS:
+            if version not in EPUB_SUPPORTED_SCHEMA_VERSIONS:
                 self.close()
                 raise RuntimeError(
                     f"EPUB database {self.db_path} has schema "
@@ -1078,6 +1185,39 @@ class YearEpubStore:
             "SELECT value FROM meta WHERE key = 'schema_version'"
         ).fetchone()
         return row[0] if row else None
+
+    def _table_columns(self, table) -> set:
+        rows = self._conn.execute(f"PRAGMA table_info({table})").fetchall()
+        return {r[1] for r in rows}
+
+    def _migrate_schema_v2(self) -> None:
+        """Add v2 columns to a v1 database (idempotent) and stamp
+        meta schema_version='2'. Only called on the create=True path;
+        create=False opens never write."""
+        for table, additions in (
+                ("posts", _SCHEMA_V2_POSTS_COLUMNS),
+                ("post_images", _SCHEMA_V2_POST_IMAGES_COLUMNS)):
+            existing = self._table_columns(table)
+            for name, decl in additions:
+                if name not in existing:
+                    self._conn.execute(
+                        f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+        self._conn.execute(
+            "INSERT INTO meta(key, value) VALUES ('schema_version', ?)"
+            " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (EPUB_SCHEMA_VERSION,),
+        )
+        self._conn.commit()
+
+    def set_source_status(self, post_id, status) -> bool:
+        """Set posts.source_status for one row; True if a row matched."""
+        if self._conn is None:
+            return False
+        with self._conn:
+            cur = self._conn.execute(
+                "UPDATE posts SET source_status = ? WHERE id = ?",
+                (status, post_id))
+        return cur.rowcount > 0
 
     def close(self):
         if self._conn is not None:
@@ -1174,6 +1314,10 @@ class YearEpubStore:
                 "sha256": None, "relative_path": None,
                 "mime_type": None, "size_bytes": None,
                 "local_name": rec.get("local_name") or "",
+                "alt_text": rec.get("alt_text") or "",
+                "kind": rec.get("kind"),
+                "next_retry_at": rec.get("next_retry_at"),
+                "consumers": rec.get("consumers") or "epub,md",
             }
             if row["status"] == "downloaded" and rec.get("data") is not None:
                 info = self.store_image_bytes(
@@ -1197,17 +1341,28 @@ class YearEpubStore:
             conn.execute(
                 """
                 INSERT INTO posts(id, url, year, title, date, html,
-                                  content_sha256, captured_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                                  content_sha256, captured_at,
+                                  fingerprint, last_checked_at,
+                                  source_status, comment_count)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     url=excluded.url, year=excluded.year,
                     title=excluded.title, date=excluded.date,
                     html=excluded.html,
                     content_sha256=excluded.content_sha256,
-                    captured_at=excluded.captured_at
+                    captured_at=excluded.captured_at,
+                    fingerprint=COALESCE(excluded.fingerprint,
+                                         posts.fingerprint),
+                    last_checked_at=COALESCE(excluded.last_checked_at,
+                                             posts.last_checked_at),
+                    source_status=excluded.source_status,
+                    comment_count=COALESCE(excluded.comment_count,
+                                           posts.comment_count)
                 """,
                 (post_id, url or None, year, title, date, html_text,
-                 content_sha, _utc_now_iso()),
+                 content_sha, _utc_now_iso(),
+                 entry.get("fingerprint"), entry.get("last_checked_at"),
+                 entry.get("source_status"), entry.get("comment_count")),
             )
             conn.execute(
                 "DELETE FROM post_images WHERE post_id = ?", (post_id,))
@@ -1226,12 +1381,14 @@ class YearEpubStore:
                     """
                     INSERT INTO post_images
                         (post_id, ordinal, source_url, image_sha256,
-                         status, attempt_count, last_error)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                         status, attempt_count, last_error, alt_text,
+                         consumers, next_retry_at, kind)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (post_id, row["ordinal"], row["source_url"],
                      row["sha256"], row["status"], row["attempts"],
-                     row["error"] or None),
+                     row["error"] or None, row["alt_text"],
+                     row["consumers"], row["next_retry_at"], row["kind"]),
                 )
         return post_id
 
@@ -1248,11 +1405,10 @@ class YearEpubStore:
         if row is None:
             return None
         post = dict(row)
+        # pi.* adapts to both schema v1 (legacy columns only) and v2.
         images = self._conn.execute(
             """
-            SELECT pi.ordinal, pi.source_url, pi.image_sha256,
-                   pi.status, pi.attempt_count, pi.last_error,
-                   im.relative_path, im.mime_type
+            SELECT pi.*, im.relative_path, im.mime_type
             FROM post_images pi
             LEFT JOIN images im ON im.sha256 = pi.image_sha256
             WHERE pi.post_id = ?
@@ -1308,24 +1464,48 @@ class YearEpubStore:
         ).fetchall()
         return [dict(r) for r in rows]
 
-    def pending_image_retries(self, post_id) -> list[dict]:
+    def pending_image_retries(self, post_id=None, *,
+                              include_permanent=False, now=None):
+        """Failed image rows due for retry (optionally for one post).
+
+        Due = status is not 'downloaded', kind is transient/suspect
+        (legacy rows with kind NULL and status 'retryable_failed'
+        count as transient), and next_retry_at is reached or None.
+        Permanent rows (kind 'permanent', or legacy 'unavailable'
+        rows) are included only with include_permanent=True; blocked
+        rows are never included.
+        """
         if self._conn is None:
             return []
-        rows = self._conn.execute(
-            """
-            SELECT ordinal, source_url, status, attempt_count, last_error
-            FROM post_images
-            WHERE post_id = ? AND status = 'retryable_failed'
-            ORDER BY ordinal
-            """,
-            (post_id,),
-        ).fetchall()
-        return [dict(r) for r in rows]
+        sql = ("SELECT * FROM post_images"
+               " WHERE status != 'downloaded'")
+        params = ()
+        if post_id is not None:
+            sql += " AND post_id = ?"
+            params = (post_id,)
+        sql += " ORDER BY post_id, ordinal"
+        rows = self._conn.execute(sql, params).fetchall()
+        now_dt = _parse_iso_datetime(now) if now is not None else None
+        due = []
+        for r in rows:
+            row = dict(r)
+            if _image_row_due(row, include_permanent, now_dt):
+                due.append(row)
+        return due
 
-    def record_image_result(self, post_id, ordinal, sha256_or_None,
-                            status, error, attempts, mime_type=None,
-                            size_bytes=None, relative_path=None):
-        """Flip one post_images row after a verified local retry store."""
+    def record_image_result(self, post_id, ordinal, sha256_or_None=None,
+                            status=None, error=None, attempts=None,
+                            mime_type=None, size_bytes=None,
+                            relative_path=None, *, kind=_UNSET_SENTINEL,
+                            next_retry_at=_UNSET_SENTINEL,
+                            alt_text=None, consumers=None):
+        """Update one post_images row after a (re)download attempt.
+
+        ``attempts`` is the new attempt_count total; pass None to
+        increment the stored count by 1. ``kind``/``next_retry_at``
+        use a sentinel default: omitted leaves the column unchanged,
+        an explicit None clears it.
+        """
         if self._conn is None:
             return
         with self._conn:
@@ -1340,15 +1520,35 @@ class YearEpubStore:
                      mime_type or "application/octet-stream",
                      size_bytes or 0),
                 )
+            sets = ["image_sha256 = ?"]
+            params = [sha256_or_None]
+            if status is not None:
+                sets.append("status = ?")
+                params.append(status)
+            if attempts is not None:
+                sets.append("attempt_count = ?")
+                params.append(attempts)
+            else:
+                sets.append("attempt_count = attempt_count + 1")
+            sets.append("last_error = ?")
+            params.append(error or None)
+            if kind is not _UNSET_SENTINEL:
+                sets.append("kind = ?")
+                params.append(kind)
+            if next_retry_at is not _UNSET_SENTINEL:
+                sets.append("next_retry_at = ?")
+                params.append(next_retry_at)
+            if alt_text is not None:
+                sets.append("alt_text = ?")
+                params.append(alt_text)
+            if consumers is not None:
+                sets.append("consumers = ?")
+                params.append(consumers)
+            params.extend([post_id, ordinal])
             self._conn.execute(
-                """
-                UPDATE post_images
-                SET image_sha256 = ?, status = ?, attempt_count = ?,
-                    last_error = ?
-                WHERE post_id = ? AND ordinal = ?
-                """,
-                (sha256_or_None, status, attempts,
-                 error or None, post_id, ordinal),
+                f"UPDATE post_images SET {', '.join(sets)}"
+                " WHERE post_id = ? AND ordinal = ?",
+                params,
             )
 
     def rewrite_post_image_src(self, post_id, source_url,
@@ -1585,14 +1785,18 @@ async def retry_pending_epub_images(base_dir, checkpoint) -> dict:
                             post_id, row["ordinal"], info["sha256"],
                             "downloaded", "", attempts,
                             info["mime_type"], info["size_bytes"],
-                            info["relative_path"])
+                            info["relative_path"],
+                            kind=None, next_retry_at=None)
                         store.rewrite_post_image_src(
                             post_id, src, info["relative_path"])
                         counts["recovered"] += 1
                     else:
+                        kind, nxt = _image_kind_and_retry(
+                            outcome["status"], outcome["error"], attempts)
                         store.record_image_result(
                             post_id, row["ordinal"], None,
-                            outcome["status"], outcome["error"], attempts)
+                            outcome["status"], outcome["error"], attempts,
+                            kind=kind, next_retry_at=nxt)
                         counts["still_failed"] += 1
     return counts
 
@@ -3448,6 +3652,18 @@ async def archive_post(
         return _outcomes_result(requested, created_this_run,
                                 pdf_dependency=pdf_dependency)
 
+    def _mark_source_unavailable():
+        """Record source_status='unavailable' in the yearly DB (if
+        the post was captured before); artifacts are kept as-is."""
+        try:
+            if not epub_db_path(base_dir, int(year)).exists():
+                return
+            pid_epub = epub_entry_id(url, stored_title, epub_date)
+            with YearEpubStore(base_dir, int(year)) as store:
+                store.set_source_status(pid_epub, "unavailable")
+        except Exception as e:
+            logger.debug(f"Could not mark source unavailable: {e}")
+
     try:
         assessment = _assess()
         missing = [f for f, ok in assessment.items() if not ok]
@@ -3497,7 +3713,29 @@ async def archive_post(
         page = await context.new_page()
 
         # Navigate to post with longer timeout and retry
-        await retry_async(page.goto, url, wait_until="domcontentloaded", timeout=int(DEFAULT_PAGE_TIMEOUT * 1000))
+        goto_response = await retry_async(
+            page.goto, url, wait_until="domcontentloaded",
+            timeout=int(DEFAULT_PAGE_TIMEOUT * 1000))
+        goto_status = getattr(goto_response, "status", None)
+        if goto_status in (404, 410):
+            # Deleted source: keep existing artifacts, mark the DB
+            # row unavailable, and record permanent failures only
+            # for the still-missing formats.
+            logger.error(f"Post source gone (HTTP {goto_status}): {url}")
+            _mark_source_unavailable()
+            pid = post_identity_key(post_info)
+            for fmt_key in requested:
+                if fmt_key not in missing:
+                    clear_format_failure(checkpoint, pid, fmt_key)
+            for fmt_key in missing:
+                record_format_failure(
+                    checkpoint, pid, url, fmt_key,
+                    f"HTTP {goto_status} (source unavailable)",
+                    kind="permanent")
+            return _outcomes_result(requested, created_this_run,
+                                    unsatisfied=missing,
+                                    pdf_dependency=pdf_dependency,
+                                    hard_failure=True)
 
         # Wait a bit for page to stabilize
         await page.wait_for_timeout(int(DEFAULT_PAGE_PAUSE * 1000))
@@ -3597,6 +3835,21 @@ async def archive_post(
         if need_images:
             try:
                 img_count, image_records = await embed_images_and_save(entry_div, md_post_dir, date_str, write_files=need_md)
+                # Image ledger: every fetched image is recorded in
+                # the yearly DB for the formats it was fetched for
+                # (Ruling 7), so later recovery never reopens the post.
+                consumers = ",".join(
+                    name for name, on in (("epub", need_epub),
+                                          ("md", need_md)) if on)
+                for rec in image_records:
+                    rec.setdefault("consumers", consumers)
+                    if rec.get("status") != "downloaded" \
+                            and rec.get("kind") is None:
+                        kind, nxt = _image_kind_and_retry(
+                            rec.get("status"), rec.get("error"),
+                            rec.get("attempts"))
+                        rec["kind"] = kind
+                        rec["next_retry_at"] = nxt
 
                 if need_md:
                     md_content = markdownify(str(entry_div), heading_style="ATX")
@@ -3611,7 +3864,7 @@ async def archive_post(
                     add_unique(checkpoint, "md_done", url)
                     created_this_run.add("md")
 
-                if need_epub:
+                if need_epub or (need_md and image_records):
                     epub_entry = {
                         "url": url,
                         "title": stored_title,
@@ -3621,9 +3874,12 @@ async def archive_post(
                     # Content goes to the yearly SQLite store
                     # immediately (binary media deduplicated by
                     # SHA-256); the checkpoint keeps no per-post ref.
+                    # MD-only captures still write the image ledger
+                    # (Ruling 7) so MD image recovery works locally.
                     with YearEpubStore(base_dir, int(year)) as store:
                         store.upsert_post(epub_entry, image_records)
-                    created_this_run.add("epub")
+                    if need_epub:
+                        created_this_run.add("epub")
 
             except Exception as e:
                 # Image-download failures alone never land here (the
@@ -3649,6 +3905,8 @@ async def archive_post(
 
     except Exception as e:
         logger.error(f"Failed to archive {url}: {e}", exc_info=True)
+        if "404" in str(e) or "410" in str(e):
+            _mark_source_unavailable()
         try:
             final = _assess()
             unsatisfied = [f for f, ok in final.items() if not ok]
@@ -3676,6 +3934,624 @@ async def archive_post(
     finally:
         if page is not None:
             await page.close()
+# -------------------- Failure recovery --------------------
+class _NullProgressBar:
+    """Minimal progress-bar stub for archive_post calls in recovery."""
+
+    def set_description(self, *args, **kwargs):
+        pass
+
+    def update(self, *args, **kwargs):
+        pass
+
+
+async def _generate_pdf_from_html(page, html, out_path_tmp) -> bool:
+    """Render stored post HTML to a tmp PDF without LJ navigation.
+
+    The page is fed local content via set_content (never goto), the
+    PDF is written to ``out_path_tmp`` and structurally checked.
+    Caller validates again and os.replace()s into place.
+    """
+    await page.set_content(html)
+    await page.pdf(path=str(out_path_tmp))
+    return _pdf_file_present(Path(out_path_tmp))
+
+
+def _derived_md_local_name(date_str, ordinal, source_url,
+                           fallback_ext="") -> str:
+    """MD image filename for one ordinal (embed_images_and_save rule)."""
+    ext = Path(urlparse(source_url or "").path).suffix
+    if not ext:
+        ext = fallback_ext or ".jpg"
+    return f"{date_str}-{ordinal}{ext}"
+
+
+def _consumers_list(row) -> list:
+    raw = row.get("consumers") if isinstance(row, dict) else None
+    if not raw:
+        raw = "epub,md"
+    return [c.strip() for c in str(raw).split(",") if c.strip()]
+
+
+def _post_info_from_db_row(row) -> dict:
+    date_full = str((row or {}).get("date") or "")
+    return {
+        "url": str((row or {}).get("url") or ""),
+        "date": date_full[:10],
+        "time": date_full[11:16] or "00:00",
+        "title": str((row or {}).get("title") or ""),
+    }
+
+
+def _rewrite_md_image_link(md_path, base_name, source_url,
+                           local_name) -> bool:
+    """Point one .md image reference at its recovered local file."""
+    try:
+        text = Path(md_path).read_text(encoding="utf-8")
+    except OSError:
+        return False
+    new_text = text.replace(
+        source_url, f"./{base_name}/images/{local_name}")
+    if new_text == text:
+        return False
+    _atomic_write_bytes(Path(md_path), new_text.encode("utf-8"))
+    return True
+
+
+def _regenerate_md_from_db(store, db_row, post_info, base_dir,
+                           checkpoint) -> bool:
+    """Rebuild a missing .md from stored DB HTML + stored media.
+
+    No image is refetched: downloaded rows are resolved by their
+    content-addressed sha name or by source_url, copied from the
+    yearly media store, and linked as ./<base>/images/<local>.
+    """
+    paths = _post_paths(base_dir, post_info, checkpoint)
+    full = store.get_post(db_row["id"])
+    if full is None:
+        return False
+    soup = BeautifulSoup(full.get("html") or "", "html.parser")
+    images_dir = paths["md_post_dir"] / "images"
+    images_dir.mkdir(parents=True, exist_ok=True)
+    by_sha, by_url = {}, {}
+    for row in full.get("images") or []:
+        if row.get("relative_path"):
+            by_sha[Path(row["relative_path"]).name] = row
+        if row.get("source_url"):
+            by_url[row["source_url"]] = row
+    date_str = str(full.get("date") or "")[:10]
+    for img in soup.find_all("img"):
+        src = img.get("src") or ""
+        row = by_sha.get(Path(src).name) \
+            if src.startswith("./images/") else by_url.get(src)
+        if row is None or row.get("status") != "downloaded":
+            continue
+        rel = row.get("relative_path") or ""
+        local_name = _derived_md_local_name(
+            date_str, row["ordinal"], row.get("source_url") or "",
+            Path(rel).suffix)
+        media = store.media_dir / Path(rel).name
+        try:
+            if media.is_file():
+                _atomic_write_bytes(images_dir / local_name,
+                                    media.read_bytes())
+        except OSError:
+            continue
+        img["src"] = f"./images/{local_name}"
+    base_name = paths["filename_base"]
+    md_text = markdownify(str(soup), heading_style="ATX")
+    md_text = md_text.replace("./images/", f"./{base_name}/images/")
+    paths["post_md_path"].parent.mkdir(parents=True, exist_ok=True)
+    _atomic_write_bytes(paths["post_md_path"], md_text.encode("utf-8"))
+    return True
+
+
+class _RecoveryBrowser:
+    """Lazily launched browser for recovery (local PDF / archive_post).
+
+    Image-only recoveries never launch a browser at all. Login is
+    performed only before the first real LJ navigation.
+    """
+
+    def __init__(self, headless):
+        self.headless = headless
+        self._cm = None
+        self.browser = None
+        self.context = None
+        self.logged_in = False
+
+    async def ensure_context(self):
+        if self.context is None:
+            self._cm = async_playwright()
+            pw = await self._cm.__aenter__()
+            self.browser = await pw.chromium.launch(
+                headless=self.headless)
+            self.context = await self.browser.new_context(
+                viewport={'width': 1920, 'height': 1080},
+                user_agent='Mozilla/5.0 (Windows NT 10.0; Win64; x64)'
+                           ' AppleWebKit/537.36'
+            )
+        return self.context
+
+    async def ensure_login(self, username, password):
+        context = await self.ensure_context()
+        if self.logged_in:
+            return context
+        page = await context.new_page()
+        try:
+            ok = await login(page, username, password)
+        finally:
+            await page.close()
+        if not ok:
+            return None
+        self.logged_in = True
+        return context
+
+    async def close_all(self):
+        if self.browser is not None:
+            await self.browser.close()
+            self.browser = None
+        if self._cm is not None:
+            await self._cm.__aexit__(None, None, None)
+            self._cm = None
+
+
+def _format_eligible(kind, fmt_rec, retry_permanent) -> bool:
+    if kind == "blocked":
+        return False
+    if kind == "permanent":
+        return bool(retry_permanent)
+    return failure_retry_due(fmt_rec)
+
+
+async def _attempt_local_pdf(browser, base_dir, checkpoint, post_info,
+                             full_row, fmt) -> bool:
+    """Generate PDF (and PDF/A when fmt='pdfa') from stored DB HTML."""
+    paths = _post_paths(base_dir, post_info, checkpoint)
+    pdf_path = paths["post_pdf_path"]
+    context = await browser.ensure_context()
+    page = await context.new_page()
+    try:
+        if fmt == "pdfa" and _pdf_file_present(pdf_path):
+            converted = convert_pdf_to_pdfa(pdf_path, paths["pdfa_dir"])
+            return converted is not None \
+                and _pdf_file_present(Path(converted))
+        pdf_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = pdf_path.with_name(
+            f".{pdf_path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex}")
+        ok = False
+        try:
+            ok = await _generate_pdf_from_html(
+                page, (full_row or {}).get("html") or "", tmp_path)
+        except Exception as e:
+            logger.error(f"Local PDF generation failed: {e}")
+            ok = False
+        if ok and _pdf_file_present(tmp_path):
+            os.replace(tmp_path, pdf_path)
+            if fmt == "pdf":
+                return True
+            converted = convert_pdf_to_pdfa(pdf_path, paths["pdfa_dir"])
+            return converted is not None \
+                and _pdf_file_present(Path(converted))
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False
+    finally:
+        await page.close()
+
+
+async def _run_recovery(args, base_dir, checkpoint):
+    """Archive-wide --retry-failed-only mode (no calendar, no range).
+
+    Years come from existing epub/<year>/epub-data/index.sqlite3
+    directories. Work per year: checkpoint post_failures for that
+    year's posts (PDF from stored HTML when available, other formats
+    via one archive_post visit) and due post_images retries (local
+    download only, never refetching successful media). Affected
+    years get their EPUB book rebuilt. Returns the exit code.
+    """
+    retry_permanent = bool(getattr(args, "retry_permanent", False))
+    strict = bool(getattr(args, "strict", False))
+    read_only = bool(getattr(args, "read_only", False))
+
+    def _save():
+        if not read_only:
+            save_checkpoint(base_dir, checkpoint)
+
+    checkpoint["posts"] = known_posts_in_range(checkpoint, 0, 9999)
+    ledger_by_url, ledger_by_identity = {}, {}
+    for post in checkpoint.get("posts") or []:
+        ledger_by_url[normalize_url(str(post.get("url") or ""))] = post
+        ledger_by_identity[post_identity_key(post)] = post
+
+    years = []
+    epub_root = base_dir / EPUB_YEAR_DIRNAME
+    if epub_root.is_dir():
+        for child in sorted(epub_root.iterdir()):
+            if not child.is_dir():
+                continue
+            try:
+                year_val = int(child.name)
+            except ValueError:
+                continue
+            if epub_db_path(base_dir, year_val).exists():
+                years.append(year_val)
+
+    pending_posts, still_failed_posts = set(), set()
+    still_detail = []
+    epub_img_recovered = epub_img_still = 0
+    md_img_recovered = md_img_still = 0
+    books_rebuilt = []
+    eligible_still_failed = False
+    book_failed = False
+    year_failed = False
+    stopped = False
+    browser = _RecoveryBrowser(getattr(args, "headless", True))
+
+    def _still(identity, detail):
+        still_failed_posts.add(identity)
+        still_detail.append(detail)
+
+    try:
+        for year in years:
+            if stopped:
+                break
+            probe = None
+            try:
+                probe = YearEpubStore(base_dir, year, create=False)
+            except Exception as e:
+                logger.error(f"Recovery: year {year} DB unreadable: {e}")
+                year_failed = True
+                eligible_still_failed = True
+                if strict:
+                    stopped = True
+                continue
+            if probe.missing:
+                probe.close()
+                logger.error(
+                    f"Recovery: year {year} has no readable database; "
+                    "skipping year")
+                year_failed = True
+                eligible_still_failed = True
+                if strict:
+                    stopped = True
+                continue
+            probe.close()
+            try:
+                store = YearEpubStore(base_dir, year, create=True)
+            except Exception as e:
+                logger.error(f"Recovery: year {year} DB unreadable: {e}")
+                year_failed = True
+                eligible_still_failed = True
+                if strict:
+                    stopped = True
+                continue
+
+            epub_affected = False
+            db_posts = []
+            try:
+                db_posts = store.list_posts()
+                db_by_url = {
+                    normalize_url(str(p.get("url") or "")): p
+                    for p in db_posts if p.get("url")}
+                db_by_id = {p["id"]: p for p in db_posts}
+
+                # ---- (a) checkpoint format failures for this year ----
+                groups = {}
+                failures = checkpoint.get("post_failures") or {}
+                for key, rec in list(failures.items()):
+                    if not isinstance(rec, dict):
+                        continue
+                    furl = str(rec.get("url") or "")
+                    db_row = db_by_url.get(normalize_url(furl)) \
+                        or db_by_id.get(str(key))
+                    post_info = ledger_by_url.get(normalize_url(furl)) \
+                        or ledger_by_identity.get(str(key))
+                    if db_row is None and post_info is None:
+                        continue
+                    if db_row is None and str(
+                            post_info.get("date") or "")[:4] != str(year):
+                        continue
+                    if post_info is None:
+                        post_info = _post_info_from_db_row(db_row)
+                    group = groups.setdefault(str(key), {
+                        "post_info": post_info, "db_row": db_row,
+                        "items": []})
+                    fmts = rec.get("formats")
+                    if isinstance(fmts, dict):
+                        group["items"].extend(fmts.items())
+
+                for identity, group in groups.items():
+                    if stopped:
+                        break
+                    post_info = group["post_info"]
+                    db_row = group["db_row"]
+                    full_row = store.get_post(db_row["id"]) \
+                        if db_row else None
+                    source_status = (full_row or {}).get("source_status")
+                    fmts = [(str(f), r) for f, r in group["items"]
+                            if isinstance(r, dict)]
+                    if source_status == "unavailable" \
+                            and not retry_permanent:
+                        complete = assess_post_outputs(
+                            base_dir, post_info, checkpoint,
+                            pdf=True, md=True, epub=True, warc=True,
+                            pdfa=True)
+                        if complete and all(complete.values()):
+                            for fmt_key, _rec in fmts:
+                                clear_format_failure(
+                                    checkpoint, identity, fmt_key)
+                            _save()
+                            continue
+                    pending_posts.add(identity)
+                    url = str(post_info.get("url") or "")
+                    local_items, source_items, reported = [], [], []
+                    for fmt_key, fmt_rec in fmts:
+                        kind = str(fmt_rec.get("kind") or "transient")
+                        eligible = _format_eligible(
+                            kind, fmt_rec, retry_permanent)
+                        kind_eff = kind
+                        if source_status == "unavailable" \
+                                and not retry_permanent:
+                            eligible = False
+                            kind_eff = "permanent"
+                        if not eligible:
+                            reported.append((fmt_key, kind_eff))
+                        elif fmt_key in ("pdf", "pdfa") and full_row \
+                                and (full_row.get("html") or ""):
+                            local_items.append((fmt_key, kind))
+                        else:
+                            source_items.append((fmt_key, kind))
+
+                    attempted = False
+                    post_still_eligible = False
+                    for fmt_key, kind in local_items:
+                        attempted = True
+                        ok = await _attempt_local_pdf(
+                            browser, base_dir, checkpoint, post_info,
+                            full_row, fmt_key)
+                        if ok:
+                            clear_format_failure(
+                                checkpoint, identity, fmt_key)
+                            add_unique(
+                                checkpoint,
+                                "pdf_done" if fmt_key == "pdf"
+                                else "pdfa_done", url)
+                        else:
+                            record_format_failure(
+                                checkpoint, identity, url, fmt_key,
+                                "local PDF generation failed", kind=kind)
+                            _still(identity,
+                                   f"{url} format={fmt_key} kind={kind}")
+                            eligible_still_failed = True
+                            post_still_eligible = True
+                    if source_items:
+                        attempted = True
+                        wanted = {f for f, _k in source_items}
+                        context = await browser.ensure_login(
+                            args.username, args.password)
+                        if context is None:
+                            logger.error(
+                                f"Recovery login failed for {url}")
+                            for fmt_key, kind in source_items:
+                                _still(identity, f"{url} format={fmt_key}"
+                                       f" kind={kind}")
+                                eligible_still_failed = True
+                                post_still_eligible = True
+                        else:
+                            try:
+                                result = await archive_post(
+                                    context, dict(post_info), base_dir,
+                                    checkpoint,
+                                    pdf=bool(getattr(args, "pdf", False))
+                                    or "pdf" in wanted,
+                                    md=bool(getattr(args, "md", False))
+                                    or "md" in wanted,
+                                    epub=bool(getattr(args, "epub", False))
+                                    or "epub" in wanted,
+                                    warc=bool(getattr(args, "warc", False))
+                                    or "warc" in wanted,
+                                    pdfa=bool(getattr(args, "pdfa", False))
+                                    or "pdfa" in wanted,
+                                    read_only=False,
+                                    pbar=_NullProgressBar())
+                            except Exception as e:
+                                logger.error(
+                                    f"Recovery archive_post failed "
+                                    f"for {url}: {e}")
+                                result = {}
+                            if isinstance(result, dict) \
+                                    and result.get("epub") == "created":
+                                epub_affected = True
+                            live = (checkpoint.get("post_failures") or {}
+                                    ).get(identity) or {}
+                            live_fmts = live.get("formats") \
+                                if isinstance(live, dict) else {}
+                            for fmt_key, kind in source_items:
+                                if not isinstance(live_fmts, dict) \
+                                        or fmt_key not in live_fmts:
+                                    continue
+                                now_kind = str(
+                                    (live_fmts.get(fmt_key) or {})
+                                    .get("kind") or kind)
+                                _still(identity, f"{url} format={fmt_key}"
+                                       f" kind={now_kind}")
+                                if now_kind in ("transient", "suspect") \
+                                        or (now_kind == "permanent"
+                                            and retry_permanent):
+                                    eligible_still_failed = True
+                                    post_still_eligible = True
+                    for fmt_key, kind_eff in reported:
+                        _still(identity, f"{url} format={fmt_key}"
+                               f" kind={kind_eff}")
+                    if attempted:
+                        _save()
+                    if strict and post_still_eligible:
+                        stopped = True
+
+                # ---- (b) pending image retries for this year ----
+                rows = store.pending_image_retries(
+                    include_permanent=True)
+                last_img_post = None
+                for row in rows:
+                    if stopped:
+                        break
+                    if last_img_post is not None \
+                            and row["post_id"] != last_img_post:
+                        _save()
+                    last_img_post = row["post_id"]
+                    db_row = db_by_id.get(row["post_id"])
+                    if db_row is None:
+                        continue
+                    full_row = store.get_post(row["post_id"])
+                    post_info = ledger_by_url.get(normalize_url(
+                        str(db_row.get("url") or ""))) \
+                        or _post_info_from_db_row(db_row)
+                    identity = post_identity_key(post_info)
+                    url = str(db_row.get("url") or "")
+                    consumers = _consumers_list(row)
+                    pending_posts.add(identity)
+                    kind = row.get("kind")
+                    is_permanent = kind == "permanent" or (
+                        kind is None and row.get("status") == "unavailable")
+                    source_gone = (full_row or {}).get("source_status") \
+                        == "unavailable" and not retry_permanent
+                    src = row.get("source_url") or ""
+                    if is_permanent and not retry_permanent \
+                            or source_gone or kind == "blocked":
+                        eff_kind = "permanent" if is_permanent \
+                            or source_gone else str(kind)
+                        if "epub" in consumers:
+                            epub_img_still += 1
+                        if "md" in consumers:
+                            md_img_still += 1
+                        _still(identity, f"{url} image"
+                               f" ordinal={row['ordinal']}"
+                               f" kind={eff_kind}")
+                        continue
+                    if not src.startswith("http"):
+                        if "epub" in consumers:
+                            epub_img_still += 1
+                        if "md" in consumers:
+                            md_img_still += 1
+                        _still(identity, f"{url} image"
+                               f" ordinal={row['ordinal']}"
+                               " kind=permanent")
+                        continue
+                    outcome = await _fetch_image(src)
+                    total = int(row.get("attempt_count") or 0) \
+                        + int(outcome.get("attempts") or 0)
+                    if outcome.get("status") == "downloaded":
+                        info = store.store_image_bytes(
+                            outcome["data"], "", src)
+                        store.record_image_result(
+                            row["post_id"], row["ordinal"],
+                            info["sha256"], "downloaded", "", total,
+                            info["mime_type"], info["size_bytes"],
+                            info["relative_path"],
+                            kind=None, next_retry_at=None)
+                        if "epub" in consumers:
+                            epub_img_recovered += 1
+                            epub_affected = True
+                        if "md" in consumers:
+                            md_img_recovered += 1
+                            _materialize_recovered_md_image(
+                                store, db_row, post_info, base_dir,
+                                checkpoint, row, outcome["data"], info)
+                        store.rewrite_post_image_src(
+                            row["post_id"], src, info["relative_path"])
+                    else:
+                        kind2, nxt = _image_kind_and_retry(
+                            outcome.get("status"), outcome.get("error"),
+                            total)
+                        store.record_image_result(
+                            row["post_id"], row["ordinal"], None,
+                            outcome.get("status"), outcome.get("error"),
+                            total, kind=kind2, next_retry_at=nxt)
+                        if "epub" in consumers:
+                            epub_img_still += 1
+                        if "md" in consumers:
+                            md_img_still += 1
+                        _still(identity, f"{url} image"
+                               f" ordinal={row['ordinal']} kind={kind2}")
+                        if kind2 in ("transient", "suspect") or (
+                                kind2 == "permanent" and retry_permanent):
+                            eligible_still_failed = True
+                            if strict:
+                                stopped = True
+                if rows:
+                    _save()
+            finally:
+                store.close()
+
+            if epub_affected and not stopped:
+                expected_ids = [p["id"] for p in db_posts]
+                report = build_year_epub(
+                    base_dir, args.username, year, expected_ids)
+                if report.get("status") == "SUCCESS":
+                    books_rebuilt.append(year)
+                else:
+                    book_failed = True
+                    logger.error(
+                        f"Recovery: EPUB rebuild for {year} failed: "
+                        f"{report.get('error')}")
+    finally:
+        await browser.close_all()
+
+    _save()
+    recovered_posts = len(pending_posts - still_failed_posts)
+    logger.info("Recovery summary:")
+    logger.info(f"  Posts pending: {len(pending_posts)}")
+    logger.info(f"  Posts recovered: {recovered_posts}")
+    logger.info(f"  Posts still failed: {len(still_failed_posts)}")
+    logger.info(f"  EPUB images recovered: {epub_img_recovered}")
+    logger.info(f"  EPUB images still failed: {epub_img_still}")
+    logger.info(f"  MD images recovered: {md_img_recovered}")
+    logger.info(f"  MD images still failed: {md_img_still}")
+    rebuilt_text = ", ".join(str(y) for y in books_rebuilt) or "none"
+    logger.info(f"  Books rebuilt: {rebuilt_text}")
+    logger.info("  Calendar pages fetched: 0")
+    for detail in still_detail:
+        logger.info(f"  Still failed: {detail}")
+    if stopped:
+        logger.info("  Stopped early (--strict)")
+    if year_failed:
+        logger.info("  Some years could not be read (see errors above)")
+    return 1 if (eligible_still_failed or book_failed or year_failed) else 0
+
+
+def _materialize_recovered_md_image(store, db_row, post_info, base_dir,
+                                     checkpoint, row, data, info):
+    """Copy a recovered image into the MD tree + fix the .md link."""
+    paths = _post_paths(base_dir, post_info, checkpoint)
+    md_path = paths["post_md_path"]
+    post_dir = paths["md_post_dir"]
+    base_name = paths["filename_base"]
+    if not md_path.exists() and paths["legacy_md_path"].exists():
+        md_path = paths["legacy_md_path"]
+        post_dir = paths["legacy_md_dir"]
+        base_name = paths["legacy_base"]
+    date_str = str(post_info.get("date") or "")[:10] \
+        or str(db_row.get("date") or "")[:10]
+    rel = info.get("relative_path") or ""
+    local_name = _derived_md_local_name(
+        date_str, row["ordinal"], row.get("source_url") or "",
+        Path(rel).suffix)
+    if "md" not in _consumers_list(row):
+        return
+    images_dir = post_dir / "images"
+    images_dir.mkdir(parents=True, exist_ok=True)
+    _atomic_write_bytes(images_dir / local_name, data)
+    if md_path.exists():
+        _rewrite_md_image_link(
+            md_path, base_name, row.get("source_url") or "", local_name)
+    else:
+        _regenerate_md_from_db(
+            store, db_row, post_info, base_dir, checkpoint)
+
+
 # -------------------- Main --------------------
 async def run(args):
     """Main execution function."""
@@ -3717,6 +4593,11 @@ async def run(args):
             "current."
         )
         return 1
+
+    # Archive-wide failure recovery: no month collection, selected
+    # year range ignored, fully-archived posts never opened.
+    if getattr(args, "retry_failed_only", False):
+        return await _run_recovery(args, base_dir, checkpoint)
 
     # Legacy EPUB migration (normal mode only): move checkpoint
     # refs/inline entries into the yearly SQLite stores before the
@@ -4034,6 +4915,9 @@ def build_parser() -> argparse.ArgumentParser:
     read_only = os.getenv("LJ_READ_ONLY", "0") == "1"
     headless = os.getenv("LJ_HEADLESS", "1") == "1"
     verbose = os.getenv("LJ_VERBOSE", "0") == "1"
+    retry_failed_only = os.getenv("LJ_RETRY_FAILED_ONLY", "0") == "1"
+    retry_permanent = os.getenv("LJ_RETRY_PERMANENT", "0") == "1"
+    strict = os.getenv("LJ_STRICT", "0") == "1"
 
     parser = argparse.ArgumentParser(
         description="LiveJournal Archiver - Archive your LJ posts with comments",
@@ -4078,6 +4962,9 @@ Environment Variables:
   LJ_READ_ONLY        - Read-only mode (default: 0)
   LJ_REFRESH_MONTHS   - Re-fetch months within the last N months (default: 2)
   LJ_RESCAN           - Rescan mode: 'all' or a 4-digit year (default: unset)
+  LJ_RETRY_FAILED_ONLY - Archive-wide failure-only recovery (default: 0)
+  LJ_RETRY_PERMANENT  - Also retry permanent failures in recovery (default: 0)
+  LJ_STRICT           - Recovery: stop at first unrecovered failure (default: 0)
         """
     )
     
@@ -4116,6 +5003,19 @@ Environment Variables:
                        help=f"Run browser in headless mode (default: {headless})")
     parser.add_argument("--verbose", action=argparse.BooleanOptionalAction, default=verbose,
                        help="Enable verbose logging")
+    parser.add_argument(
+        "--retry-failed-only", action=argparse.BooleanOptionalAction,
+        default=retry_failed_only,
+        help="Archive-wide recovery of failed posts/images only "
+             "(no calendar collection; year range ignored)")
+    parser.add_argument(
+        "--retry-permanent", action=argparse.BooleanOptionalAction,
+        default=retry_permanent,
+        help="In recovery, also retry permanent failures")
+    parser.add_argument(
+        "--strict", action=argparse.BooleanOptionalAction,
+        default=strict,
+        help="In recovery, stop at the first unrecovered failure")
 
     # Discovery options (month ledger): env defaults are strings so
     # argparse applies the type validators to them at parse time too

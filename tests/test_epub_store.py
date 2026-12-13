@@ -109,7 +109,7 @@ def test_schema_version_and_fk_cascade(tmp_path):
     conn = store._conn
     ver = conn.execute(
         "SELECT value FROM meta WHERE key='schema_version'").fetchone()[0]
-    assert ver == "1"
+    assert ver == "2"
     conn.execute("DELETE FROM posts WHERE id = ?", (pid,))
     conn.commit()
     remaining = conn.execute(
