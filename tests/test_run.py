@@ -75,6 +75,8 @@ def _make_args(tmp_path):
         headless=True,
         username="alice",
         password="secret",
+        refresh_months=2,
+        rescan=None,
     )
 
 
@@ -132,13 +134,27 @@ def _post(url):
 
 
 def _setup_with_posts(tmp_path, monkeypatch, posts, results):
-    """Checkpoint with posts already collected (meta matches, so run()
-    skips collect_posts) and a fake archive_post returning per-URL
-    results. epub_data stays empty so the EPUB step is skipped and the
-    exit code reflects only post processing."""
+    """Checkpoint with posts already collected (meta matches, month
+    ledger seeded with a last success for every 2020 month, so run()
+    discovery finds nothing due) and a fake archive_post returning
+    per-URL results. epub_data stays empty so the EPUB step is
+    skipped and the exit code reflects only post processing."""
     cp = lj_archiver._empty_checkpoint()
     cp["meta"] = {"username": "alice", "start_year": 2020, "end_year": 2020}
     cp["posts"] = posts
+    by_month = {}
+    for post in posts:
+        date_str = str(post.get("date") or "")
+        if len(date_str) >= 7:
+            by_month.setdefault(date_str[:7], []).append(post)
+    for key, month_posts in by_month.items():
+        lj_archiver.merge_month_posts(
+            cp, key, month_posts, "2020-02-01T00:00:00+00:00")
+    for month in range(1, 13):
+        key = f"2020-{month:02d}"
+        if key not in cp["months"]:
+            lj_archiver.merge_month_posts(
+                cp, key, [], "2020-02-01T00:00:00+00:00")
     cp["epub_data"] = []
     (tmp_path / lj_archiver.CHECKPOINT_FILE).write_text(
         json.dumps(cp), encoding="utf-8"
@@ -303,18 +319,20 @@ def test_run_saves_checkpoint_periodically(tmp_path, monkeypatch):
 
     monkeypatch.setattr(lj_archiver, "save_checkpoint", counting_save)
     assert asyncio.run(lj_archiver.run(_make_args(tmp_path))) == 0
-    # Meta matches (no collect save) and load/migration never saves:
-    # posts 10 and 20 plus the final save.
+    # Ledger seeded with last successes (nothing due -> no collect
+    # saves) and load/migration never saves: posts 10 and 20 plus
+    # the final save.
     assert saves["n"] == 3
 
 
 def test_run_collection_failure_returns_1(tmp_path, monkeypatch):
     _setup(tmp_path, monkeypatch, True)
 
-    async def failing_collect(page, username, start_year, end_year, pbar):
+    async def failing_collect(page, base_url, checkpoint, checkpoint_path,
+                              username, start_year, end_year, **kwargs):
         raise RuntimeError("collection incomplete: 2020/12")
 
-    monkeypatch.setattr(lj_archiver, "collect_posts", failing_collect)
+    monkeypatch.setattr(lj_archiver, "collect_due_months", failing_collect)
     assert asyncio.run(lj_archiver.run(_make_args(tmp_path))) == 1
     saved = json.loads(
         (tmp_path / lj_archiver.CHECKPOINT_FILE).read_text(
@@ -366,10 +384,11 @@ def test_run_allows_username_format_variant(tmp_path, monkeypatch):
     saved["meta"]["username"] = "alice-smith"
     cp_path.write_text(json.dumps(saved), encoding="utf-8")
 
-    async def fake_collect(page, username, start_year, end_year, pbar):
+    async def fake_collect(page, base_url, checkpoint, checkpoint_path,
+                           username, start_year, end_year, **kwargs):
         return [post]
 
-    monkeypatch.setattr(lj_archiver, "collect_posts", fake_collect)
+    monkeypatch.setattr(lj_archiver, "collect_due_months", fake_collect)
     args = _make_args(tmp_path)
     args.username = "alice_smith"
     assert asyncio.run(lj_archiver.run(args)) == 0
@@ -443,20 +462,17 @@ def test_run_collect_bar_is_separate_and_closed(tmp_path, monkeypatch):
                         _fake_async_playwright)
     monkeypatch.setattr(lj_archiver, "login", _fake_login)
     monkeypatch.setattr(lj_archiver, "DEFAULT_RATE_LIMIT", 0)
-    seen = {}
-
-    async def fake_collect(page, username, start_year, end_year, pbar):
-        seen["collect_pbar"] = pbar
-        seen["collect_closed_during"] = pbar.closed
-        return []
-
-    monkeypatch.setattr(lj_archiver, "collect_posts", fake_collect)
+    # No checkpoint file: the real collect_due_months runs against
+    # the empty FakePage and owns its "Collecting months" bar.
     assert asyncio.run(lj_archiver.run(_make_args(tmp_path))) == 0
-    assert seen["collect_closed_during"] is False
-    assert seen["collect_pbar"].closed is True
+    collect_bars = [b for b in _RecordingBar.instances
+                    if b.desc == "Collecting months"]
+    assert len(collect_bars) == 1
+    assert collect_bars[0].closed is True
+    assert collect_bars[0].updates == collect_bars[0].total
     processing = [b for b in _RecordingBar.instances
                   if b.desc == "Archiving posts"]
-    assert processing and processing[0] is not seen["collect_pbar"]
+    assert processing and processing[0] is not collect_bars[0]
 
 
 def test_run_legacy_checkpoint_without_meta_adopts_username(tmp_path, monkeypatch):
@@ -466,10 +482,11 @@ def test_run_legacy_checkpoint_without_meta_adopts_username(tmp_path, monkeypatc
     cp_path.write_text(json.dumps({"posts": [], "epub_data": []}),
                        encoding="utf-8")
 
-    async def fake_collect(page, username, start_year, end_year, pbar):
+    async def fake_collect(page, base_url, checkpoint, checkpoint_path,
+                           username, start_year, end_year, **kwargs):
         return []
 
-    monkeypatch.setattr(lj_archiver, "collect_posts", fake_collect)
+    monkeypatch.setattr(lj_archiver, "collect_due_months", fake_collect)
     assert asyncio.run(lj_archiver.run(_make_args(tmp_path))) == 0
     saved = json.loads(cp_path.read_text(encoding="utf-8"))
     assert saved["meta"]["username"] == "alice"

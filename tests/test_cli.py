@@ -20,6 +20,8 @@ ENV_VARS = [
     "LJ_READ_ONLY",
     "LJ_HEADLESS",
     "LJ_VERBOSE",
+    "LJ_REFRESH_MONTHS",
+    "LJ_RESCAN",
 ]
 
 
@@ -180,5 +182,55 @@ def test_help_lists_all_env_vars_with_defaults():
         "LJ_PAGE_TIMEOUT", "LJ_PAGE_PAUSE", "LJ_SCROLL_PAUSE",
         "LJ_RENDER_PAUSE", "LJ_MAX_RETRIES", "LJ_RETRY_DELAY",
         "LJ_READ_ONLY",
+        # F1b entries
+        "LJ_REFRESH_MONTHS", "LJ_RESCAN",
     ):
         assert name in help_text, name
+
+
+# -- --refresh-months / --rescan (F1b) -----------------------------------------
+
+def test_refresh_months_and_rescan_defaults():
+    args = parse(CREDS)
+    assert args.refresh_months == 2
+    assert args.rescan is None
+
+
+def test_refresh_months_from_env_zero(monkeypatch):
+    monkeypatch.setenv("LJ_REFRESH_MONTHS", "0")
+    assert parse(CREDS).refresh_months == 0
+
+
+def test_rescan_from_env_year(monkeypatch):
+    monkeypatch.setenv("LJ_RESCAN", "2024")
+    assert parse(CREDS).rescan == "2024"
+
+
+def test_rescan_from_env_empty_means_none(monkeypatch):
+    monkeypatch.setenv("LJ_RESCAN", "")
+    assert parse(CREDS).rescan is None
+
+
+def test_refresh_months_flag():
+    assert parse([*CREDS, "--refresh-months", "5"]).refresh_months == 5
+
+
+def test_rescan_all_flag():
+    assert parse([*CREDS, "--rescan", "all"]).rescan == "all"
+
+
+def test_rescan_year_flag():
+    args = parse([*CREDS, "--rescan", "2024"])
+    assert args.rescan == "2024"
+
+
+def test_rescan_bogus_exits_2():
+    with pytest.raises(SystemExit) as excinfo:
+        parse([*CREDS, "--rescan", "bogus"])
+    assert excinfo.value.code == 2
+
+
+def test_refresh_months_negative_exits_2():
+    with pytest.raises(SystemExit) as excinfo:
+        parse([*CREDS, "--refresh-months", "-1"])
+    assert excinfo.value.code == 2

@@ -370,19 +370,31 @@ def test_run_readonly_suitable_but_corrupt_book_returns_1(
     assert asyncio.run(lj_archiver.run(args)) == 1
 
 
-def test_run_readonly_unsuitable_checkpoint_refused_before_browser(
+def test_run_readonly_unsuitable_collects_without_saving(
         tmp_path, monkeypatch):
+    # No known posts in range: read-only falls through to the
+    # browser path, discovery runs with save=False, and the
+    # checkpoint file is never written.
     from test_run import _make_args, _setup_with_posts
 
     _setup_with_posts(tmp_path, monkeypatch, [], {})
+    seen = {}
 
-    def exploding():
-        raise AssertionError("browser must not launch")
+    async def fake_collect_due(page, base_url, checkpoint,
+                               checkpoint_path, username, start_year,
+                               end_year, **kwargs):
+        seen.update(kwargs)
+        return []
 
-    monkeypatch.setattr(lj_archiver, "async_playwright", exploding)
+    monkeypatch.setattr(
+        lj_archiver, "collect_due_months", fake_collect_due)
+    cp_path = tmp_path / lj_archiver.CHECKPOINT_FILE
+    before = cp_path.read_text(encoding="utf-8")
     args = _make_args(tmp_path)
     args.read_only = True
-    assert asyncio.run(lj_archiver.run(args)) == 1
+    assert asyncio.run(lj_archiver.run(args)) == 0
+    assert seen["save"] is False
+    assert cp_path.read_text(encoding="utf-8") == before
 
 
 def test_image_counters_error_not_double_counted(tmp_path, monkeypatch, capsys):
@@ -419,11 +431,12 @@ def test_image_counters_error_not_double_counted(tmp_path, monkeypatch, capsys):
     args.end_year = 2021
     # meta in fixture checkpoint covers 2020..2020: adjust by using
     # the fake archive results and accepting a recollect via the
-    # fixture's fake page is avoided by patching collect_posts.
-    async def fake_collect(page, username, start_year, end_year, pbar):
+    # fixture's fake page is avoided by patching collect_due_months.
+    async def fake_collect(page, base_url, checkpoint, checkpoint_path,
+                           username, start_year, end_year, **kwargs):
         return [post20, post21]
 
-    monkeypatch.setattr(lj_archiver, "collect_posts", fake_collect)
+    monkeypatch.setattr(lj_archiver, "collect_due_months", fake_collect)
     code = asyncio.run(lj_archiver.run(args))
     err = capsys.readouterr().err
     assert "1 downloaded" in err
@@ -713,10 +726,11 @@ def test_run_builds_db_only_year(tmp_path, monkeypatch, capsys):
 
     monkeypatch.setattr(lj_archiver, "build_year_epub", fake_build)
 
-    async def fake_collect(page, username, start_year, end_year, pbar):
+    async def fake_collect(page, base_url, checkpoint, checkpoint_path,
+                           username, start_year, end_year, **kwargs):
         return [post25]
 
-    monkeypatch.setattr(lj_archiver, "collect_posts", fake_collect)
+    monkeypatch.setattr(lj_archiver, "collect_due_months", fake_collect)
     args = _make_args(tmp_path)
     args.start_year = 2024
     args.end_year = 2025

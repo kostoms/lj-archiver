@@ -156,6 +156,7 @@ MAX_RETRIES = int(os.getenv("LJ_MAX_RETRIES", "3"))
 RETRY_DELAY = float(os.getenv("LJ_RETRY_DELAY", "5.0"))
 
 CHECKPOINT_FILE = "checkpoint.json"
+BASE_URL = "https://livejournal.com"
 EPUB_DATA_DIRNAME = "epub-data"
 CHECKPOINT_SAVE_EVERY = 10
 
@@ -2549,6 +2550,31 @@ def collection_months(
             months.append((year, month))
     return months
 
+async def _fetch_month_html(page, archive_url) -> str:
+    """Fetch one calendar month page, retrying transient failures.
+
+    Exactly the per-month logic previously inlined in collect_posts:
+    the whole fetch (goto + status check + wait + content) is retried
+    via retry_async, and an HTTP status >= 400 counts as a failed
+    attempt (Playwright does not raise on HTTP errors).
+    """
+    label_match = re.search(r"/(\d{4}/\d{2})/", archive_url)
+    label = label_match.group(1) if label_match else archive_url
+
+    async def _load_month_html():
+        response = await page.goto(
+            archive_url,
+            wait_until="domcontentloaded",
+            timeout=int(DEFAULT_PAGE_TIMEOUT * 1000),
+        )
+        if response is not None and response.status >= 400:
+            raise RuntimeError(f"HTTP {response.status} for {archive_url}")
+        await page.wait_for_timeout(int(DEFAULT_PAGE_PAUSE * 1000))
+        return await page.content()
+
+    return await retry_async(_load_month_html, label=label)
+
+
 async def collect_posts(
     page: Page, username: str, start_year: int, end_year: int, pbar: tqdm,
     today: datetime.date | None = None,
@@ -2603,26 +2629,7 @@ async def collect_posts(
             # Retry the whole month fetch (see retry_async): a
             # navigation failure must not silently drop a month
             # from the archive.
-            async def _load_month_html():
-                response = await page.goto(
-                    archive_url,
-                    wait_until="domcontentloaded",
-                    timeout=int(DEFAULT_PAGE_TIMEOUT * 1000),
-                )
-                # Playwright does not raise on HTTP errors: a
-                # 404/500 response must not pass as an empty month.
-                if response is not None and response.status >= 400:
-                    raise RuntimeError(
-                        f"HTTP {response.status} for {archive_url}"
-                    )
-                await page.wait_for_timeout(
-                    int(DEFAULT_PAGE_PAUSE * 1000)
-                )
-                return await page.content()
-
-            html = await retry_async(
-                _load_month_html, label=f"{year}/{month:02d}"
-            )
+            html = await _fetch_month_html(page, archive_url)
 
             # Parse the page content
             month_posts = []
@@ -2657,6 +2664,68 @@ async def collect_posts(
     for p in posts:
         logger.info(f"\t - {p['date']} {p['time']} - {p['url']}")
     return posts
+
+
+async def collect_due_months(
+    page, base_url, checkpoint, checkpoint_path, username,
+    start_year, end_year, *, today=None, refresh_months=2,
+    rescan=None, save=True,
+) -> list[dict]:
+    """Fetch only due calendar months and merge them into the ledger.
+
+    A month is due per ``month_keys_due`` (no last success yet, inside
+    the refresh window ending at today's month, or covered by
+    ``rescan``). After every month (success or failure) the ledger is
+    merged/recorded, ``checkpoint['posts']`` is re-synced to the known
+    union in range, and — when ``save`` — the checkpoint is persisted,
+    so a crash mid-collection loses at most one month. A failed month
+    never raises and never discards previously known posts; it is
+    recorded via ``record_month_failure`` and stays due next run
+    (no ``last_success``). ``checkpoint_path`` may be the archive
+    directory or the checkpoint file path itself. Returns the known
+    posts in range (legacy list fallback when the ledger is empty).
+    """
+    effective_today = today or datetime.date.today()
+    due = month_keys_due(
+        checkpoint, start_year, end_year, effective_today,
+        refresh_months, rescan,
+    )
+    lj_user = str(username).replace("_", "-")
+    base = str(base_url).rstrip("/")
+    save_dir = None
+    if save and checkpoint_path is not None:
+        path = Path(checkpoint_path)
+        save_dir = path.parent if path.suffix == ".json" else path
+
+    pbar = tqdm(total=len(due), desc="Collecting months", leave=False)
+    try:
+        for mk in due:
+            year_str, month_str = mk.split("-")
+            year, month = int(year_str), int(month_str)
+            url = f"{base}/{lj_user}/{year}/{month:02d}/"
+            try:
+                html = await _fetch_month_html(page, url)
+                observed = parse_month_page(html, year, month)
+                merge_month_posts(
+                    checkpoint, mk, observed, _utc_now_iso())
+            except Exception as e:
+                record_month_failure(checkpoint, mk, str(e), _utc_now_iso())
+                logger.error(
+                    f"Failed to collect month {mk} "
+                    f"after {MAX_RETRIES} attempts: {e}")
+            finally:
+                checkpoint["posts"] = known_posts_in_range(
+                    checkpoint, start_year, end_year)
+                if save_dir is not None:
+                    save_checkpoint(save_dir, checkpoint)
+                pbar.update(1)
+    finally:
+        pbar.close()
+    # Sync even when nothing was due (no save in that case).
+    checkpoint["posts"] = known_posts_in_range(
+        checkpoint, start_year, end_year)
+    return checkpoint["posts"]
+
 
 # -------------------- Archive Post --------------------
 def _requested_formats(pdf, md, epub, warc, pdfa) -> list[str]:
@@ -3340,23 +3409,22 @@ async def run(args):
                 f"{failure['error']}"
             )
 
-    # Read-only mode with a suitable checkpoint is fully local:
-    # no browser launch, no login, no collection from LJ.
+    # Read-only mode with known posts in range is fully local:
+    # no browser launch, no login, no collection from LJ. Without
+    # known posts it falls through to the browser path, where
+    # discovery runs with save=False (nothing is persisted).
     local_only = False
     if args.read_only:
-        if checkpoint.get("posts") and checkpoint_matches(
-                checkpoint, args.username,
-                args.start_year, args.end_year):
+        known = known_posts_in_range(
+            checkpoint, args.start_year, args.end_year)
+        if known:
             local_only = True
+            checkpoint["posts"] = known
         else:
-            logger.error(
-                "Read-only check requires an existing collected "
-                "checkpoint for this username and year range in "
-                f"{base_dir} (non-empty posts list with matching "
-                "meta). Run without --read-only first to collect "
-                "and archive, then re-run with --read-only to verify."
-            )
-            return 1
+            logger.info(
+                "Read-only check has no known posts in range in "
+                f"{base_dir}; collecting without saving the "
+                "checkpoint (browser read-only mode).")
 
     context = None
     browser = None
@@ -3376,33 +3444,35 @@ async def run(args):
                 await browser.close()
                 return 1
 
-            # Collect posts if not done yet or checkpoint is for another range.
-            # The collecting bar is local to this stage; collect_posts keeps
-            # its own month-scanning bar internally.
-            if not checkpoint.get("posts") or not checkpoint_matches(
+            # Discovery via the month ledger: only due months are
+            # fetched (refresh window / rescan / never succeeded),
+            # each merged and checkpoint-saved immediately. A failed
+            # month never aborts the run and never discards known
+            # posts; the collecting bar is owned by
+            # collect_due_months itself. Refresh meta but keep
+            # per-post progress (done-lists; epub_data only for the
+            # same username) across username/range changes and
+            # upgrades from legacy checkpoints without meta.
+            checkpoint = refresh_checkpoint_meta(
                 checkpoint, args.username, args.start_year, args.end_year
-            ):
-                # Refresh meta but keep per-post progress (done-lists;
-                # epub_data only for the same username) across
-                # username/range changes and upgrades from legacy
-                # checkpoints without meta.
-                checkpoint = refresh_checkpoint_meta(
-                    checkpoint, args.username, args.start_year, args.end_year
+            )
+            try:
+                posts = await collect_due_months(
+                    page, BASE_URL, checkpoint, base_dir,
+                    args.username, args.start_year, args.end_year,
+                    today=None,
+                    refresh_months=getattr(args, "refresh_months", 2),
+                    rescan=getattr(args, "rescan", None),
+                    save=not args.read_only,
                 )
-                try:
-                    with tqdm(total=0, desc="Collecting posts",
-                              unit="post") as collect_pbar:
-                        checkpoint["posts"] = await collect_posts(
-                            page, args.username,
-                            args.start_year, args.end_year, collect_pbar,
-                        )
-                except RuntimeError as e:
-                    # Incomplete collection: do not persist a partial
-                    # post list as if it were complete.
-                    logger.error(f"Post collection failed: {e}")
-                    await browser.close()
-                    return 1
-                save_checkpoint(base_dir, checkpoint)
+            except RuntimeError as e:
+                # Discovery itself rarely raises (failed months are
+                # recorded, not raised); checkpoint save/backup
+                # errors land here and must abort before archiving.
+                logger.error(f"Post collection failed: {e}")
+                await browser.close()
+                return 1
+            checkpoint["posts"] = posts
 
             await page.close()
 
@@ -3593,6 +3663,31 @@ async def run(args):
                  and not book_failed) else 1
 
 # -------------------- CLI --------------------
+def _refresh_months_type(value) -> int:
+    """argparse type for --refresh-months: a non-negative integer."""
+    try:
+        months = int(value)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError(
+            f"invalid --refresh-months value: {value!r} "
+            "(expected a non-negative integer)")
+    if months < 0:
+        raise argparse.ArgumentTypeError(
+            f"invalid --refresh-months value: {value!r} "
+            "(expected a non-negative integer)")
+    return months
+
+
+def _rescan_type(value) -> str:
+    """argparse type for --rescan: 'all' or a 4-digit year string."""
+    text = str(value)
+    if text == "all" or (len(text) == 4 and text.isdigit()):
+        return text
+    raise argparse.ArgumentTypeError(
+        f"invalid --rescan value: {value!r} "
+        "(expected 'all' or a 4-digit year)")
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the CLI argument parser.
 
@@ -3653,6 +3748,8 @@ Environment Variables:
   LJ_MAX_RETRIES      - Max navigation retries (default: 3)
   LJ_RETRY_DELAY      - Retry delay in seconds (default: 5.0)
   LJ_READ_ONLY        - Read-only mode (default: 0)
+  LJ_REFRESH_MONTHS   - Re-fetch months within the last N months (default: 2)
+  LJ_RESCAN           - Rescan mode: 'all' or a 4-digit year (default: unset)
         """
     )
     
@@ -3691,6 +3788,21 @@ Environment Variables:
                        help=f"Run browser in headless mode (default: {headless})")
     parser.add_argument("--verbose", action=argparse.BooleanOptionalAction, default=verbose,
                        help="Enable verbose logging")
+
+    # Discovery options (month ledger): env defaults are strings so
+    # argparse applies the type validators to them at parse time too
+    # (an invalid LJ_REFRESH_MONTHS/LJ_RESCAN exits 2, like a bad flag).
+    parser.add_argument("--refresh-months", type=_refresh_months_type,
+                       default=os.getenv("LJ_REFRESH_MONTHS", "2"),
+                       help="Re-fetch calendar months within the last N "
+                            "months on each run (default: 2, or "
+                            "LJ_REFRESH_MONTHS)")
+    rescan_env = os.getenv("LJ_RESCAN", "")
+    parser.add_argument("--rescan", type=_rescan_type,
+                       default=rescan_env if rescan_env else None,
+                       help="Force re-fetch of calendar months: 'all' "
+                            "or a 4-digit year (default: None, or "
+                            "LJ_RESCAN)")
 
     return parser
 
