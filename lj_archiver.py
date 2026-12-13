@@ -43,6 +43,7 @@ import datetime
 import hashlib
 import html
 from html import unescape as html_unescape
+import inspect
 import ipaddress
 import json
 import logging
@@ -170,6 +171,14 @@ CONTENT_SELECTORS = (
 )
 
 COMMENT_KEYWORDS = ("show", "показать", "комментар", "comment", "replies")
+
+# F5: expander clicks are scoped to the comments container only.
+EXPANDER_SELECTOR = (
+    ".b-tree [class*='expand'], .comments-wrapper [class*='expand'], "
+    ".comments-content [class*='expand'], "
+    "[id*='comment'] [class*='expand'], ul.b-leaf-inner [class*='expand'], "
+    ".b-tree button, .comments-wrapper button, .comments-content button"
+)
 
 # Global logger
 logger: Optional[logging.Logger] = None
@@ -1306,7 +1315,8 @@ class YearEpubStore:
                 "mime_type": mime, "size_bytes": len(data)}
 
     # -- posts ------------------------------------------------------
-    def upsert_post(self, entry: dict, image_records) -> str:
+    def upsert_post(self, entry: dict, image_records,
+                    comment_count=None) -> str:
         """Insert/replace one post and its image rows; return post id.
 
         entry: {"url", "title", "date" (YYYY-MM-DD HH:MM), "html"}
@@ -1387,7 +1397,9 @@ class YearEpubStore:
                 (post_id, url or None, year, title, date, html_text,
                  content_sha, _utc_now_iso(),
                  entry.get("fingerprint"), entry.get("last_checked_at"),
-                 entry.get("source_status"), entry.get("comment_count")),
+                 entry.get("source_status"),
+                 (comment_count if comment_count is not None
+                  else entry.get("comment_count"))),
             )
             conn.execute(
                 "DELETE FROM post_images WHERE post_id = ?", (post_id,))
@@ -1876,6 +1888,44 @@ _PLACEHOLDER_PNG_B64 = (
 )
 
 
+_SANITIZE_REMOVE_TAGS = (
+    "script", "style", "iframe", "form", "object", "embed",
+    "link", "meta",
+)
+
+
+def sanitize_xhtml(html_str) -> str:
+    """Strip active markup from stored HTML for EPUB chapters.
+
+    Removes script/style/iframe/form/object/embed/link/meta elements,
+    ``on*`` handlers, ``srcdoc`` and ``javascript:`` URL attributes,
+    then serializes the body content. The stored original is never
+    modified (this is a pure string transform).
+    """
+    if not html_str:
+        return ""
+    soup = BeautifulSoup(str(html_str), "html.parser")
+    for tag_name in _SANITIZE_REMOVE_TAGS:
+        for tag in soup.find_all(tag_name):
+            tag.decompose()
+    for tag in soup.find_all(True):
+        for attr in list(tag.attrs.keys()):
+            lowered = attr.lower()
+            if lowered.startswith("on") or lowered == "srcdoc":
+                del tag.attrs[attr]
+            elif lowered in ("href", "src", "action", "xlink:href"):
+                value = tag.get(attr)
+                if isinstance(value, list):
+                    value = " ".join(str(v) for v in value)
+                if str(value or "").strip().lower().startswith(
+                        "javascript:"):
+                    del tag.attrs[attr]
+    body = soup.body
+    if body is not None:
+        return "".join(str(child) for child in body.contents)
+    return str(soup)
+
+
 def build_year_epub(base_dir, username, year, expected_post_ids) -> dict:
     """Build epub/<year>/<UserName>.<year>.epub atomically from the DB.
 
@@ -2013,7 +2063,8 @@ def build_year_epub(base_dir, username, year, expected_post_ids) -> dict:
 
                     post_html = re.sub(
                         r'''src\s*=\s*(["'])(?:\./)?images/([^"\']+)\1''',
-                        _rewrite, post.get("html") or "",
+                        _rewrite,
+                        sanitize_xhtml(post.get("html") or ""),
                     )
                     # Unavailable images: point at the in-book
                     # placeholder instead of an external remote src.
@@ -2851,50 +2902,273 @@ def migrate_checkpoint_v2(checkpoint, checkpoint_path):
 
 
 # -------------------- Login --------------------
-async def login(page: Page, username: str, password: str) -> bool:
-    """Login to LiveJournal.
-    
-    Returns:
-        True if login successful, False otherwise.
+class LoginBlockedError(RuntimeError):
+    """Login refused by a captcha/challenge or rejected credentials.
+
+    Distinguishable from a plain False return so callers can record a
+    ``blocked`` failure instead of a generic transient one.
     """
+
+    kind = "blocked"
+
+    def __init__(self, message="Login blocked (captcha or rejected "
+                               "credentials)"):
+        super().__init__(message)
+        self.kind = "blocked"
+
+
+_BLOCKED_PAGE_PHRASES = (
+    "complete the captcha", "verify you are human", "are you a robot",
+    "robot challenge", "confirm you are not a robot",
+    "enter the code shown", "confirm you are over 18",
+    "you must be 18 to view", "are you 18",
+)
+_BLOCKED_WALL_RE = re.compile(r"captcha|challenge", re.IGNORECASE)
+_LOGIN_BLOCKED_PHRASES = (
+    "invalid username", "invalid password", "incorrect username",
+    "incorrect password", "wrong username", "wrong password",
+)
+
+
+def _page_is_blocked_wall(soup) -> bool:
+    """True if the page looks like a captcha/challenge wall."""
+    for tag in soup.find_all(True):
+        classes = tag.get("class") or []
+        if isinstance(classes, str):
+            classes = classes.split()
+        haystack = " ".join([str(tag.get("id") or "")]
+                             + [str(c) for c in classes])
+        if _BLOCKED_WALL_RE.search(haystack):
+            return True
+    text = soup.get_text(" ", strip=True).lower()
+    return any(phrase in text for phrase in _BLOCKED_PAGE_PHRASES)
+
+
+def _login_text_blocked(soup) -> bool:
+    if _page_is_blocked_wall(soup):
+        return True
+    text = soup.get_text(" ", strip=True).lower()
+    if "captcha" in text:
+        return True
+    return any(phrase in text for phrase in _LOGIN_BLOCKED_PHRASES)
+
+
+async def _save_storage_state(context, storage_state_path) -> None:
+    """Best-effort storage_state save; never logs cookie values."""
+    if context is None or not storage_state_path:
+        return
+    try:
+        result = context.storage_state(path=str(storage_state_path))
+        if inspect.isawaitable(result):
+            await result
+        try:
+            os.chmod(str(storage_state_path), 0o600)
+        except OSError:
+            pass
+    except Exception as e:
+        logger.debug(f"Could not save storage state: {e}")
+
+
+def _resolve_login_args(context_or_page, page_or_username, username,
+                        password, context):
+    """Normalize login() calls.
+
+    New form: ``login(context, page, username, password)``. Legacy
+    form (kept for compatibility): ``login(page, username, password)``
+    positionally or by keyword. Returns (context, page, user, passwd)
+    plus the resolved context again as a fifth element.
+    """
+    def _is_page(value):
+        return callable(getattr(value, "goto", None))
+
+    if _is_page(page_or_username):
+        return context_or_page, page_or_username, username, password, \
+            context if context is not None else context_or_page
+    page = context_or_page
+    user = page_or_username if page_or_username is not None else username
+    passwd = password if password is not None else username
+    ctx = context
+    if ctx is None:
+        try:
+            candidate = getattr(page, "context", None)
+            ctx = candidate() if callable(candidate) else candidate
+        except Exception:
+            ctx = None
+    return ctx, page, user, passwd, ctx
+
+
+async def login(context_or_page, page_or_username=None, username=None,
+                password=None, *, context=None,
+                storage_state_path=None) -> bool:
+    """Login to LiveJournal.
+
+    Preferred call: ``login(context, page, username, password)``; the
+    legacy ``login(page, username, password)`` form still works (the
+    context is then taken from ``page.context`` when available).
+
+    After submitting, waits for the authenticated-only profile link
+    (``a[href*="<username>.livejournal.com"]``) with the default page
+    timeout, falling back to the URL check. Captcha/challenge walls
+    and rejected-credential markers raise :class:`LoginBlockedError`
+    (``kind == "blocked"``); other failures return False, as before.
+    On success, ``storage_state_path`` is saved best-effort (0o600).
+    """
+    ctx, page, user, passwd, _direct_ctx = _resolve_login_args(
+        context_or_page, page_or_username, username, password, context)
+    if ctx is None:
+        ctx = _direct_ctx
     login_urls = [
         "https://www.livejournal.com/login.bml",
     ]
-    
+
     for url in login_urls:
         try:
             logger.info(f"Attempting login at {url}...")
-            await page.goto(url, wait_until="domcontentloaded", timeout=int(DEFAULT_PAGE_TIMEOUT * 1000))
-            
+            await page.goto(
+                url, wait_until="domcontentloaded",
+                timeout=int(DEFAULT_PAGE_TIMEOUT * 1000))
+
             # Fill login form
-            await page.fill("input[name='user']", username)
-            await page.fill("input[name='password']", password)
+            await page.fill("input[name='user']", user)
+            await page.fill("input[name='password']", passwd)
             await page.press("input[name='password']", "Enter")
-            await page.wait_for_timeout(4000)
-            
-            # Check if login was successful
-            current_url = page.url
-            if "login" not in current_url.lower():
-                logger.info("Login successful")
-                return True
-            
-            # Alternative check: look for user link
+
+            timeout_ms = int(DEFAULT_PAGE_TIMEOUT * 1000)
+            authenticated = False
             try:
                 await page.wait_for_selector(
-                    f'a[href*="{username}.livejournal.com"]',
-                    timeout=2000
+                    f'a[href*="{user}.livejournal.com"]',
+                    timeout=timeout_ms,
                 )
+                authenticated = True
+            except Exception:
+                authenticated = False
+
+            if not authenticated:
+                try:
+                    page_soup = BeautifulSoup(
+                        await page.content(), "html.parser")
+                    if _login_text_blocked(page_soup):
+                        raise LoginBlockedError(
+                            "Login blocked by captcha/challenge or "
+                            "rejected credentials")
+                except LoginBlockedError:
+                    raise
+                except Exception:
+                    pass
+                current_url = getattr(page, "url", "") or ""
+                if "login" not in str(current_url).lower():
+                    authenticated = True
+
+            if authenticated:
                 logger.info("Login successful")
+                await _save_storage_state(ctx, storage_state_path)
                 return True
-            except:
-                pass
-            
+
+        except LoginBlockedError:
+            raise
         except Exception as e:
             logger.warning(f"Login attempt at {url} failed: {e}")
             continue
-    
+
     logger.error("All login attempts failed")
     return False
+
+def _find_comments_container(soup):
+    """First comments container in priority order, or None.
+
+    Shared by has_comments() and extract_comments_structured() so the
+    container is located independently of the entry div.
+    """
+    if soup is None:
+        return None
+    if isinstance(soup, str):
+        soup = BeautifulSoup(soup, "html.parser")
+    finders = (
+        lambda: soup.find('div', class_=re.compile(r'comments?-wrapper')),
+        lambda: soup.find('div', class_=re.compile(r'comments?-content')),
+        lambda: soup.find('div', id=re.compile(r'comments?')),
+        lambda: soup.find('ul', class_='b-leaf-inner'),
+        lambda: soup.find('div', class_='b-tree'),
+    )
+    for finder in finders:
+        found = finder()
+        if found is not None:
+            return found
+    return None
+
+
+def _tag_classes(tag) -> list:
+    classes = tag.get("class") or []
+    if isinstance(classes, str):
+        return classes.split()
+    return [str(c) for c in classes]
+
+
+# Comment-node heuristic (matches the synthetic LJ-style fixtures):
+# an element is one comment node when its class tokens include
+# "b-comment"/"lj-comment" or its id starts with "ljc_".
+_COMMENT_NODE_CLASSES = {"b-comment", "lj-comment"}
+
+
+def _comment_nodes(container) -> list:
+    nodes = []
+    for tag in container.find_all(True):
+        tag_id = str(tag.get("id") or "")
+        if (set(_tag_classes(tag)) & _COMMENT_NODE_CLASSES) \
+                or tag_id.startswith("ljc_"):
+            nodes.append(tag)
+    return nodes
+
+
+def _has_lazy_marker(container) -> bool:
+    for tag in container.find_all(True):
+        haystack = " ".join(
+            _tag_classes(tag) + [str(tag.get("id") or "")]).lower()
+        if "lazy" in haystack:
+            return True
+        if tag.has_attr("data-lazy") or tag.has_attr("data-lazyload") \
+                or tag.has_attr("data-lazy-load"):
+            return True
+    return False
+
+
+def _soup_expander_count(container) -> int:
+    count = 0
+    for tag in container.find_all(True):
+        if any("expand" in cls.lower() for cls in _tag_classes(tag)):
+            count += 1
+    return count
+
+
+def extract_comments_structured(soup) -> dict:
+    """Extract the comments subtree independently of the entry div.
+
+    Returns {'comments_html', 'count', 'expanders_found',
+    'expanders_clicked', 'expanders_failed', 'complete'}. ``count``
+    is the number of comment nodes (see _COMMENT_NODE_CLASSES /
+    ``ljc_`` ids), ``complete`` is True when no expander failed and
+    no lazy-load markers remain in the container. Clicking is the
+    live page's job (expand_comments); this pure-soup extractor
+    therefore reports clicked/failed as 0 and callers merge the
+    live expand stats in.
+    """
+    container = _find_comments_container(soup)
+    if container is None:
+        return {"comments_html": "", "count": 0,
+                "expanders_found": 0, "expanders_clicked": 0,
+                "expanders_failed": 0, "complete": True}
+    nodes = _comment_nodes(container)
+    lazy = _has_lazy_marker(container)
+    return {
+        "comments_html": str(container) if nodes else "",
+        "count": len(nodes),
+        "expanders_found": _soup_expander_count(container),
+        "expanders_clicked": 0,
+        "expanders_failed": 0,
+        "complete": not lazy,
+    }
+
 
 def has_comments(soup: BeautifulSoup) -> bool:
     """Return True if the soup looks like a post with comments.
@@ -2902,29 +3176,106 @@ def has_comments(soup: BeautifulSoup) -> bool:
     Looks for actual comment containers (not just the word
     "comments") and rejects pages carrying a "no-comment" marker.
     """
-    comment_indicators = [
-        soup.find('div', class_=re.compile(r'comments?-wrapper')),
-        soup.find('div', class_=re.compile(r'comments?-content')),
-        soup.find('div', id=re.compile(r'comments?')),
-        soup.find('ul', class_='b-leaf-inner'),
-        soup.find('div', class_='b-tree')
-    ]
-
     # Also check that it's not "no comments" marker
     no_comment_markers = soup.find_all(class_=re.compile(r'no-comment'))
 
-    return bool(any(comment_indicators) and not no_comment_markers)
+    return bool(_find_comments_container(soup) is not None
+                and not no_comment_markers)
 
-async def expand_comments(page: Page) -> None:
-    """Expand all comments on the page by scrolling and clicking.
 
-    Up to 3 passes of scroll + click; clicking may reveal further
-    expansion buttons, so stop early when a pass clicks nothing new.
+_EXPANDER_INFO_SCRIPT = (
+    "el => { const c = el.closest ? el.closest("
+    "'.b-tree, .comments-wrapper, .comments-content, "
+    "ul.b-leaf-inner, [id*=\"comment\"]') : null; "
+    "return {tag: (el.tagName || '').toLowerCase(), "
+    "href: el.getAttribute ? el.getAttribute('href') : null, "
+    "cls: (typeof el.className === 'string' ? el.className : ''), "
+    "inComments: !!c}; } /* ljArchiverInfo */"
+)
+
+_CLICK_MARK_SCRIPT = (
+    "el => { if (el.dataset && el.dataset.ljArchiverClicked) "
+    "return true; if (el.dataset) "
+    "el.dataset.ljArchiverClicked = '1'; return false; }"
+)
+
+
+def _href_navigates(tag, href) -> bool:
+    """True for anchor hrefs that would leave the post page."""
+    if tag != "a" or not href:
+        return False
+    lowered = str(href).strip().lower()
+    if lowered.startswith("javascript:"):
+        return False
+    if lowered.startswith(("http://", "https://", "//", "/")):
+        return True
+    return bool(re.match(r"#c\d+", lowered))
+
+
+async def _expander_info(element) -> dict:
+    """Best-effort {tag, href, cls, inComments} for a page element."""
+    info = None
+    try:
+        result = await element.evaluate(_EXPANDER_INFO_SCRIPT)
+        if isinstance(result, dict):
+            info = result
+    except Exception:
+        info = None
+    if info is None:
+        info = {}
+        get_attribute = getattr(element, "get_attribute", None)
+        if callable(get_attribute):
+            for key, attr in (("href", "href"), ("cls", "class")):
+                try:
+                    value = await get_attribute(attr)
+                except Exception:
+                    value = None
+                if value is not None:
+                    info[key] = value
+    if not info.get("cls"):
+        for attr in ("class_name", "className"):
+            value = getattr(element, attr, None)
+            if value:
+                info["cls"] = value
+                break
+    if info.get("href") is None:
+        value = getattr(element, "href", None)
+        if value is not None:
+            info["href"] = value
+    if not info.get("tag"):
+        value = getattr(element, "tag_name", None) or getattr(
+            element, "tag", None)
+        if value:
+            info["tag"] = str(value).lower()
+    if "inComments" not in info:
+        value = getattr(element, "in_comments", None)
+        if value is not None:
+            info["inComments"] = value
+    return info
+
+
+async def expand_comments(page: Page) -> dict:
+    """Expand comments by scrolling and clicking expanders only.
+
+    Hardened (F5): candidates come from a container-scoped query and
+    must be inside the comments container, carry an expander class
+    and (additionally) match COMMENT_KEYWORDS in their text. Anchors
+    whose href navigates away (http(s)/root-relative links and
+    ``#c<id>`` permalinks) are never clicked. ``page.url`` is
+    recorded before each click; a change after a click triggers a
+    best-effort ``go_back()``, counts as failed and stops expansion.
+
+    Returns stats ``{'found', 'clicked', 'failed'}`` where found is
+    the number of unique in-container expander-class elements seen.
     """
     logger.debug("Expanding comments...")
+    stats = {"found": 0, "clicked": 0, "failed": 0}
+    seen = set()
+    stopped = False
 
-    total_expanded = 0
     for pass_num in range(3):
+        if stopped:
+            break
         # Scroll to load lazy content
         last_height = 0
         for scroll_attempt in range(12):
@@ -2932,34 +3283,76 @@ async def expand_comments(page: Page) -> None:
             if height == last_height:
                 break
             last_height = height
-            await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-            await page.wait_for_timeout(int(DEFAULT_SCROLL_PAUSE * 1000))
+            await page.evaluate(
+                "window.scrollTo(0, document.body.scrollHeight)")
+            await page.wait_for_timeout(
+                int(DEFAULT_SCROLL_PAUSE * 1000))
 
-        # Click comment expansion buttons
         expanded = 0
-        for element in await page.query_selector_all("a, button, span[role='button']"):
+        try:
+            elements = await page.query_selector_all(EXPANDER_SELECTOR)
+        except Exception:
+            elements = []
+        for element in elements or []:
+            if stopped:
+                break
             try:
+                info = await _expander_info(element)
+                if info.get("inComments") is False:
+                    continue
+                if "expand" not in str(info.get("cls") or "").lower():
+                    continue
+                key = id(element)
+                if key not in seen:
+                    seen.add(key)
+                    stats["found"] += 1
+                tag = str(info.get("tag") or "").lower()
+                if _href_navigates(tag, info.get("href")):
+                    continue
                 text = (await element.inner_text()).lower()
-                if any(keyword in text for keyword in COMMENT_KEYWORDS):
+                if not any(keyword in text
+                       for keyword in COMMENT_KEYWORDS):
+                    continue
+                try:
+                    already_clicked = await element.evaluate(
+                        _CLICK_MARK_SCRIPT)
+                except Exception:
+                    already_clicked = False
+                if already_clicked:
+                    continue
+                before_url = getattr(page, "url", None)
+                await element.click()
+                await page.wait_for_timeout(500)
+                after_url = getattr(page, "url", None)
+                if before_url and after_url \
+                        and after_url != before_url:
+                    stats["failed"] += 1
                     try:
-                        already_clicked = await element.evaluate("el => { if (el.dataset && el.dataset.ljArchiverClicked) return true; if (el.dataset) el.dataset.ljArchiverClicked = '1'; return false; }")
+                        back = page.go_back()
+                        if inspect.isawaitable(back):
+                            await back
                     except Exception:
-                        already_clicked = False
-                    if already_clicked:
-                        continue
-                    await element.click()
-                    await page.wait_for_timeout(500)
-                    expanded += 1
+                        pass
+                    stopped = True
+                    break
+                stats["clicked"] += 1
+                expanded += 1
             except Exception:
+                stats["failed"] += 1
                 continue
 
-        total_expanded += expanded
-        logger.debug(f"Pass {pass_num + 1}: clicked {expanded} comment expansion elements")
+        logger.debug(
+            f"Pass {pass_num + 1}: clicked {expanded} "
+            "comment expansion elements")
         if expanded == 0:
             break
 
-    logger.debug(f"Clicked {total_expanded} comment expansion elements")
+    logger.debug(
+        f"Clicked {stats['clicked']} comment expansion elements")
     await page.wait_for_timeout(int(DEFAULT_RENDER_PAUSE * 1000))
+    return stats
+
+
 # -------------------- Collect Posts --------------------
 def parse_month_page(html: str, year: int, month: int) -> list[dict]:
     """Parse one LJ month/calendar page into post metadata.
@@ -3524,6 +3917,46 @@ def calculate_content_fingerprint(capture: dict) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def build_markdown_front_matter(title="", date="", time="", url="",
+                                post_id=None, tags="", security="",
+                                comment_count=None) -> str:
+    """YAML front matter for a .md file (Ruling 3).
+
+    Keys in order: title, date, time, url, post_id, tags, security,
+    comment_count. Empty/unavailable values are omitted (comment_count
+    is included whenever it is not None, including 0). Every string
+    value is emitted via json.dumps(..., ensure_ascii=False) -- a
+    valid YAML double-quoted scalar -- so no unescaped user data is
+    ever concatenated into the block.
+    """
+    pairs = (
+        ("title", title), ("date", date), ("time", time),
+        ("url", url), ("post_id", post_id), ("tags", tags),
+        ("security", security),
+    )
+    lines = []
+    for key, value in pairs:
+        if value is None or value == "":
+            continue
+        lines.append(
+            f"{key}: {json.dumps(str(value), ensure_ascii=False)}")
+    if comment_count is not None:
+        lines.append(
+            f"comment_count: {json.dumps(int(comment_count))}")
+    if not lines:
+        return ""
+    return "---\n" + "\n".join(lines) + "\n---\n"
+
+
+def _entry_html_with_comments(entry_html, comments_html) -> str:
+    """Stored post HTML: entry markup plus a comments section."""
+    if not comments_html:
+        return entry_html or ""
+    return (f"{entry_html or ''}\n"
+            f'<section class="post-comments">{comments_html}'
+            "</section>")
+
+
 def assess_post_outputs(base_dir, post_info, checkpoint, *, pdf, md, epub,
                         warc, pdfa) -> dict:
     """Local preflight: which requested formats are already complete.
@@ -3558,6 +3991,29 @@ def assess_post_outputs(base_dir, post_info, checkpoint, *, pdf, md, epub,
         result["warc"] = (_warc_file_present(paths["warc_path"])
                           or _warc_file_present(paths["legacy_warc_path"]))
     return result
+
+
+class _GotoStatusError(RuntimeError):
+    """Transient HTTP goto status (429/5xx) raised to trigger retry."""
+
+    def __init__(self, status):
+        super().__init__(f"HTTP {status} (transient goto status)")
+        self.status = status
+
+
+async def _goto_page(page, url):
+    """page.goto wrapper: transient statuses raise for retry_async."""
+    response = await page.goto(
+        url, wait_until="domcontentloaded",
+        timeout=int(DEFAULT_PAGE_TIMEOUT * 1000))
+    try:
+        status = int(getattr(response, "status", None))
+    except (TypeError, ValueError):
+        status = None
+    if status in (408, 425, 429) or (
+            status is not None and 500 <= status < 600):
+        raise _GotoStatusError(status)
+    return response
 
 
 async def archive_post(
@@ -3786,10 +4242,10 @@ async def archive_post(
         missing_set = set(missing)
         page = await context.new_page()
 
-        # Navigate to post with longer timeout and retry
-        goto_response = await retry_async(
-            page.goto, url, wait_until="domcontentloaded",
-            timeout=int(DEFAULT_PAGE_TIMEOUT * 1000))
+        # Navigate to post with longer timeout and retry; transient
+        # HTTP statuses raise inside _goto_page so retry_async retries
+        # them (429/5xx -> transient failure after retries exhaust).
+        goto_response = await retry_async(_goto_page, page, url)
         goto_status = getattr(goto_response, "status", None)
         if goto_status in (404, 410):
             # Deleted source: keep existing artifacts, mark the DB
@@ -3814,6 +4270,28 @@ async def archive_post(
                                     hard_failure=True,
                                     refresh_status=refresh_status)
 
+        if goto_status in (401, 403):
+            # Blocked (login wall / forbidden): record blocked for the
+            # still-missing formats, write no artifacts from this
+            # capture; already-complete formats stay complete.
+            logger.error(f"Post fetch blocked (HTTP {goto_status}): {url}")
+            pid = post_identity_key(post_info)
+            for fmt_key in requested:
+                if fmt_key not in missing:
+                    clear_format_failure(checkpoint, pid, fmt_key)
+            for fmt_key in missing:
+                record_format_failure(
+                    checkpoint, pid, url, fmt_key,
+                    f"HTTP {goto_status} (blocked)",
+                    kind="blocked", status=goto_status)
+            if refresh_post:
+                refresh_status = "failed"
+            return _outcomes_result(requested, created_this_run,
+                                    unsatisfied=missing,
+                                    pdf_dependency=pdf_dependency,
+                                    hard_failure=True,
+                                    refresh_status=refresh_status)
+
         # Wait a bit for page to stabilize
         await page.wait_for_timeout(int(DEFAULT_PAGE_PAUSE * 1000))
 
@@ -3825,10 +4303,36 @@ async def archive_post(
         # Check for comment containers, not metadata
         post_has_comments = has_comments(soup_check)
 
+        # Captcha/challenge or adult-confirm wall with no entry: a
+        # blocked capture must never produce artifacts.
+        _has_entry = any(
+            soup_check.select_one(sel) for sel in CONTENT_SELECTORS)
+        if not _has_entry and _page_is_blocked_wall(soup_check):
+            logger.error(f"Post fetch blocked (challenge wall): {url}")
+            pid = post_identity_key(post_info)
+            for fmt_key in requested:
+                if fmt_key not in missing:
+                    clear_format_failure(checkpoint, pid, fmt_key)
+            for fmt_key in missing:
+                record_format_failure(
+                    checkpoint, pid, url, fmt_key,
+                    "Blocked wall (captcha/challenge detected)",
+                    kind="blocked")
+            if refresh_post:
+                refresh_status = "failed"
+            return _outcomes_result(requested, created_this_run,
+                                    unsatisfied=missing,
+                                    pdf_dependency=pdf_dependency,
+                                    hard_failure=True,
+                                    refresh_status=refresh_status)
+
+        expand_stats = {"found": 0, "clicked": 0, "failed": 0}
         if post_has_comments:
             logger.debug("Post has comments, scrolling to load all content")
             try:
-                await expand_comments(page)
+                _expand_result = await expand_comments(page)
+                if isinstance(_expand_result, dict):
+                    expand_stats = _expand_result
             except Exception as e:
                 logger.debug(f"Could not scroll page: {e}")
         else:
@@ -3856,7 +4360,8 @@ async def archive_post(
             for fmt_key in missing:
                 record_format_failure(
                     checkpoint, pid, url, fmt_key,
-                    "Could not extract content: entry selector missing")
+                    "Could not extract content: entry selector missing",
+                    kind="suspect")
             if refresh_post:
                 refresh_status = "failed"
             return _outcomes_result(requested, created_this_run,
@@ -3871,8 +4376,27 @@ async def archive_post(
 
         # Capture + fingerprint: always computed (from the pristine
         # entry markup, before embed rewrites img srcs) so every
-        # yearly-DB source record carries it. Comments are not
-        # extracted separately yet, hence "" (F5 will fill this in).
+        # yearly-DB source record carries it. Comments are extracted
+        # from their own container, independent of the entry div;
+        # live expand stats are merged into the extraction result.
+        comments_info = extract_comments_structured(soup)
+        if post_has_comments:
+            comments_info["expanders_found"] = expand_stats.get(
+                "found", comments_info["expanders_found"])
+            comments_info["expanders_clicked"] = expand_stats.get(
+                "clicked", 0)
+            comments_info["expanders_failed"] = expand_stats.get(
+                "failed", 0)
+            if comments_info["expanders_failed"]:
+                comments_info["complete"] = False
+        comments_html = comments_info["comments_html"]
+        comment_count = int(comments_info["count"])
+        logger.debug(
+            f"Comments: count={comment_count} "
+            f"complete={comments_info['complete']} "
+            f"expanders_found={comments_info['expanders_found']} "
+            f"clicked={comments_info['expanders_clicked']} "
+            f"failed={comments_info['expanders_failed']}")
         capture_images = []
         for _img in entry_div.find_all("img"):
             _src = _img.get("src") or ""
@@ -3881,7 +4405,7 @@ async def archive_post(
             if _src.startswith("http"):
                 capture_images.append(_src)
         capture_fingerprint = calculate_content_fingerprint({
-            "html": str(entry_div), "comments": "",
+            "html": str(entry_div), "comments": comments_html,
             "title": stored_title, "date": date_str, "time": time_str,
             "tags": "", "security": "", "images": capture_images,
         })
@@ -3998,8 +4522,22 @@ async def archive_post(
                     # file sits at md/<year>/<base>.md; fix relative links.
                     # (Soup srcs stay ./images/... for the EPUB path.)
                     md_content = md_content.replace("./images/", f"./{filename_base}/images/")
+                    if comment_count > 0 and comments_html:
+                        comments_md = markdownify(
+                            comments_html, heading_style="ATX").strip()
+                        if comments_md:
+                            md_content = (
+                                md_content.rstrip()
+                                + "\n\n## Comments\n\n"
+                                + comments_md + "\n")
+                    front_matter = build_markdown_front_matter(
+                        title=stored_title, date=date_str,
+                        time=time_str, url=url,
+                        post_id=extract_post_id(url), tags="",
+                        security="", comment_count=comment_count)
                     post_md_path.parent.mkdir(parents=True, exist_ok=True)
-                    post_md_path.write_text(md_content, encoding="utf-8")
+                    post_md_path.write_text(
+                        front_matter + md_content, encoding="utf-8")
 
                     logger.info(f"Saved Markdown: {post_md_path.name} ({img_count} images)")
                     add_unique(checkpoint, "md_done", url)
@@ -4010,10 +4548,12 @@ async def archive_post(
                         "url": url,
                         "title": stored_title,
                         "date": epub_date,
-                        "html": str(entry_div),
+                        "html": _entry_html_with_comments(
+                            str(entry_div), comments_html),
                         "fingerprint": capture_fingerprint,
                         "last_checked_at": _utc_now_iso(),
                         "source_status": "ok",
+                        "comment_count": comment_count,
                     }
                     # Content goes to the yearly SQLite store
                     # immediately (binary media deduplicated by
@@ -4058,10 +4598,13 @@ async def archive_post(
                 with YearEpubStore(base_dir, int(year)) as store:
                     store.upsert_post({
                         "url": url, "title": stored_title,
-                        "date": epub_date, "html": str(entry_div),
+                        "date": epub_date,
+                        "html": _entry_html_with_comments(
+                            str(entry_div), comments_html),
                         "fingerprint": capture_fingerprint,
                         "last_checked_at": _utc_now_iso(),
                         "source_status": "ok",
+                        "comment_count": comment_count,
                     }, image_records)
                 source_upserted = True
             except Exception as e:
@@ -4094,6 +4637,8 @@ async def archive_post(
             for fmt_key in unsatisfied:
                 err_text, exc, status = format_errors.get(
                     fmt_key, (str(e), e, None))
+                if status is None:
+                    status = getattr(e, "status", None)
                 record_format_failure(
                     checkpoint, pid, url, fmt_key, err_text,
                     status=status, exception=exc)
@@ -4253,7 +4798,11 @@ class _RecoveryBrowser:
             return context
         page = await context.new_page()
         try:
-            ok = await login(page, username, password)
+            try:
+                ok = await login(context, page, username, password)
+            except LoginBlockedError as e:
+                logger.error(f"Login blocked: {e}")
+                ok = False
         finally:
             await page.close()
         if not ok:
@@ -4831,16 +5380,33 @@ async def run(args):
     context = None
     browser = None
     if not local_only:
+        storage_state_path = (
+            getattr(args, "storage_state", None)
+            or os.getenv("LJ_STORAGE_STATE") or None)
         async with async_playwright() as pw:
             browser = await pw.chromium.launch(headless=args.headless)
-            context = await browser.new_context(
-                viewport={'width': 1920, 'height': 1080},
-                user_agent='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
-            )
+            context_kwargs = {
+                'viewport': {'width': 1920, 'height': 1080},
+                'user_agent': (
+                    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
+                    'AppleWebKit/537.36'),
+            }
+            if storage_state_path and Path(
+                    storage_state_path).exists():
+                context_kwargs["storage_state"] = str(
+                    storage_state_path)
+            context = await browser.new_context(**context_kwargs)
             page = await context.new_page()
 
             # Login (no progress bar for this short stage)
-            login_success = await login(page, args.username, args.password)
+            try:
+                login_success = await login(
+                    context, page, args.username, args.password,
+                    storage_state_path=storage_state_path)
+            except LoginBlockedError as e:
+                logger.error(f"Login blocked: {e}. Exiting.")
+                await browser.close()
+                return 1
             if not login_success:
                 logger.error("Login failed. Exiting.")
                 await browser.close()
@@ -5231,6 +5797,7 @@ Environment Variables:
   LJ_STRICT           - Recovery: stop at first unrecovered failure (default: 0)
   LJ_REFRESH_POSTS_DAYS - Content refresh window in days (default: 0 = off)
   LJ_REFRESH_POSTS_ALL  - Content refresh for all posts in range (default: 0)
+  LJ_STORAGE_STATE      - Browser storage state file (default: unset)
         """
     )
     
@@ -5313,6 +5880,12 @@ Environment Variables:
                        default=refresh_posts_all,
                        help="Content refresh for all posts in range "
                             "(default: off, or LJ_REFRESH_POSTS_ALL)")
+    parser.add_argument(
+        "--storage-state",
+        default=os.getenv("LJ_STORAGE_STATE") or None,
+        help="Browser storage state file: loaded into the context "
+             "when it exists and saved (mode 0600) after a successful "
+             "login (default: None, or LJ_STORAGE_STATE)")
 
     return parser
 

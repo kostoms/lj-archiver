@@ -36,11 +36,17 @@ def test_has_comments_plain_entry():
 # ----------------------------- fakes -----------------------------
 
 class FakeElement:
-    def __init__(self, page, text, on_click=None, persist=False):
+    def __init__(self, page, text, on_click=None, persist=False,
+                 tag="BUTTON", href=None, class_name="b-expander",
+                 in_comments=True):
         self._page = page
         self._text = text
         self._on_click = on_click
         self._persist = persist
+        self.tag_name = tag
+        self.href = href
+        self.class_name = class_name
+        self.in_comments = in_comments
         self.clicks = 0
         self.click_count = 0
         self.dataset = {}
@@ -48,7 +54,18 @@ class FakeElement:
     async def inner_text(self):
         return self._text
 
+    async def get_attribute(self, name):
+        if name == "href":
+            return self.href
+        if name == "class":
+            return self.class_name
+        return None
+
     async def evaluate(self, script):
+        if "ljArchiverInfo" in script:
+            return {"tag": self.tag_name.lower(), "href": self.href,
+                    "cls": self.class_name,
+                    "inComments": self.in_comments}
         # Implements the ljArchiverClicked marking semantics.
         if self.dataset.get("ljArchiverClicked"):
             return True
@@ -76,8 +93,13 @@ class FakePage:
         self.fill_calls = []
         self.press_calls = []
         self.url = "about:blank"
+        self.go_back_calls = 0
+        self.wait_calls = []
         self._goto_url = goto_url
         self._wait_selector_raises = wait_selector_raises
+
+    async def go_back(self):
+        self.go_back_calls += 1
 
     async def goto(self, url, **kwargs):
         self.goto_calls.append((url, kwargs))
@@ -104,6 +126,7 @@ class FakePage:
         return list(self.elements)
 
     async def wait_for_selector(self, selector, timeout=None):
+        self.wait_calls.append((selector, timeout))
         if self._wait_selector_raises:
             raise RuntimeError("selector not found")
         return FakeElement(self, "")
@@ -124,7 +147,9 @@ def test_expand_comments_multi_pass_spawns_new_element():
     assert second.clicks == 1
     # Loop happened: pass 1 clicks first, pass 2 clicks spawned second.
     assert page.query_calls >= 2
-    assert all(sel == "a, button, span[role='button']" for sel in page.query_selectors)
+    # F5: query is scoped to the comments container's expanders.
+    assert all(sel == lj_archiver.EXPANDER_SELECTOR
+               for sel in page.query_selectors)
 
 
 def test_expand_comments_does_not_reclick_same_element():

@@ -56,7 +56,7 @@ def _fake_async_playwright():
     return _AsyncCM()
 
 
-async def _fake_login(page, username, password):
+async def _fake_login(*args, **kwargs):
     return True
 
 

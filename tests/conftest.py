@@ -36,6 +36,7 @@ for _key, _value in {
     "LJ_RESCAN": "",
     "LJ_REFRESH_POSTS_DAYS": "0",
     "LJ_REFRESH_POSTS_ALL": "0",
+    "LJ_STORAGE_STATE": "",
 }.items():
     os.environ[_key] = _value
 

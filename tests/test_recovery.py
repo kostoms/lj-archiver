@@ -104,7 +104,7 @@ def _install_browser(monkeypatch, holder):
 
     monkeypatch.setattr(lj_archiver, "async_playwright", AsyncCM)
 
-    async def fake_login(page, username, password):
+    async def fake_login(*args, **kwargs):
         holder.logins += 1
         return True
 

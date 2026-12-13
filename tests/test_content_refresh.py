@@ -145,7 +145,7 @@ class _AsyncCM:
         return False
 
 
-async def _fake_login(page, username, password):
+async def _fake_login(*args, **kwargs):
     return True
 
 
