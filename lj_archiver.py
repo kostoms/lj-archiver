@@ -2222,13 +2222,55 @@ class YearEpubStore:
         return self._read_generation(
             self._conn, "published_generation")
 
+    # -- write transaction helper (M3, review11 §4) -----------------
+    # The publication sequence must re-read source_generation and
+    # write published_generation inside ONE write transaction, so a
+    # concurrent SQLite writer cannot commit between the generation
+    # check and the metadata update. BEGIN IMMEDIATE takes the
+    # RESERVED lock up front: competing writers wait (busy_timeout),
+    # and a rollback leaves published_generation older than
+    # source_generation so the next build rebuilds the book.
+    def _begin_immediate(self) -> None:
+        if not self._create_mode or self._conn is None:
+            raise RuntimeError(
+                "writable EPUB store required for publish transaction")
+        if self._conn.in_transaction:
+            self._conn.commit()
+        self._conn.execute("BEGIN IMMEDIATE")
+
+    def _commit(self) -> None:
+        self._conn.commit()
+
+    def _rollback(self) -> None:
+        self._conn.rollback()
+
+    @contextmanager
+    def publish_transaction(self):
+        """Exclusive write transaction for the publish sequence.
+
+        Rolls back on any exception or early exit; commits only when
+        the body completes. The generator's exit must never be
+        swallowed by callers.
+        """
+        self._begin_immediate()
+        try:
+            yield self._conn
+        except BaseException:
+            try:
+                self._rollback()
+            except sqlite3.Error:
+                pass
+            raise
+        else:
+            self._commit()
+
     def mark_published(self, gen) -> None:
         """Record that the book on disk was built from generation
         ``gen``. Writable stores only; raises on read-only stores."""
         if not self._create_mode or self._conn is None:
             raise RuntimeError(
                 "mark_published requires a writable EPUB store")
-        with self._conn:
+        with self.publish_transaction():
             self._set_published_generation(self._conn, gen)
 
     def _table_columns(self, table) -> set:
@@ -3533,6 +3575,18 @@ def sanitize_xhtml(html_str) -> str:
 EPUB_PUBLISH_LOCK_NAME = ".epub-publish.lock"
 
 
+class _EpubSourceGenerationChanged(Exception):
+    """Raised inside the publish transaction when the source
+    generation moved past the snapshot generation: the transaction
+    rolls back and the builder restarts from a fresh snapshot."""
+
+    def __init__(self, built, current):
+        super().__init__(
+            f"source generation changed {built} -> {current}")
+        self.built = built
+        self.current = current
+
+
 def _epub_publish_lock_path(base_dir, year) -> Path:
     return epub_year_dir(base_dir, year) / EPUB_PUBLISH_LOCK_NAME
 
@@ -3576,12 +3630,18 @@ def build_year_epub(base_dir, username, year, expected_post_ids) -> dict:
     M2 consistency: the build reads one snapshot (generation +
     posts) inside a single read transaction, builds the tmp book
     outside any lock, then publishes under the per-year publish
-    lock: the current source_generation is re-read and the book
-    is replaced (and published_generation marked) only if it is
-    still the snapshot generation. If the source moved, the tmp
-    book is discarded and the build restarts from a fresh
-    snapshot (at most 3 restarts; a source that keeps changing
-    fails the year rather than publishing a stale book).
+    lock: the current source_generation is re-read INSIDE one
+    SQLite BEGIN IMMEDIATE transaction on the writable store and
+    the book is replaced (and published_generation marked in the
+    same transaction) only if it is still the snapshot generation.
+    The write transaction serialises publication against concurrent
+    SQLite writers, so no writer can commit between the generation
+    check and the mark. If the source moved, the tmp book is
+    discarded and the build restarts from a fresh snapshot (at
+    most 3 restarts; a source that keeps changing fails the year
+    rather than publishing a stale book). A rollback or a crash
+    after os.replace but before commit leaves published < source,
+    so the next run rebuilds and no false SUCCESS is reported.
     """
     year = int(year)
     report = {"year": year, "status": "FAILED", "chapters": 0,
@@ -3806,30 +3866,47 @@ def build_year_epub(base_dir, username, year, expected_post_ids) -> dict:
                 if not valid:
                     raise ValueError(reason)
 
-                # Publish under the per-year lock: re-read the
-                # source generation and replace + mark only if the
-                # snapshot generation is still current. A crash
-                # between replace and mark leaves
-                # published < source, so the next run rebuilds.
+                # Publish under the per-year lock, inside one SQLite
+                # BEGIN IMMEDIATE transaction on the writable store:
+                # re-read the source generation and, only if it is
+                # still the snapshot generation, replace the book and
+                # record published_generation in the SAME transaction.
+                # A concurrent writer must therefore wait: it cannot
+                # commit generation N+1 between the check and the
+                # mark. A rollback (or a crash after os.replace
+                # before commit) leaves published < source, so the
+                # next run rebuilds; a moved source discards the tmp
+                # book and restarts from a fresh snapshot.
                 restart = False
                 with _epub_publish_lock(base_dir, year):
-                    current = store.source_generation()
-                    if current != gen0:
-                        Path(tmp_path).unlink(missing_ok=True)
-                        tmp_path = None
+                    try:
+                        with store.publish_transaction() as conn:
+                            current = store._read_generation(
+                                conn, "source_generation")
+                            if current != gen0:
+                                raise _EpubSourceGenerationChanged(
+                                    gen0, current)
+                            os.replace(tmp_path, target)
+                            tmp_path = None
+                            store._set_published_generation(
+                                conn, gen0)
+                    except _EpubSourceGenerationChanged as changed:
+                        if tmp_path is not None:
+                            try:
+                                Path(tmp_path).unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                            tmp_path = None
                         if restarts >= 3:
                             return fail(
                                 "source keeps changing during EPUB "
                                 f"build for {year} (generation "
-                                f"{gen0} -> {current})")
+                                f"{changed.built} -> "
+                                f"{changed.current})")
                         restarts += 1
                         restart = True
-                    else:
-                        os.replace(tmp_path, target)
-                        tmp_path = None
-                        store.mark_published(gen0)
-                        report["published_generation"] = gen0
                 if not restart:
+                    report["published_generation"] = gen0
                     break
     except Exception as e:
         if tmp_path is not None:
