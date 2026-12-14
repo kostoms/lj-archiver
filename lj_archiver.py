@@ -2170,7 +2170,10 @@ class YearEpubStore:
     # (main) book content. meta['published_generation'] records the
     # generation the current book file was built from; it is set
     # only after a successful os.replace, under the publish lock.
-    # Missing/unparseable values read as 0 (pre-M2 databases).
+    # A MISSING entry still reads as 0 (pre-M2 databases), but a
+    # byte that is present and unparseable, or any SQLite failure,
+    # is an error: never silently downgrade it to generation 0,
+    # which could fake a successful generation comparison.
     @staticmethod
     def _bump_source_generation(conn) -> None:
         conn.execute(
@@ -2189,30 +2192,45 @@ class YearEpubStore:
 
     @staticmethod
     def _read_generation(conn, key) -> int:
+        """Read one generation from meta.
+
+        Missing metadata (``conn is None`` or no row) returns 0 so
+        legacy pre-M2 databases keep their documented behaviour.
+        A present-but-unparseable value raises ValueError and any
+        SQLite error propagates: a database failure must never look
+        like a valid generation zero.
+        """
         if conn is None:
             return 0
-        try:
-            row = conn.execute(
-                "SELECT value FROM meta WHERE key = ?", (key,)
-            ).fetchone()
-        except sqlite3.Error:
-            return 0
+        row = conn.execute(
+            "SELECT value FROM meta WHERE key = ?", (key,)
+        ).fetchone()
         if row is None:
             return 0
+        value = row[0]
         try:
-            return int(row[0])
+            gen = int(str(value).strip())
         except (TypeError, ValueError):
-            return 0
+            raise ValueError(
+                f"invalid generation metadata {key!r}: {value!r}"
+            ) from None
+        if gen < 0:
+            raise ValueError(
+                f"negative generation metadata {key!r}: {gen}")
+        return gen
 
     def _generation_present(self, key) -> bool:
+        """True when the meta row for ``key`` exists.
+
+        SQLite errors propagate: an unreadable database must not be
+        treated as "no published generation", which would fake the
+        documented rebuild-once behaviour for pre-M2 archives.
+        """
         if self._conn is None:
             return False
-        try:
-            row = self._conn.execute(
-                "SELECT 1 FROM meta WHERE key = ?", (key,)
-            ).fetchone()
-        except sqlite3.Error:
-            return False
+        row = self._conn.execute(
+            "SELECT 1 FROM meta WHERE key = ?", (key,)
+        ).fetchone()
         return row is not None
 
     def source_generation(self) -> int:
@@ -10514,7 +10532,7 @@ async def run(args):
                                     "published_generation")
                                 and store.published_generation()
                                 == store.source_generation())
-                except sqlite3.Error:
+                except (sqlite3.Error, ValueError):
                     stored_ids = []
                     generations_equal = False
                 unchanged = (
@@ -10578,7 +10596,7 @@ async def run(args):
                                 counters = {"downloaded": 0,
                                             "unavailable": 0,
                                             "retryable_failed": 0}
-                except sqlite3.Error:
+                except (sqlite3.Error, ValueError):
                     stored_ids = []
                     db_missing = True
                 for key in ro_totals:
