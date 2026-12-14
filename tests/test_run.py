@@ -23,8 +23,22 @@ class FakePage:
 
 
 class FakeContext:
+    def __init__(self):
+        self.routes = []
+        self.websocket_routes = []
+        self.closed = False
+
+    async def route(self, pattern, handler):
+        self.routes.append((pattern, handler))
+
+    async def route_web_socket(self, pattern, handler):
+        self.websocket_routes.append((pattern, handler))
+
     async def new_page(self):
         return FakePage()
+
+    async def close(self):
+        self.closed = True
 
 
 class FakeBrowser:

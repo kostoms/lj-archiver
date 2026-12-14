@@ -28,6 +28,8 @@ A comprehensive tool for archiving LiveJournal posts **with comments** into mult
 ## Requirements
 
 - **Python ≥ 3.9** (required; floor set by `argparse.BooleanOptionalAction`, no 3.10-only features are used)
+- **Playwright ≥ 1.48** (installed from `requirements.txt`; WebSocket route
+  interception requires it)
 - **Chromium browser** (downloaded via `playwright install`, see below)
 - **Ghostscript** (optional, for PDF/A conversion)
 
@@ -561,6 +563,17 @@ Credentials must be available to the cron environment: put `LJ_USERNAME`/`LJ_PAS
 - **Logs**: Log files contain URLs but not passwords. They're stored locally only.
 - **Network**: Connects to LiveJournal for pages/login/calendar and to image
   hosts for post images (SSRF protections: IP validation, redirect/size limits).
+- **Browser egress policy**: Chromium HTTP(S) subresources are routed through
+  a policy with the existing scheme/IP restrictions: only `http(s)` and local
+  `data:`/`about:`/`blob:` URLs are allowed, and any host resolving to a
+  non-global address (private, loopback, link-local, reserved, CGNAT, ...) is
+  aborted. Every `ws://`/`wss://` WebSocket is rejected with close code 1008
+  without connecting to a server, and contexts block Service Workers
+  (`service_workers="block"`) so they cannot bypass route interception. The
+  policy is installed fail-closed: if either handler cannot be registered, the
+  run fails before opening a page or logging in. Honest limit: HTTP routing is
+  hostname-only, so Chromium re-resolves the name when connecting and a
+  DNS-rebinding TOCTOU window remains — this is not IP pinning.
 - **Data**: All archived data is stored locally on your machine.
 - **Browser**: Playwright downloads Chromium to `~/.cache/ms-playwright/` (Linux/macOS) or `%USERPROFILE%\AppData\Local\ms-playwright\` (Windows)
 

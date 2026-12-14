@@ -76,10 +76,19 @@ class _FakeContext:
     def __init__(self, state):
         self._state = state
 
+    async def route(self, pattern, handler):
+        pass
+
+    async def route_web_socket(self, pattern, handler):
+        pass
+
     async def new_page(self):
         page = FakePage(self._state["spec"])
         self._state["pages"].append(page)
         return page
+
+    async def close(self):
+        pass
 
 
 class _FakeBrowser:

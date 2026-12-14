@@ -66,8 +66,17 @@ class _Context:
     def __init__(self, recorder):
         self.recorder = recorder
 
+    async def route(self, pattern, handler):
+        pass
+
+    async def route_web_socket(self, pattern, handler):
+        pass
+
     async def new_page(self):
         return _Page(self.recorder)
+
+    async def close(self):
+        pass
 
 
 class _Browser:

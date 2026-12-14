@@ -230,22 +230,35 @@ def test_handler_never_raises(monkeypatch):
 class AsyncRouteContext:
     def __init__(self):
         self.routes = []
+        self.websocket_routes = []
 
     async def route(self, pattern, handler):
         self.routes.append((pattern, handler))
+
+    async def route_web_socket(self, pattern, handler):
+        self.websocket_routes.append((pattern, handler))
 
 
 class SyncRouteContext:
     def __init__(self):
         self.routes = []
+        self.websocket_routes = []
 
     def route(self, pattern, handler):
         self.routes.append((pattern, handler))
+
+    def route_web_socket(self, pattern, handler):
+        self.websocket_routes.append((pattern, handler))
 
 
 class NoRouteContext:
     async def new_page(self):
         raise AssertionError("unused")
+
+
+class NoWebSocketRouteContext(NoRouteContext):
+    async def route(self, pattern, handler):
+        raise AssertionError("route must not be called when WS is missing")
 
 
 def test_install_registers_handler_on_async_context():
@@ -254,6 +267,8 @@ def test_install_registers_handler_on_async_context():
         lj_archiver.install_chromium_egress_policy(ctx)) is True
     assert ctx.routes == [
         ("**/*", lj_archiver._chromium_egress_route_handler)]
+    assert ctx.websocket_routes == [
+        ("**/*", lj_archiver._chromium_egress_websocket_handler)]
 
 
 def test_install_registers_handler_on_sync_fake_context():
@@ -262,6 +277,8 @@ def test_install_registers_handler_on_sync_fake_context():
         lj_archiver.install_chromium_egress_policy(ctx)) is True
     assert ctx.routes == [
         ("**/*", lj_archiver._chromium_egress_route_handler)]
+    assert ctx.websocket_routes == [
+        ("**/*", lj_archiver._chromium_egress_websocket_handler)]
 
 
 def test_install_guards_context_without_route():
@@ -269,11 +286,17 @@ def test_install_guards_context_without_route():
         NoRouteContext())) is False
 
 
-def test_install_uses_same_handler_for_both_contexts():
+def test_install_guards_context_without_websocket_route():
+    assert asyncio.run(lj_archiver.install_chromium_egress_policy(
+        NoWebSocketRouteContext())) is False
+
+
+def test_install_uses_same_handlers_for_both_contexts():
     first, second = AsyncRouteContext(), AsyncRouteContext()
     asyncio.run(lj_archiver.install_chromium_egress_policy(first))
     asyncio.run(lj_archiver.install_chromium_egress_policy(second))
     assert first.routes[0][1] is second.routes[0][1]
+    assert first.websocket_routes[0][1] is second.websocket_routes[0][1]
 
 
 # --- both run() code paths install the policy -----------------------------------
@@ -307,7 +330,15 @@ def test_recovery_browser_installs_egress_policy(monkeypatch):
         lj_archiver, "install_chromium_egress_policy", spy)
 
     class FakeContext:
-        pass
+        def __init__(self):
+            self.routes = []
+            self.websocket_routes = []
+
+        async def route(self, pattern, handler):
+            self.routes.append((pattern, handler))
+
+        async def route_web_socket(self, pattern, handler):
+            self.websocket_routes.append((pattern, handler))
 
     class FakeBrowser:
         async def new_context(self, **kwargs):

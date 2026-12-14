@@ -43,6 +43,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Skipped-post reclaim pass: posts found claimed by a peer are retried once at the end of the run (and at the end of recovery); a post still busy then counts as failed with exit 1 instead of being silently skipped
 - Added real multiprocess spawn tests (`tests/test_multiprocess_spawn.py`): genuine child interpreters race claims (exactly one winner, crash recovery), checkpoint saves (union on disk, fail-closed lock), concurrent SQLite writes, the v1->v2 migration, EPUB publishing and owner init behind a start gate, with joins/timeouts so children can never hang the suite
 
+### Fixed (browser egress)
+- Chromium egress policy now also intercepts WebSocket connections:
+  `BrowserContext.route_web_socket("**/*", ...)` rejects every `ws://` and
+  `wss://` connection with close code 1008 and never calls
+  `connect_to_server`, so no page can open a WebSocket regardless of target
+  (public, private, loopback, link-local or localhost). The HTTP handler's
+  `ws://`/`wss://` scheme rejection is kept as defense in depth
+- Egress policy installation is fail-closed: it requires both `route` and
+  `route_web_socket`, registers both handlers, and reports success only when
+  both registrations succeed. On failure `run()` closes the context/browser
+  and returns exit code 1 before any page, navigation or login, while
+  `_RecoveryBrowser.ensure_context()` discards the context and raises
+  `RuntimeError` — an unprotected browser is never used
+- Both Chromium contexts use `new_context(service_workers="block")` so Service
+  Workers cannot bypass route interception; the policy is installed before
+  any page is created
+- `requirements.txt` minimum Playwright raised to `>=1.48.0` (was
+  `>=1.40.0`) for `route_web_socket()`; `requirements.lock.txt` already pins
+  1.60/1.66
+- Docs state the WebSocket rejection, blocked Service Workers, unchanged HTTP
+  scheme/IP restrictions and the remaining hostname-only DNS-rebinding TOCTOU
+  limit (no IP pinning claim)
+
 ### Changed
 - `urllib3` lower bound widened to `>=2.0.0,<3.0.0` (was `>=2.8.0`): urllib3 2.8 requires Python >= 3.10, which made `requirements.txt` unsatisfiable on Python 3.9. Verified on CPython 3.9.25 (resolver picks urllib3 2.6.3): full test suite passes; the two real-Chromium tests skip in that environment (bundled browser driver mismatch)
 - Docs accuracy: README network wording now states the tool connects to LiveJournal for pages/login/calendar and to image hosts for post images (with SSRF protections); permanent-failure wording notes normal runs skip permanently-gone posts as `Permanent gaps`; cron examples create `logs/` first (`mkdir -p logs`) so the shell redirection works on first run; removed the stale "without a public remote" clause

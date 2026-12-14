@@ -578,13 +578,38 @@ async def _chromium_egress_route_handler(route, request) -> None:
             pass
 
 
-async def install_chromium_egress_policy(context) -> bool:
-    """Register the egress route handler on a browser context.
+async def _chromium_egress_websocket_handler(ws) -> None:
+    """Reject one WebSocket connection under the egress policy.
 
-    Returns True when a handler was registered. Contexts without
-    a callable ``route`` (test fakes) are skipped so existing
-    stubs keep working; real Playwright contexts await
-    ``route()``, plain sync fakes just record the call.
+    Every ws:// and wss:// connection is refused — public,
+    private, loopback, link-local and localhost alike. There is
+    no ``connect_to_server`` call, so the socket can never reach
+    a server; closing with code 1008 makes the page observe an
+    immediate policy close instead of a pending handshake.
+    """
+    try:
+        await ws.close(
+            code=1008, reason="WebSocket blocked by egress policy")
+    except Exception as e:
+        if logger is not None:
+            logger.warning(
+                f"Failed to close blocked Chromium WebSocket: {e}")
+        try:
+            await ws.close()
+        except Exception:
+            pass
+
+
+async def install_chromium_egress_policy(context) -> bool:
+    """Register HTTP and WebSocket egress handlers on a context.
+
+    Fail closed: the context must expose callable ``route`` and
+    ``route_web_socket`` (Playwright >= 1.48). Both handlers are
+    registered — HTTP via ``route``, WebSockets via
+    ``route_web_socket`` — and True is returned only when both
+    registrations succeed. A missing API, an exception, or a
+    failed await returns False (with a warning); callers must
+    discard the context and abort before opening any page.
 
     Register this BEFORE any other route handler (before login
     in run()): Playwright invokes handlers in reverse
@@ -594,10 +619,23 @@ async def install_chromium_egress_policy(context) -> bool:
     limit documented on _chromium_egress_blocked applies too.
     """
     route = getattr(context, "route", None)
-    if not callable(route):
+    route_ws = getattr(context, "route_web_socket", None)
+    missing = [name for name, fn in (
+        ("route", route), ("route_web_socket", route_ws))
+        if not callable(fn)]
+    if missing:
+        if logger is not None:
+            logger.warning(
+                "Chromium egress policy not installed: context is "
+                f"missing {', '.join(missing)} (Playwright >= 1.48 "
+                "is required)")
         return False
     try:
         result = route("**/*", _chromium_egress_route_handler)
+        if inspect.isawaitable(result):
+            await result
+        result = route_ws(
+            "**/*", _chromium_egress_websocket_handler)
         if inspect.isawaitable(result):
             await result
     except Exception as e:
@@ -605,6 +643,19 @@ async def install_chromium_egress_policy(context) -> bool:
             logger.warning(f"Chromium egress policy not installed: {e}")
         return False
     return True
+
+
+async def _close_quietly(obj) -> None:
+    """Best-effort sync-or-async ``close()``; never raises."""
+    close = getattr(obj, "close", None)
+    if not callable(close):
+        return
+    try:
+        result = close()
+        if inspect.isawaitable(result):
+            await result
+    except Exception:
+        pass
 
 
 def _close_response(resp) -> None:
@@ -8508,18 +8559,47 @@ class _RecoveryBrowser:
         self.context = None
         self.logged_in = False
 
+    async def _discard(self, context):
+        """Drop a rejected context, browser and driver; never raise."""
+        self.context = None
+        self.logged_in = False
+        browser, cm = self.browser, self._cm
+        self.browser = None
+        self._cm = None
+        await _close_quietly(context)
+        await _close_quietly(browser)
+        if cm is not None:
+            try:
+                await cm.__aexit__(None, None, None)
+            except Exception:
+                pass
+
     async def ensure_context(self):
         if self.context is None:
             self._cm = async_playwright()
             pw = await self._cm.__aenter__()
             self.browser = await pw.chromium.launch(
                 headless=self.headless)
-            self.context = await self.browser.new_context(
+            context = await self.browser.new_context(
                 viewport={'width': 1920, 'height': 1080},
                 user_agent='Mozilla/5.0 (Windows NT 10.0; Win64; x64)'
-                           ' AppleWebKit/537.36'
+                           ' AppleWebKit/537.36',
+                service_workers="block",
             )
-            await install_chromium_egress_policy(self.context)
+            try:
+                installed = await install_chromium_egress_policy(context)
+            except Exception as e:
+                if logger is not None:
+                    logger.error(
+                        "Chromium egress policy installation raised: "
+                        f"{e}")
+                installed = False
+            if not installed:
+                await self._discard(context)
+                raise RuntimeError(
+                    "Chromium egress policy could not be installed; "
+                    "refusing to use an unprotected browser context")
+            self.context = context
         return self.context
 
     async def ensure_login(self, username, password):
@@ -10158,6 +10238,7 @@ async def run(args):
                 'user_agent': (
                     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
                     'AppleWebKit/537.36'),
+                'service_workers': 'block',
             }
             if storage_state_path and Path(
                     storage_state_path).exists():
@@ -10166,8 +10247,22 @@ async def run(args):
             context = await browser.new_context(**context_kwargs)
             # Egress policy before login: handlers registered later
             # (login doubles) win per Playwright's reverse order,
-            # everything else falls through to this policy.
-            await install_chromium_egress_policy(context)
+            # everything else falls through to this policy. No page
+            # may exist before both HTTP and WebSocket handlers are
+            # installed; fail closed on any missing API or error.
+            try:
+                installed = await install_chromium_egress_policy(context)
+            except Exception as e:
+                logger.error(
+                    f"Chromium egress policy installation raised: {e}")
+                installed = False
+            if not installed:
+                logger.error(
+                    "Chromium egress policy could not be installed; "
+                    "refusing to continue with an unprotected browser")
+                await _close_quietly(context)
+                await _close_quietly(browser)
+                return 1
             page = await context.new_page()
 
             # Login (no progress bar for this short stage)

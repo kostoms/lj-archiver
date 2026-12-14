@@ -92,10 +92,23 @@ class FakePage:
 
 def _install(monkeypatch, holder, stub_build=True):
     class FakeContext:
+        def __init__(self):
+            self.routes = []
+            self.websocket_routes = []
+
+        async def route(self, pattern, handler):
+            self.routes.append((pattern, handler))
+
+        async def route_web_socket(self, pattern, handler):
+            self.websocket_routes.append((pattern, handler))
+
         async def new_page(self):
             page = FakePage(holder)
             holder.pages.append(page)
             return page
+
+        async def close(self):
+            pass
 
     class FakeBrowser:
         async def new_context(self, **kwargs):
