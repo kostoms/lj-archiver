@@ -66,7 +66,7 @@ import zipfile
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Optional
-from urllib.parse import urljoin, urlparse, urlunsplit
+from urllib.parse import urljoin, urlparse, urlsplit, urlunsplit
 
 import requests
 import urllib3
@@ -3501,12 +3501,96 @@ async def retry_pending_epub_images(base_dir, checkpoint) -> dict:
 
 
 # -------------------- Yearly EPUB book building --------------------
+# Image references inside a chapter are classified, not
+# string-prefix matched: embedded in-book resources, inline data
+# URLs and internal fragments are safe; everything else (external
+# network, protocol-relative, unsupported scheme, unresolved local
+# reference) must never survive into the produced book.
+_EPUB_IMAGE_REF_SAFE_CLASSES = {
+    "absent", "internal", "embedded", "data",
+}
+
+
+def _epub_embedded_image_stems(names) -> set:
+    """sha-like stems of the resources actually embedded in the book."""
+    stems = set()
+    for name in names:
+        segments = str(name).split("/")
+        if len(segments) < 2 or segments[-2] != "images":
+            continue
+        base = segments[-1]
+        stems.add(base.rsplit(".", 1)[0] if "." in base else base)
+    return stems
+
+
+def _epub_srcset_values(value) -> list:
+    """Candidate URLs of a srcset attribute (first token each)."""
+    out = []
+    for candidate in str(value or "").split(","):
+        candidate = candidate.strip()
+        if candidate:
+            out.append(candidate.split()[0])
+    return out
+
+
+def _classify_epub_image_ref(value, available_stems=None) -> str:
+    """Classify one image-bearing URL for EPUB chapters.
+
+    Returns one of: absent, internal (``#fragment``), embedded
+    (``images/<stem>`` resolving to an embedded resource), data
+    (inline data URL), external (http/https or protocol-relative
+    ``//host/path``), unsupported (file/ftp/other scheme), invalid
+    (unparseable URL), relative-unresolved (local reference that is
+    not an embedded resource). ``available_stems=None`` treats any
+    embedded-looking name as embedded.
+    """
+    if value is None:
+        return "absent"
+    text = str(value)
+    if not text.strip():
+        return "absent"
+    try:
+        parts = urlsplit(text)
+    except ValueError:
+        return "invalid"
+    scheme = (parts.scheme or "").lower()
+    if scheme == "data":
+        return "data"
+    if scheme in ("http", "https"):
+        return "external"
+    if scheme:
+        return "unsupported"
+    if parts.netloc:
+        # Protocol-relative URL: network reference without a scheme.
+        return "external"
+    if text.startswith("#"):
+        return "internal"
+    path = (parts.path or "").lstrip("/")
+    while path.startswith("./"):
+        path = path[2:]
+    if not path:
+        return "absent"
+    if path.startswith("images/"):
+        name = path[len("images/"):]
+        if "/" in name:
+            return "relative-unresolved"
+        stem = name.rsplit(".", 1)[0] if "." in name else name
+        if available_stems is None or stem in available_stems:
+            return "embedded"
+        return "relative-unresolved"
+    return "relative-unresolved"
+
+
 def _validate_epub_book(path, expected_post_ids=()) -> tuple[bool, str]:
     """Structural EPUB validation shared by build and read-only.
 
     Checks: readable zip with intact entries, epub mimetype,
-    container.xml, an .opf package file, a nav document, and a
-    chapter file for every expected post id.
+    container.xml, an .opf package file, a nav document, a chapter
+    file for every expected post id, and that no generated chapter
+    keeps an external network, filesystem or otherwise unsupported
+    image reference (img/src, source/src[set], poster, SVG image
+    href/xlink:href). Embedded in-book resources, inline data URLs
+    and internal fragments are the only accepted references.
     """
     path = Path(path)
     if not path.is_file():
@@ -3537,6 +3621,39 @@ def _validate_epub_book(path, expected_post_ids=()) -> tuple[bool, str]:
         for pid in expected_post_ids or ():
             if not any(n.endswith(f"{pid}.xhtml") for n in names):
                 return False, f"missing chapter for {pid}"
+        embedded_stems = _epub_embedded_image_stems(names)
+        for name in names:
+            if not name.endswith((".xhtml", ".html")):
+                continue
+            try:
+                chapter = zf.read(name).decode("utf-8", "ignore")
+            except (OSError, KeyError, zipfile.BadZipFile) as e:
+                return False, f"unreadable chapter {name}: {e}"
+            soup = BeautifulSoup(chapter, "html.parser")
+            for tag in soup.find_all(
+                    ["img", "source", "image", "video", "audio"]):
+                refs = []
+                tag_name = tag.name.lower()
+                if tag_name == "img":
+                    refs = [("src", tag.get("src"))]
+                elif tag_name == "source":
+                    refs = [
+                        ("srcset", value)
+                        for value in _epub_srcset_values(
+                            tag.get("srcset"))
+                    ]
+                    refs.append(("src", tag.get("src")))
+                elif tag_name == "image":
+                    refs = [("href", tag.get("href")),
+                            ("xlink:href", tag.get("xlink:href"))]
+                else:
+                    refs = [("poster", tag.get("poster"))]
+                for attr, value in refs:
+                    cls = _classify_epub_image_ref(value, embedded_stems)
+                    if cls not in _EPUB_IMAGE_REF_SAFE_CLASSES:
+                        return False, (
+                            f"{name}: unsafe {attr} reference "
+                            f"({cls}): {value!r}")
     return True, "ok"
 
 
@@ -3816,17 +3933,21 @@ def build_year_epub(base_dir, username, year, expected_post_ids) -> dict:
                         # remote reference survives into the chapter.
                         dom = BeautifulSoup(post_html, "html.parser")
 
-                        def _remote(value):
-                            return str(value or "").startswith(
-                                ("http://", "https://"))
+                        def _unsafe_ref(value):
+                            return _classify_epub_image_ref(
+                                value, available_by_stem) \
+                                not in _EPUB_IMAGE_REF_SAFE_CLASSES
 
                         _fix_imgs = [
                             t for t in dom.find_all("img")
                             if t.get("src") in failed_set
-                            or _remote(t.get("src"))]
+                            or _unsafe_ref(t.get("src"))]
                         _fix_sources = [
                             t for t in dom.find_all("source")
-                            if _remote(t.get("src")) or t.get("srcset")]
+                            if any(_unsafe_ref(v) for v in
+                                   _epub_srcset_values(
+                                       t.get("srcset")))
+                            or _unsafe_ref(t.get("src"))]
                         if _fix_imgs or _fix_sources or failed_refs:
                             if _fix_imgs and not placeholder_added:
                                 item = epub.EpubImage()
@@ -3842,7 +3963,7 @@ def build_year_epub(base_dir, username, year, expected_post_ids) -> dict:
                                 img_tag.attrs.pop("srcset", None)
                             for src_tag in _fix_sources:
                                 src_tag.attrs.pop("srcset", None)
-                                if _remote(src_tag.get("src")):
+                                if _unsafe_ref(src_tag.get("src")):
                                     src_tag.attrs.pop("src", None)
                             post_html = str(dom)
                         chapter.content = f"""
