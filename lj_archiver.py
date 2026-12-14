@@ -2171,16 +2171,34 @@ class YearEpubStore:
     # generation the current book file was built from; it is set
     # only after a successful os.replace, under the publish lock.
     # A MISSING entry still reads as 0 (pre-M2 databases), but a
-    # byte that is present and unparseable, or any SQLite failure,
+    # byte that is present but unparseable, or any SQLite failure,
     # is an error: never silently downgrade it to generation 0,
-    # which could fake a successful generation comparison.
+    # which could fake a successful generation comparison. The bump
+    # itself reuses that strict read, so a corrupt value aborts the
+    # caller's transaction instead of being CAST back to 0.
     @staticmethod
     def _bump_source_generation(conn) -> None:
+        """+1 on meta['source_generation'] in the caller's transaction.
+
+        The current value is read with the strict ``_read_generation``:
+        a MISSING row starts from 0 (legacy pre-M2 databases keep their
+        documented behaviour), but a present-but-unparseable or
+        negative value raises ValueError and any SQLite failure
+        propagates. Never derive the counter in SQL with
+        ``CAST(value AS INTEGER)``: CAST('bogus') is 0, so a corrupt
+        byte would silently reset the generation to 1 and fake
+        "nothing changed". The increment is computed in Python and
+        written as a plain decimal string. No transaction is opened
+        here: callers already wrap their mutations, so a raise inside
+        this helper rolls the post/image changes back with them.
+        """
+        gen = YearEpubStore._read_generation(
+            conn, "source_generation") + 1
         conn.execute(
             "INSERT INTO meta(key, value)"
-            " VALUES ('source_generation', '1')"
-            " ON CONFLICT(key) DO UPDATE SET value ="
-            " CAST(CAST(value AS INTEGER) + 1 AS TEXT)")
+            " VALUES ('source_generation', ?)"
+            " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (str(gen),))
 
     @staticmethod
     def _set_published_generation(conn, gen) -> None:
