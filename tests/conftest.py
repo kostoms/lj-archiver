@@ -80,3 +80,15 @@ def no_network(monkeypatch):
 
     monkeypatch.setattr(socket, "create_connection", _blocked)
     monkeypatch.setattr(socket.socket, "connect", _blocked)
+
+
+@pytest.fixture(autouse=True)
+def pypdf_hidden(monkeypatch):
+    """Deterministic PDF tests with/without optional pypdf.
+
+    Optional dependencies must not change the outcome of unrelated
+    tests: unless a test explicitly installs its own fake pypdf
+    module, the optional deep parse path is hidden so
+    ``validate_pdf_bytes`` is exercised structurally only.
+    """
+    monkeypatch.setitem(sys.modules, "pypdf", None)

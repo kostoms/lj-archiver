@@ -597,6 +597,8 @@ pip install -r requirements-dev.txt
 
 Tests are offline: no network, Chromium, or LiveJournal access required.
 
+Optional dependencies must not change test results: the optional `pypdf` module is hidden by default in tests, and PDF deep-parse cases use a controlled fake `pypdf` module. Production PDF validation is unchanged (structural checks always; pypdf deep parse when it is actually installed).
+
 ## License
 
 GNU Affero General Public License v3.0 (or later) - see LICENSE file for details.
