@@ -4447,6 +4447,47 @@ def _checkpoint_lock(base_dir):
 # when the holder's fd closes (crash/kill included), so there is
 # no heartbeat, staleness or takeover race. Files never deleted.
 _OWN_CLAIMS: dict[Path, object] = {}
+# PID owning the process-local registry above. fork() copies the
+# registry and the open file descriptions, so a child must never
+# treat the parent's entries as its own.
+_OWN_CLAIMS_PID: Optional[int] = None
+
+
+def _discard_inherited_claims() -> None:
+    """Close inherited claim fds without changing their flock state."""
+    for fh in list(_OWN_CLAIMS.values()):
+        try:
+            fh.close()
+        except BaseException:
+            pass
+    _OWN_CLAIMS.clear()
+
+
+def _claim_registry_after_fork() -> None:
+    """after_in_child: drop the parent's claims, adopt the child PID."""
+    global _OWN_CLAIMS_PID
+    try:
+        _discard_inherited_claims()
+    except BaseException:
+        pass
+    try:
+        _OWN_CLAIMS_PID = os.getpid()
+    except BaseException:
+        pass
+
+
+def _ensure_claim_registry_owner() -> None:
+    """Discard entries inherited across fork (no at-fork hook case)."""
+    global _OWN_CLAIMS_PID
+    pid = os.getpid()
+    if _OWN_CLAIMS_PID == pid:
+        return
+    _discard_inherited_claims()
+    _OWN_CLAIMS_PID = pid
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_claim_registry_after_fork)
 
 
 def _claims_logger():
@@ -4474,6 +4515,7 @@ def _cleanup_legacy_claim_files(base_dir) -> None:
 
 def acquire_post_claim(base_dir, identity, pid=None) -> str:
     """Flock-claim identity: 'acquired' | 'busy'; OSError propagates."""
+    _ensure_claim_registry_owner()
     path = _claim_path(base_dir, identity)
     if path in _OWN_CLAIMS:
         return "acquired"
@@ -4500,6 +4542,7 @@ def acquire_post_claim(base_dir, identity, pid=None) -> str:
 
 
 def _release_claim_path(path) -> None:
+    _ensure_claim_registry_owner()
     fh = _OWN_CLAIMS.pop(path, None)
     if fh is None:
         return
@@ -4515,10 +4558,12 @@ def _release_claim_path(path) -> None:
 
 def release_post_claim(base_dir, identity, pid=None) -> None:
     """Unlock + close our claim (never unlinks, never raises)."""
+    _ensure_claim_registry_owner()
     _release_claim_path(_claim_path(base_dir, identity))
 
 
 def _release_all_own_claims() -> None:
+    _ensure_claim_registry_owner()
     for path in list(_OWN_CLAIMS):
         _release_claim_path(path)
 

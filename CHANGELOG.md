@@ -23,6 +23,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Yearly EPUB SQLite stores now use `busy_timeout` (30 s) and WAL, so concurrent writers wait instead of failing with "database is locked"; `-wal`/`-shm` sidecar files next to `index.sqlite3` during parallel runs are normal. EPUB build temp files are unique per process, books are built from snapshot generations and published under a per-year lock
 
 ### Fixed (multiprocess hardening review)
+- Forked children no longer inherit per-post claim ownership: where
+  `os.register_at_fork` is available, the child closes inherited claim
+  descriptors without `LOCK_UN` and starts with an empty registry that adopts
+  the child PID; a defensive PID check discards inherited entries on platforms
+  without the hook. A child's cleanup can no longer release or fake the
+  parent's flock, and a parent exit is not held open by a living forked child;
+  separate `spawn`/`subprocess` processes and single-process behavior are
+  unchanged, and claims remain single-machine/local-FS only. New real-fork
+  tests in `tests/test_review11_fork_claims.py` cover the child-busy case, child
+  cleanup, parent exit with a living grandchild, child-owned claims and repeated
+  fork/acquire/release cycles without fd leaks
 - Claims now use `flock` on stable `.claims/<post-hash>.lock` files instead of the pid-file lease scheme: no staleness window and no handover race, process death (crash/kill included) releases the lock automatically, lock files are never deleted, and leftover legacy `.claim` files are cleaned up at startup
 - The checkpoint lock is fail-closed: if `checkpoint.json.lock` cannot be locked, the save raises and the run aborts (exit 1) instead of proceeding to write without the lock
 - EPUB yearly publishing is generation-consistent: the yearly DB meta tracks `source_generation`/`published_generation` (bumped in the same transactions as content changes), builds read one snapshot, and publication happens under a per-year publish lock only if the generation has not moved — after a crash between replace and mark, the next build re-validates the book and re-marks the generation
