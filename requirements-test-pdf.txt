@@ -1,0 +1,20 @@
+# Optional real-pypdf integration tests
+# (tests/test_review12_pdf_real.py): exercises the production
+# validate_pdf_bytes() deep-parse path against the real pypdf parser
+# using tests/fixtures/minimal_one_page.pdf.
+#
+# Install into a SEPARATE optional environment (not the default test
+# venv) and run pytest with that interpreter:
+#   python3 -m venv .venv-pypdf
+#   .venv-pypdf/bin/pip install -r requirements.txt -r requirements-dev.txt \
+#       -r requirements-test-pdf.txt
+#   .venv-pypdf/bin/python -m pytest -q tests/test_review12_pdf_real.py
+#
+# The default offline suite keeps pypdf hidden (conftest) and stays
+# deterministic without this environment, so it is not a test
+# dependency of the project itself.
+#
+# pypdf 6.21.4 is the newest release that still supports the project's
+# Python floor (>= 3.9): pypdf 7.0.0 raised requires-python to >= 3.10.
+# Pinned exactly, so the real-parser verdicts stay reproducible.
+pypdf==6.21.4

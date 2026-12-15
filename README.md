@@ -599,6 +599,8 @@ Tests are offline: no network, Chromium, or LiveJournal access required.
 
 Optional dependencies must not change test results: the optional `pypdf` module is hidden by default in tests, and PDF deep-parse cases use a controlled fake `pypdf` module. Production PDF validation is unchanged (structural checks always; pypdf deep parse when it is actually installed).
 
+PDF validation can also be checked against the real parser in an optional dedicated environment: `requirements-test-pdf.txt` pins `pypdf==6.21.4` (the last release still supporting Python ≥ 3.9) to install into a separate venv, and `tests/test_review12_pdf_real.py` then validates `tests/fixtures/minimal_one_page.pdf` (a minimal but genuine one-page PDF 1.4 document) with the real `pypdf`. Without that environment every test in that file is skipped with a reason naming the manifest, and the default suite stays deterministic.
+
 ## License
 
 GNU Affero General Public License v3.0 (or later) - see LICENSE file for details.

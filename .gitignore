@@ -68,6 +68,8 @@ checkpoint.json
 
 # Testing
 .pytest_cache/
+# Committed test fixtures (real PDF input for tests), not archive output
+!tests/fixtures/*.pdf
 .coverage
 htmlcov/
 .tox/
