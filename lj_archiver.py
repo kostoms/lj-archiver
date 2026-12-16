@@ -3824,6 +3824,230 @@ def _epub_sanitize_style_attribute(value, available_stems=None,
     return "; ".join(kept)
 
 
+# review12 #24 M2: a conservative, bounded CSS scanner. It is deliberately
+# NOT a CSS parser: an unterminated token, a comment it cannot close or
+# any other construct it cannot locate exactly is removed rather than
+# interpreted, the declaration (never the whole stylesheet) is the unit
+# of removal, and the surviving declarations are copied out verbatim, so
+# stylesheet order and specificity-relevant whitespace survive.
+_EPUB_CSS_DANGEROUS_TOKENS = (
+    "expression(", "javascript:", "behavior:", "binding:",
+)
+# review12 #24 M2: a url() the packaged CSS may carry. Unlike a chapter
+# <img>, a stylesheet reference has no member to resolve against at
+# capture time (no resource is fetched by this slice), so the legacy
+# "images/<stem>" verdict cannot be inherited: only an in-document
+# fragment and a bounded inline data: URI survive.
+_EPUB_CSS_URL_SAFE_CLASSES = {"internal", "data"}
+_EPUB_CSS_MEMBER_PREFIX = "styles/"
+_EPUB_CSS_DIGEST_CHARS = 16
+
+
+def _epub_css_blank_comments(text) -> str:
+    """CSS text with every comment replaced by same-length whitespace.
+
+    Offsets stay valid, a reference a page author commented out is
+    never re-read as a live one, and an unterminated ``/*`` (or an
+    unterminated HTML comment, which CSS in the wild also carries)
+    blanks the remainder so an opaque tail is never scanned.
+    """
+    out = []
+    quote = None
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if quote is not None:
+            out.append(ch)
+            if ch == "\\":
+                if i + 1 < n:
+                    out.append(text[i + 1])
+                    i += 2
+                    continue
+            elif ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in "\"'":
+            quote = ch
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and text[i + 1:i + 2] == "*":
+            end = text.find("*/", i + 2)
+            stop = n if end < 0 else end + 2
+            out.append(" " * (stop - i))
+            i = stop
+            continue
+        if ch == "<" and text[i + 1:i + 4] == "!--":
+            end = text.find("-->", i + 4)
+            stop = n if end < 0 else end + 3
+            out.append(" " * (stop - i))
+            i = stop
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _epub_css_cut(text, start, braces=False):
+    """``(chunk, end_index, balanced)`` of one CSS chunk from ``start``.
+
+    Without ``braces`` the chunk is a declaration, an at-rule prelude or
+    a selector and it stops at the next top-level ``;``, ``{`` or ``}``;
+    with ``braces`` it is the body of a block and it stops at the brace
+    matching an enclosing ``{``. Quotes, escapes and parentheses are
+    honoured so a ``url()`` carrying a ``;`` or a brace never splits its
+    own chunk. ``balanced=False`` reports a chunk that cannot be cut
+    exactly (an unterminated quote, string or parenthesis, or a block
+    with no closing brace) so the caller drops it; reaching the end of
+    the text is *not* such a case, because the last chunk of a block
+    body legitimately carries no ``;``.
+    """
+    quote = None
+    depth = 0
+    i = start
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if quote is not None:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch == "\\":
+            i += 2
+            continue
+        if ch in "\"'":
+            quote = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+        elif ch == "{":
+            if braces:
+                depth += 1
+            elif not depth:
+                return text[start:i], i, True
+        elif ch == "}":
+            if not braces:
+                if not depth:
+                    return text[start:i], i, True
+            elif depth:
+                depth -= 1
+            else:
+                return text[start:i], i + 1, True
+        elif ch == ";" and not braces and not depth:
+            return text[start:i], i, True
+        i += 1
+    closed = quote is None and not depth and not braces
+    return text[start:], n, closed
+
+
+def _epub_css_chunk_is_safe(chunk) -> bool:
+    """True when one declaration / selector / at-rule prelude is usable.
+
+    A chunk is dropped when it is script-capable (``expression(...)``,
+    ``javascript:``, ``behavior``, ``-moz-binding``) or carries a
+    ``url()`` / ``@import`` target that cannot exist in the offline
+    book: only an internal ``#fragment`` and a bounded, base64 inline
+    ``data:`` URI of an image or font media type survive, and every
+    other target (external, protocol-relative, ``file:``/``ftp:``/
+    any other scheme, an unresolved local path) fails closed.
+    """
+    lowered = chunk.lower()
+    for token in _EPUB_CSS_DANGEROUS_TOKENS:
+        if token in lowered:
+            return False
+    for value in _css_url_candidates(chunk):
+        if _epub_css_ref_class(value) not in _EPUB_CSS_URL_SAFE_CLASSES:
+            return False
+    return True
+
+
+def _safe_epub_css(css_text) -> str:
+    """Sanitized form of a CSS text (comments blanked, unsafe removed).
+
+    ``@import`` never survives (no stylesheet is fetched, so a relative
+    one could not be resolved either), an at-rule body is scanned
+    recursively, a rule whose body sanitizes away completely is dropped
+    with it, and a chunk that cannot be cut exactly (unterminated
+    string, unclosed block) drops the rest of the text.
+    """
+    return _epub_css_rewrite(_epub_css_blank_comments(str(css_text or "")))
+
+
+def _epub_css_rewrite(text) -> str:
+    out = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch.isspace() or ch in "{};":
+            # Whitespace and stray separators carry no reference and
+            # are copied as-is (comments are already blanked out).
+            out.append(ch)
+            i += 1
+            continue
+        chunk, end, balanced = _epub_css_cut(text, i)
+        if not balanced:
+            break
+        if end < n and text[end] == "{":
+            body, after, body_ok = _epub_css_cut(text, end + 1, True)
+            new_body = _epub_css_rewrite(body) if body_ok else ""
+            is_import = chunk.strip().lower().startswith("@import")
+            if new_body.strip() and not is_import \
+                    and _epub_css_chunk_is_safe(chunk):
+                out.append(chunk)
+                out.append("{")
+                out.append(new_body)
+                out.append("}")
+            i = after
+            continue
+        is_import = chunk.strip().lower().startswith("@import")
+        if not is_import and _epub_css_chunk_is_safe(chunk):
+            out.append(chunk)
+            if end < n and text[end] == ";":
+                out.append(";")
+        i = end + 1 if end < n and text[end] == ";" else end
+    return "".join(out)
+
+
+def _epub_style_css_text(html_str) -> str:
+    """Sanitized CSS text of the ``<style>`` elements of a fragment.
+
+    ``<link>`` elements are never a CSS source here (this slice fetches
+    no stylesheet) and the fragment is only read, so the stored HTML
+    stays byte-identical. The capture happens before
+    ``sanitize_xhtml`` removes the ``<style>`` elements.
+    """
+    soup = BeautifulSoup(str(html_str or ""), "html.parser")
+    parts = []
+    for tag in soup.find_all("style"):
+        sanitized = _safe_epub_css(tag.get_text())
+        if sanitized.strip():
+            parts.append(sanitized)
+    return "\n".join(parts)
+
+
+def _epub_css_digest(css_text) -> str:
+    """Short content hash of a stylesheet (the dedup key)."""
+    return hashlib.sha256(
+        str(css_text or "").encode("utf-8")).hexdigest()[:_EPUB_CSS_DIGEST_CHARS]
+
+
+def _epub_css_member_name(css_text) -> str:
+    """``styles/<sha>.css`` member name for one stylesheet text.
+
+    Content-addressed, so the same stylesheet carried by two posts is
+    one ZIP member and one manifest entry (review12 §4).
+    """
+    return f"{_EPUB_CSS_MEMBER_PREFIX}{_epub_css_digest(css_text)}.css"
+
+
 def _epub_href_is_safe(value) -> bool:
     """Scheme safety of a hyperlink (``a href``).
 
@@ -4193,6 +4417,7 @@ def build_year_epub(base_dir, username, year, expected_post_ids) -> dict:
                 chapters = []
                 by_month: dict[int, list] = {}
                 added_images = set()
+                added_css = set()
                 unavailable = 0
                 placeholder_added = False
                 with tqdm(total=len(posts), desc=f"Building EPUB {year}",
@@ -4251,6 +4476,30 @@ def build_year_epub(base_dir, username, year, expected_post_ids) -> dict:
                                         _img_candidate_values(_tag)) \
                                         and _tag.get("src"):
                                     failed_set.add(_tag.get("src"))
+                        # review12 #24 P6/M3: the post's own CSS is
+                        # captured from the stored fragment BEFORE
+                        # sanitize_xhtml removes its <style> elements,
+                        # so the stored html stays byte-identical.
+                        style_css = _epub_style_css_text(
+                            post.get("html") or "")
+                        style_link = ""
+                        if style_css.strip():
+                            # One member per content hash: the same
+                            # stylesheet in 200 posts is one file and
+                            # one manifest entry (review12 §4).
+                            css_name = _epub_css_member_name(style_css)
+                            if css_name not in added_css:
+                                item = epub.EpubItem(
+                                    uid=f"style_{_epub_css_digest(style_css)}",
+                                    file_name=css_name,
+                                    media_type="text/css",
+                                    content=style_css.encode("utf-8"),
+                                )
+                                book.add_item(item)
+                                added_css.add(css_name)
+                            style_link = (
+                                '<link rel="stylesheet" type="text/css" '
+                                f'href="{css_name}"/>')
                         post_html = re.sub(
                             r'''src\s*=\s*(["'])(?:\./)?images/([^"\']+)\1''',
                             _rewrite,
@@ -4347,7 +4596,7 @@ def build_year_epub(base_dir, username, year, expected_post_ids) -> dict:
                         chapter.content = f"""
                         <h1>{html.escape(post.get('title') or '')}</h1>
                         <p><em>{html.escape(post.get('date') or '')}</em></p>
-                        {post_html}
+                        {post_html}{style_link}
                     """
                         book.add_item(chapter)
                         chapters.append(chapter)
