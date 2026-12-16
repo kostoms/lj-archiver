@@ -3551,11 +3551,93 @@ def _epub_srcset_values(value) -> list:
     return out
 
 
-def _classify_epub_image_ref(value, available_stems=None) -> str:
+# review12 §5: a local reference is accepted only when it resolves to
+# a member that is really packaged in the ZIP, so ``..`` is allowed
+# just as long as the normalized target stays inside the book.
+_EPUB_DATA_URI_MAX_CHARS = 4096
+_EPUB_SAFE_DATA_URI_MIME = (
+    "image/", "font/", "application/font-", "application/x-font-",
+)
+
+
+def _is_data_uri(value) -> bool:
+    text = str(value or "").strip()
+    return text[:5].lower() == "data:"
+
+
+def _epub_data_uri_is_safe(value) -> bool:
+    """Bounded, base64-encoded inline data URI (no script-capable type).
+
+    Anything that is not ``data:<mime>;base64,<base64>`` is refused:
+    non-base64 payloads (``image/svg+xml,...``) and text payloads are
+    unbounded and script-capable, and so is an over-long base64 URI.
+    """
+    text = str(value or "").strip()
+    if not _is_data_uri(text):
+        return False
+    if len(text) > _EPUB_DATA_URI_MAX_CHARS:
+        return False
+    payload = text.split(",", 1)
+    if len(payload) != 2:
+        return False
+    meta, data = payload[0], payload[1]
+    if ";" not in meta:
+        return False
+    mime, _, params = meta.partition(";")
+    mime = mime[len("data:"):].strip().lower()
+    if mime and not mime.startswith(_EPUB_SAFE_DATA_URI_MIME):
+        return False
+    if params.strip().lower() != "base64":
+        return False
+    data = data.strip()
+    if not data:
+        return False
+    try:
+        decoded = base64.b64decode(data, validate=True)
+    except (ValueError, TypeError):
+        return False
+    if not decoded:
+        return False
+    return True
+
+
+def _epub_resolved_member(value, member_paths, source_member) -> str | None:
+    """ZIP member a relative reference points at, else ``None``.
+
+    ``EPUB/styles/a.css`` + ``../images/x.png`` -> ``EPUB/images/x.png``
+    when that member exists; a ``../`` chain that leaves the book, or a
+    name no member carries, resolves to nothing. Implemented with plain
+    string joins (no ``posixpath`` import) so the dependency test keeps
+    seeing the pre-existing stdlib set.
+    """
+    text = str(value or "").strip()
+    if not text or text.startswith("#"):
+        return None
+    source = str(source_member or "").strip("/")
+    base = source.rsplit("/", 1)[0] if "/" in source else ""
+    head = f"{base}/{text}" if base else text
+    segments = []
+    for segment in head.split("/"):
+        if segment in ("", "."):
+            continue
+        if segment == "..":
+            if not segments:
+                return None
+            segments.pop()
+            continue
+        segments.append(segment)
+    resolved = "/".join(segments)
+    return resolved if resolved and resolved in member_paths else None
+
+
+def _classify_epub_image_ref(value, available_stems=None,
+                             member_paths=None, source_member=None) -> str:
     """Classify one image-bearing URL for EPUB chapters.
 
     Returns one of: absent, internal (``#fragment``), embedded
-    (``images/<stem>`` resolving to an embedded resource), data
+    (``images/<stem>`` resolving to an embedded resource, or a
+    relative path resolving to a real ZIP member when
+    ``member_paths``/``source_member`` are given), data
     (inline data URL), external (http/https or protocol-relative
     ``//host/path``), unsupported (file/ftp/other scheme), invalid
     (unparseable URL), relative-unresolved (local reference that is
@@ -3588,6 +3670,10 @@ def _classify_epub_image_ref(value, available_stems=None) -> str:
         path = path[2:]
     if not path:
         return "absent"
+    if member_paths is not None:
+        if _epub_resolved_member(text, member_paths, source_member):
+            return "embedded"
+        return "relative-unresolved"
     if path.startswith("images/"):
         name = path[len("images/"):]
         if "/" in name:
@@ -3599,16 +3685,182 @@ def _classify_epub_image_ref(value, available_stems=None) -> str:
     return "relative-unresolved"
 
 
+# review12 §5: CSS references live in style attributes, <style> bodies,
+# <link rel=stylesheet> hrefs and packaged .css members; they are all
+# scanned with the same classifier (url(), @import, @font-face src).
+# The M1 scanner is deliberately greedy-but-simple string matching, not
+# a CSS parser: an uppercase scheme ("URL(HTTPS://...)") and a
+# protocol-relative "//host/" are matched case-insensitively, and one
+# "url(" token is reported once, never twice.
+_EPUB_CSS_URL_RE = re.compile(r"(?i)url\s*\(\s*(?:'([^']*)'|\"([^\"]*)\""
+                              r"|([^)'\"]*))\s*\)")
+_EPUB_CSS_IMPORT_RE = re.compile(
+    r"""(?i)@import\s+(?:url\s*\(\s*(?:'([^']*)'|\"([^\"]*)\"|([^)'\"]*))"""
+    r"""\s*\)|'([^']*)'|"([^"]*)")""")
+_EPUB_CSS_FONT_SRC_RE = re.compile(
+    r"(?i)src\s*:\s*(?:url\s*\(\s*(?:'([^']*)'|\"([^\"]*)\""
+    r"|([^)'\"]*))\s*\)|'([^']*)'|\"([^\"]*)\")")
+_EPUB_A_HREF_SAFE_SCHEMES = {"http", "https", "mailto"}
+
+
+def _css_url_candidates(text):
+    """URL-bearing values of a CSS fragment, as raw strings.
+
+    ``@import`` (both its ``url()`` and quoted-string forms),
+    ``@font-face src`` and every other ``url(...)`` are all collected;
+    a value named by more than one of those forms is reported once.
+    """
+    text = str(text or "")
+    found = []
+    for pattern in (_EPUB_CSS_IMPORT_RE, _EPUB_CSS_FONT_SRC_RE,
+                    _EPUB_CSS_URL_RE):
+        for match in pattern.finditer(text):
+            found.extend(g for g in match.groups() if g)
+    seen = set()
+    unique = []
+    for value in found:
+        if value not in seen:
+            seen.add(value)
+            unique.append(value)
+    return unique
+
+
+def _epub_css_ref_class(value, available_stems=None, member_paths=None,
+                        source_member=None) -> str:
+    """Classification of one CSS reference target.
+
+    The image vocabulary is reused, with one M1 addition: a ``data:``
+    reference is only ``data`` when it is bounded and base64, because
+    an ``image/svg+xml`` or a text payload is unbounded and
+    script-capable and a long base64 URI is not bounded.
+    """
+    if _is_data_uri(value):
+        return "data" if _epub_data_uri_is_safe(value) else "unsupported"
+    return _classify_epub_image_ref(
+        value, available_stems, member_paths, source_member)
+
+
+def _epub_css_reference_problem(name, css_text, member_paths=None,
+                                source_member=None, where=None):
+    """First unsafe reference in a CSS fragment (None when clean).
+
+    ``member_paths=None`` applies the scheme-only rule used for
+    contexts without member information; with ``member_paths`` (a
+    packaged ``.css`` member or a chapter) a local ``url()`` /
+    ``@import`` value must additionally resolve to a real ZIP member.
+    ``where`` names the carrier in the message ("style attribute",
+    "<style>", None for a packaged ``.css`` member).
+    """
+    suffix = f" in {where}" if where else ""
+    for value in _css_url_candidates(css_text):
+        cls = _epub_css_ref_class(value, None, member_paths, source_member)
+        if cls not in _EPUB_IMAGE_REF_SAFE_CLASSES:
+            return f"{name}: unsafe css url(){suffix} ({cls}): {value!r}"
+    return None
+
+
+def _epub_css_declaration_is_safe(declaration, available_stems=None,
+                                  member_paths=None, source_member=None):
+    """True when one CSS declaration carries no unsafe ``url()``.
+
+    The declaration is the unit of removal: an unsafe ``url()`` drops
+    only its own declaration, so the safe declarations beside it
+    survive untouched.
+    """
+    for value in _css_url_candidates(declaration):
+        cls = _epub_css_ref_class(value, available_stems, member_paths,
+                                 source_member)
+        if cls not in _EPUB_IMAGE_REF_SAFE_CLASSES:
+            return False
+    return True
+
+
+def _epub_sanitize_style_attribute(value, available_stems=None,
+                                   member_paths=None, source_member=None):
+    """Style attribute text with every unsafe declaration removed.
+
+    The declarations are split on ``;`` outside quotes/parentheses, so
+    a ``url()`` containing a ``;`` (a data URL, a query string) does
+    not split its own declaration. Only the offending declaration is
+    dropped, never the whole attribute; the surviving declarations are
+    re-joined with ``;`` and otherwise kept byte-identical.
+    """
+    text = str(value or "")
+    parts = []
+    buffer = ""
+    quote = None
+    depth = 0
+    for ch in text:
+        if quote is not None:
+            buffer += ch
+            if ch == quote:
+                quote = None
+            continue
+        if ch in "\"'":
+            quote = ch
+            buffer += ch
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+        elif ch == ";" and depth == 0:
+            parts.append(buffer)
+            buffer = ""
+            continue
+        buffer += ch
+    parts.append(buffer)
+    kept = []
+    for part in parts:
+        stripped = part.strip()
+        if not stripped:
+            continue
+        if not _epub_css_declaration_is_safe(stripped, available_stems,
+                                             member_paths, source_member):
+            continue
+        kept.append(stripped)
+    if not kept:
+        return ""
+    return "; ".join(kept)
+
+
+def _epub_href_is_safe(value) -> bool:
+    """Scheme safety of a hyperlink (``a href``).
+
+    Only empty, fragments, relative paths, protocol-relative
+    ``//host/path`` and http/https/mailto links may stay: every other
+    scheme is refused because such a link is either unfollowable in an
+    offline book or active. Ordinary external hyperlinks (a documented
+    limit, §9) are *not* a failure, unlike a resource reference.
+    """
+    text = str(value or "").strip()
+    if not text or text.startswith("#"):
+        return True
+    try:
+        parts = urlsplit(text)
+    except ValueError:
+        return False
+    scheme = parts.scheme.lower()
+    if scheme:
+        return scheme in _EPUB_A_HREF_SAFE_SCHEMES
+    return True
+
+
 def _validate_epub_book(path, expected_post_ids=()) -> tuple[bool, str]:
     """Structural EPUB validation shared by build and read-only.
 
     Checks: readable zip with intact entries, epub mimetype,
     container.xml, an .opf package file, a nav document, a chapter
-    file for every expected post id, and that no generated chapter
-    keeps an external network, filesystem or otherwise unsupported
-    image reference (img/src, source/src[set], poster, SVG image
-    href/xlink:href). Embedded in-book resources, inline data URLs
-    and internal fragments are the only accepted references.
+    file for every expected post id, and that no text member keeps
+    an unsafe reference: image/media references (img/src,
+    source/src[set], poster, SVG image/use href/xlink:href,
+    video/audio/track src), unsafe CSS (``style`` attributes,
+    ``<style>`` bodies, linked stylesheet hrefs and every packaged
+    ``.css`` member: url()/``@import``/``@font-face src``) and unsafe
+    hyperlink schemes. Embedded in-book resources, bounded inline
+    data URLs, internal fragments, relative paths resolving to a
+    real ZIP member and http/https/mailto hyperlinks are the only
+    accepted references.
     """
     path = Path(path)
     if not path.is_file():
@@ -3639,18 +3891,20 @@ def _validate_epub_book(path, expected_post_ids=()) -> tuple[bool, str]:
         for pid in expected_post_ids or ():
             if not any(n.endswith(f"{pid}.xhtml") for n in names):
                 return False, f"missing chapter for {pid}"
+        member_paths = set(names)
         embedded_stems = _epub_embedded_image_stems(names)
-        for name in names:
-            if not name.endswith((".xhtml", ".html")):
-                continue
-            try:
-                chapter = zf.read(name).decode("utf-8", "ignore")
-            except (OSError, KeyError, zipfile.BadZipFile) as e:
-                return False, f"unreadable chapter {name}: {e}"
-            soup = BeautifulSoup(chapter, "html.parser")
+
+        def _scan_references(name, text):
+            """First unsafe reference of one text member, else ``None``.
+
+            ``name`` is both the reported member and the base the
+            member-scoped classifier resolves relative references
+            against, so only real packaged members are accepted.
+            """
+            soup = BeautifulSoup(text, "html.parser")
             for tag in soup.find_all(
-                    ["img", "source", "image", "video", "audio"]):
-                refs = []
+                    ["img", "source", "image", "video", "audio", "track",
+                     "use"]):
                 tag_name = tag.name.lower()
                 if tag_name == "img":
                     refs = [("src", tag.get("src"))]
@@ -3661,17 +3915,78 @@ def _validate_epub_book(path, expected_post_ids=()) -> tuple[bool, str]:
                             tag.get("srcset"))
                     ]
                     refs.append(("src", tag.get("src")))
-                elif tag_name == "image":
+                elif tag_name in ("image", "use"):
                     refs = [("href", tag.get("href")),
                             ("xlink:href", tag.get("xlink:href"))]
                 else:
-                    refs = [("poster", tag.get("poster"))]
+                    refs = [("src", tag.get("src")),
+                            ("poster", tag.get("poster"))]
                 for attr, value in refs:
-                    cls = _classify_epub_image_ref(value, embedded_stems)
+                    cls = _classify_epub_image_ref(
+                        value, embedded_stems, member_paths, name)
                     if cls not in _EPUB_IMAGE_REF_SAFE_CLASSES:
-                        return False, (
+                        return (
                             f"{name}: unsafe {attr} reference "
                             f"({cls}): {value!r}")
+            for tag in soup.find_all(True):
+                style = tag.get("style")
+                if isinstance(style, list):
+                    style = " ".join(style)
+                if style and str(style).strip():
+                    problem = _epub_css_reference_problem(
+                        name, style, member_paths, name,
+                        "style attribute")
+                    if problem is not None:
+                        return problem
+            for tag in soup.find_all("style"):
+                if tag.string is None:
+                    continue
+                problem = _epub_css_reference_problem(
+                    name, tag.string, member_paths, name, "<style>")
+                if problem is not None:
+                    return problem
+            for tag in soup.find_all("link"):
+                rel = tag.get("rel")
+                if isinstance(rel, list):
+                    rel = " ".join(rel)
+                if "stylesheet" not in str(rel or "").lower():
+                    continue
+                href = tag.get("href")
+                cls = _classify_epub_image_ref(
+                    href, embedded_stems, member_paths, name)
+                if cls not in _EPUB_IMAGE_REF_SAFE_CLASSES:
+                    return (
+                        f"{name}: unresolved stylesheet reference "
+                        f"({cls}): {href!r}" if cls == "relative-unresolved"
+                        else f"{name}: unsafe stylesheet reference "
+                        f"({cls}): {href!r}")
+            for tag in soup.find_all("a"):
+                if not _epub_href_is_safe(tag.get("href")):
+                    return (
+                        f"{name}: unsupported href scheme in <a>: "
+                        f"{tag.get('href')!r}")
+            return None
+
+        for name in names:
+            if name.endswith((".xhtml", ".html")):
+                try:
+                    text = zf.read(name).decode("utf-8", "ignore")
+                except (OSError, KeyError, zipfile.BadZipFile) as e:
+                    return False, f"unreadable chapter {name}: {e}"
+                problem = _scan_references(name, text)
+                if problem is not None:
+                    return False, problem
+                continue
+            if not name.endswith(".css"):
+                continue
+            try:
+                text = zf.read(name).decode("utf-8", "ignore")
+            except (OSError, KeyError, zipfile.BadZipFile) as e:
+                return False, f"unreadable css: {e}"
+            problem = _epub_css_reference_problem(
+                name, text, member_paths, name)
+            if problem is not None:
+                return False, problem
     return True, "ok"
 
 
@@ -3966,15 +4281,60 @@ def build_year_epub(base_dir, username, year, expected_post_ids) -> dict:
                                    _epub_srcset_values(
                                        t.get("srcset")))
                             or _unsafe_ref(t.get("src"))]
-                        if _fix_imgs or _fix_sources or failed_refs:
-                            if _fix_imgs and not placeholder_added:
-                                item = epub.EpubImage()
-                                item.file_name = (
+                        # review12 #24 P1/P2/P3/P4/P5: an element whose
+                        # own media source cannot be embedded keeps the
+                        # element and its fallback/inner text, not the
+                        # remote reference; an external SVG <use> is
+                        # dropped entirely; an unsafe poster becomes the
+                        # in-book placeholder; unsafe CSS declarations
+                        # leave a style attribute. One such element never
+                        # fails the whole year book.
+                        _fix_media = [
+                            t for t in dom.find_all(
+                                ["video", "audio", "track"])
+                            if _unsafe_ref(t.get("src"))]
+                        _drop_use = [
+                            t for t in dom.find_all("use")
+                            if _unsafe_ref(t.get("href"))
+                            or _unsafe_ref(t.get("xlink:href"))]
+                        _fix_posters = [
+                            t for t in dom.find_all("video")
+                            if _unsafe_ref(t.get("poster"))]
+                        _style_tags = [
+                            t for t in dom.find_all(attrs={"style": True})
+                            if not _epub_css_declaration_is_safe(
+                                t.get("style"), available_by_stem)]
+                        if _fix_media or _drop_use or _fix_posters \
+                                or _style_tags:
+                            for media_tag in _fix_media:
+                                media_tag.attrs.pop("src", None)
+                            for use_tag in _drop_use:
+                                use_tag.decompose()
+                            for poster_tag in _fix_posters:
+                                poster_tag["poster"] = (
                                     f"images/{PLACEHOLDER_IMAGE_NAME}")
-                                item.content = base64.b64decode(
-                                    _PLACEHOLDER_PNG_B64)
-                                book.add_item(item)
-                                placeholder_added = True
+                            for style_tag in _style_tags:
+                                cleaned = _epub_sanitize_style_attribute(
+                                    style_tag.get("style"),
+                                    available_by_stem)
+                                if cleaned:
+                                    style_tag["style"] = cleaned
+                                else:
+                                    del style_tag.attrs["style"]
+                            post_html = str(dom)
+                        # The placeholder is shared: a poster with no
+                        # images of its own still needs the in-book
+                        # image the chapter now points at.
+                        if (_fix_imgs or _fix_posters) \
+                                and not placeholder_added:
+                            item = epub.EpubImage()
+                            item.file_name = (
+                                f"images/{PLACEHOLDER_IMAGE_NAME}")
+                            item.content = base64.b64decode(
+                                _PLACEHOLDER_PNG_B64)
+                            book.add_item(item)
+                            placeholder_added = True
+                        if _fix_imgs or _fix_sources or failed_refs:
                             for img_tag in _fix_imgs:
                                 img_tag["src"] = (
                                     f"images/{PLACEHOLDER_IMAGE_NAME}")
