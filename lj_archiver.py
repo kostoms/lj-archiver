@@ -3689,8 +3689,9 @@ class YearEpubStore:
     def snapshot_posts(self) -> tuple[int, list[dict]]:
         """Consistent snapshot: (source_generation, [full posts]).
 
-        All reads (generation + every post with its image rows)
-        run inside ONE read transaction (explicit BEGIN … COMMIT),
+        All reads (generation + every post with its image rows and
+        its captured stylesheet/font rows, review12 #24 §7) run
+        inside ONE read transaction (explicit BEGIN … COMMIT),
         so a concurrent writer cannot tear the snapshot. Entries
         have the get_post() shape, ordered by (date, title). A
         missing store yields (0, [])."""
@@ -4743,6 +4744,92 @@ def _epub_css_member_name(css_text) -> str:
     return f"{_EPUB_CSS_MEMBER_PREFIX}{_epub_css_digest(css_text)}.css"
 
 
+# review12 #24 §4/M6: the font extensions a packaged member may carry
+# (without their leading dot). Only the signatures
+# _validate_resource_content recognises are accepted: an opaque
+# ``bin`` would put an unidentifiable binary in the book, and ``eot``
+# has no recognised signature at all.
+_EPUB_FONT_MEMBER_EXTS = ("woff2", "woff", "otf", "ttf")
+
+
+def _epub_resource_member_name(resource_sha256, relative_path):
+    """EPUB-relative member name of one captured resource row.
+
+    The stored, content-addressed name (``styles/<sha>.css`` /
+    ``fonts/<sha>.<ext>``) is reused verbatim, but only when it is a
+    plain relative name inside the book's own media directories AND
+    its stem is the row's own SHA-256: a tampered row can then neither
+    place a member outside ``styles/``/``fonts/`` nor name a file its
+    bytes do not back. ``None`` means the row is not packageable, and
+    the caller counts it as unavailable instead of publishing it.
+    """
+    text = str(relative_path or "").strip()
+    parts = text.split("/")
+    sha = str(resource_sha256 or "").strip().lower()
+    if len(parts) != 2 or parts[0] not in ("styles", "fonts"):
+        return None
+    stem, separator, ext = parts[1].rpartition(".")
+    if not separator or stem != sha:
+        return None
+    allowed = (_EPUB_FONT_MEMBER_EXTS if parts[0] == "fonts"
+               else ("css",))
+    return text if ext.lower() in allowed else None
+
+
+def _epub_resource_media_path(store, role, relative_path):
+    """Absolute path of one captured resource row's bytes.
+
+    The role chooses the media directory (``epub-data/fonts/`` for a
+    font, ``epub-data/styles/`` otherwise), because a stored
+    ``relative_path`` is relative to it; a row that names the image
+    media directory is still read from where its bytes live. Only the
+    last path segment is used, so a stored name can never walk out of
+    its own media directory.
+    """
+    rel = str(relative_path or "").strip()
+    name = Path(rel).name
+    prefix = rel.split("/", 1)[0] if "/" in rel else ""
+    if prefix == "images":
+        return store.media_dir / name
+    if prefix == "fonts" or role == _RESOURCE_ROLE_FONT:
+        return store.fonts_dir / name
+    return store.styles_dir / name
+
+
+def _read_epub_resource_bytes(path, expected_sha, role,
+                              declared_mime=None):
+    """``(data, mime)`` of one captured resource, else ``(None, why)``.
+
+    Local bytes only (no network), verified three ways before the
+    caller may package them: the file must be readable and within the
+    per-role byte cap, its SHA-256 must equal the row's hash (a
+    truncated or tampered file is not the captured stylesheet), and
+    the bytes must pass ``_validate_resource_content`` (signature
+    agreeing with the declared media type). Any failure returns
+    ``(None, reason)`` so a build fails closed instead of embedding
+    unverified bytes; on success the second element is the canonical
+    media type for the ZIP manifest.
+    """
+    try:
+        size = path.stat().st_size
+    except OSError as e:
+        return None, f"unreadable resource file: {e}"
+    if size > (MAX_FONT_BYTES if role == _RESOURCE_ROLE_FONT
+               else MAX_CSS_BYTES):
+        return None, f"resource too large: {size} bytes"
+    try:
+        data = path.read_bytes()
+    except OSError as e:
+        return None, f"unreadable resource file: {e}"
+    if expected_sha and hashlib.sha256(data).hexdigest() != \
+            str(expected_sha).strip().lower():
+        return None, "resource hash mismatch"
+    ok, mime, error = _validate_resource_content(data, role, declared_mime)
+    if not ok:
+        return None, error
+    return data, mime
+
+
 # -------------------- EPUB resource capture (review12 #24 §2/§6) ----
 # M4: Playwright response metadata plus ONE body drain. The event
 # handler never awaits (page progress is never delayed) and only
@@ -5356,7 +5443,8 @@ def build_year_epub(base_dir, username, year, expected_post_ids) -> dict:
     """Build epub/<year>/<UserName>.<year>.epub atomically from the DB.
 
     Returns a report dict {"year", "status", "chapters",
-    "images_embedded", "images_unavailable", "path", "error",
+    "images_embedded", "images_unavailable", "resources_embedded",
+    "resources_unavailable", "path", "error",
     "source_generation", "published_generation"}.
     Any expected post missing/corrupt, a missing database, or a
     failed validation yields FAILED and preserves any previous
@@ -5504,20 +5592,71 @@ def build_year_epub(base_dir, username, year, expected_post_ids) -> dict:
                                 if img.get("source_url"):
                                     failed_refs.append(img["source_url"])
 
-                        # review12 #24 §7: captured stylesheet/font
-                        # rows are read (and their bytes verified by
-                        # _verify_post_dict above) but packaging them
-                        # as EPUB items stays a follow-up milestone,
-                        # so a store with or without resource rows
-                        # builds exactly the same book today.
+                        # review12 #24 §2/§7 M6: captured stylesheets
+                        # and fonts become book items. Bytes are read
+                        # from the local media directory only (never
+                        # the network), re-verified against the row's
+                        # SHA-256 and content-checked, the CSS is
+                        # sanitized with the conservative scanner
+                        # before it is packaged, and every row that
+                        # cannot be packaged is counted as unavailable
+                        # instead of leaking a reference.
+                        resource_links = []
                         for res in post.get("resources") or []:
+                            sha = res.get("resource_sha256")
                             rel = res.get("relative_path")
-                            if res.get("status") == "downloaded" and rel \
-                                    and store._resource_media_path(
-                                        res.get("role"), rel).is_file():
-                                added_resources.add(rel)
-                            else:
+                            role = (res.get("role")
+                                    or _RESOURCE_ROLE_STYLESHEET)
+                            member = (
+                                _epub_resource_member_name(sha, rel)
+                                if res.get("status") == "downloaded"
+                                else None)
+                            if member is None:
                                 resources_unavailable += 1
+                                continue
+                            data, detail = _read_epub_resource_bytes(
+                                _epub_resource_media_path(store, role,
+                                                          rel),
+                                sha, role, res.get("mime_type"))
+                            if data is None:
+                                logger.warning(
+                                    f"EPUB {year}: resource {rel} of post"
+                                    f" {post['id']} is not embedded:"
+                                    f" {detail}")
+                                resources_unavailable += 1
+                                continue
+                            if role == _RESOURCE_ROLE_FONT:
+                                # A font is bytes, not CSS: nothing to
+                                # sanitize, and the manifest carries the
+                                # sniffed media type.
+                                if member not in added_resources:
+                                    item = epub.EpubItem(
+                                        uid=f"font_{sha}",
+                                        file_name=member,
+                                        media_type=detail,
+                                        content=data)
+                                    book.add_item(item)
+                                    added_resources.add(member)
+                                continue
+                            css_text = _safe_epub_css(
+                                data.decode("utf-8", "replace"))
+                            if not css_text.strip():
+                                # Everything the scanner accepted was
+                                # unsafe: no member and no link.
+                                resources_unavailable += 1
+                                continue
+                            if member not in resource_links:
+                                resource_links.append(member)
+                            if member in added_css:
+                                continue
+                            added_css.add(member)
+                            added_resources.add(member)
+                            item = epub.EpubItem(
+                                uid=f"style_{sha}",
+                                file_name=member,
+                                media_type="text/css",
+                                content=css_text.encode("utf-8"))
+                            book.add_item(item)
 
                         def _rewrite(match, _avail=available_by_stem):
                             quote, name = match.group(1), match.group(2)
@@ -5659,10 +5798,16 @@ def build_year_epub(base_dir, username, year, expected_post_ids) -> dict:
                                 if _unsafe_ref(src_tag.get("src")):
                                     src_tag.attrs.pop("src", None)
                             post_html = str(dom)
+                        # Captured stylesheets are linked in capture
+                        # order, so the fragment's own CSS (emitted
+                        # last) still wins the cascade.
+                        style_links = "".join(
+                            '<link rel="stylesheet" type="text/css" '
+                            f'href="{name}"/>' for name in resource_links)
                         chapter.content = f"""
                         <h1>{html.escape(post.get('title') or '')}</h1>
                         <p><em>{html.escape(post.get('date') or '')}</em></p>
-                        {post_html}{style_link}
+                        {post_html}{style_links}{style_link}
                     """
                         book.add_item(chapter)
                         chapters.append(chapter)
