@@ -9,14 +9,16 @@ instead of being silently coerced to 0 by ``CAST(value AS INTEGER)``,
 which would reset the counter and fake "nothing changed".
 
 The tests pin:
-- valid missing-meta stores bump 1, 2, 3 ... and store plain decimals;
+- valid missing-meta stores bump 1, 2, 3 ... and store plain decimals
+  (one bump per book-visible change: an identical re-upsert is not
+  one, review12 §4);
 - a corrupt value makes every book-visible mutation
   (``upsert_post``, ``promote_pending_revision``, the bumping branch of
   ``record_image_result``, ``rewrite_post_image_src``) raise, roll the
   whole mutation back (post, images and meta untouched) and still read
   as corrupt afterwards;
-- retry-only image updates and unrelated metadata writes keep their
-  no-bump behaviour;
+- retry-only image updates, metadata-only re-upserts and unrelated
+  metadata writes keep their no-bump behaviour;
 - ``build_year_epub`` publishes nothing from corrupt metadata;
 - ``sqlite3.Error`` propagates out of the helper.
 """
@@ -125,12 +127,16 @@ def test_fresh_store_bumps_from_missing_meta(tmp_path):
         assert store.source_generation() == 1
         # Plain decimal text, not a CAST-derived string.
         assert _meta(tmp_path, 2024, "source_generation") == "1"
+        # review12 §4: an identical re-upsert is not a book change.
         store.upsert_post(_entry(), [_img(1)])
-        assert store.source_generation() == 2
-        assert _meta(tmp_path, 2024, "source_generation") == "2"
+        assert store.source_generation() == 1
         store.upsert_post(
             _entry(url=URL2, title="Second",
                    date="2024-02-02 11:00"), [])
+        assert store.source_generation() == 2
+        assert _meta(tmp_path, 2024, "source_generation") == "2"
+        # A changed post title IS a book change.
+        store.upsert_post(_entry(title="Renamed"), [_img(1)])
         assert store.source_generation() == 3
         assert _meta(tmp_path, 2024, "source_generation") == "3"
         # published_generation is only written by mark_published().
@@ -149,7 +155,8 @@ def test_bump_starts_at_zero_when_row_deleted(tmp_path):
     finally:
         conn.close()
     with lj_archiver.YearEpubStore(tmp_path, 2024) as store:
-        store.upsert_post(_entry(), [])
+        # A book-visible change: the missing row starts from zero.
+        store.upsert_post(_entry(html="<p>edited</p>"), [])
         assert store.source_generation() == 1
     assert _meta(tmp_path, 2024, "source_generation") == "1"
 
@@ -335,9 +342,14 @@ def test_no_bump_paths_leave_valid_generation_alone(tmp_path):
         store.clear_pending_revision(pid)
         assert store.source_generation() == 1
         # A metadata-only re-upsert (image_records=None) preserves the
-        # existing rows and bumps once, like any other upsert.
+        # existing rows AND leaves the book-visible output identical,
+        # so review12 §4 keeps the generation where it was.
         store.upsert_post(_entry(html="<p>main</p>"), None,
                           comments_status="partial")
+        assert store.source_generation() == 1
+        assert store.get_post(pid)["comments_status"] == "partial"
+        # A real book change still advances it.
+        store.upsert_post(_entry(html="<p>main v2</p>"), None)
         assert store.source_generation() == 2
 
 

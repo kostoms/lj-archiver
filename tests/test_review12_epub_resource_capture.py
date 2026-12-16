@@ -20,10 +20,13 @@ specification pinned here:
   list replaces) without touching the stored html, and promotion
   swaps pending rows so promoted html is never published against the
   superseded revision's stylesheets;
-- generation: a write that changes persisted resource rows advances
-  ``source_generation`` (the unconditional ``upsert_post`` bump), a
-  retry-only metadata update does not, and corrupt generation
-  metadata still fails closed (#21).
+- generation: a write that changes the book-visible output advances
+  ``source_generation`` — a packaged (downloaded) stylesheet/font row
+  added to the book does, while a row that is packaged as nothing
+  (failed capture, retry-only metadata) does not (review12 §4 / #25,
+  where ``upsert_post``/``promote_pending_revision`` bump on a
+  before/after visible-signature change instead of unconditionally) —
+  and corrupt generation metadata still fails closed (#21).
 """
 
 import asyncio

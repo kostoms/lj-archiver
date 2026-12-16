@@ -2452,6 +2452,103 @@ class YearEpubStore:
         ).fetchone()
         return row is not None
 
+    # -- book-visible signature (review12 §4) --------------------------
+    # The counter means "the published book changed", not "a write
+    # happened": an identical re-upsert, a metadata-only refresh or a
+    # still-failed retry that leaves the book byte-identical must not
+    # force a rebuild, while every write that changes what
+    # build_year_epub renders must. The contract is a deterministic
+    # signature of exactly those fields, read on the caller's
+    # connection INSIDE the same write transaction as the mutation
+    # (once before it, once after it), so the comparison can never be
+    # torn by a peer committing between a check and a write: BEGIN
+    # IMMEDIATE already keeps such a writer waiting. It pins the
+    # CURRENT builder's inputs only — a future reader that renders a
+    # column excluded here needs its own signature field, and no
+    # forward output contract is claimed.
+    def _visible_signature(self, conn, post_id):
+        """Book-visible signature of one post, or None when absent.
+
+        Covers what the EPUB builder renders from the store: the
+        post's url/year/title/date/html and its stored content hash,
+        plus — ordered by ordinal — every image row's status, content
+        SHA-256 and local media path, and every resource row that is
+        actually packaged (a ``downloaded`` row whose content SHA-256
+        and content-addressed media name resolve to a real member), by
+        role, content SHA-256, local media path and declared media
+        type.
+
+        Deliberately excluded, because the builder never reads them:
+        ``captured_at``, ``fingerprint``, ``last_checked_at``,
+        ``source_status``, ``comment_count`` and ``comments_status``
+        (the comments themselves live inside the stored html), and the
+        per-row attempt counters, error strings, retry backoff
+        timestamps, failure kinds, alt texts and consumer lists.
+        Resource rows the builder packages as nothing (a failed
+        capture, or a downloaded row whose media is unresolvable) are
+        absent here, so a failed stylesheet and no stylesheet compare
+        equal while losing a packaged one does not.
+
+        ``conn`` must be the caller's own connection, inside the write
+        transaction that is about to mutate this post: reading on a
+        second connection (or before the transaction begins) would
+        resurrect the check-then-write race the generations exist to
+        close. Returns None for a post the store does not have, so a
+        new post never compares equal to a missing one.
+        """
+        if conn is None:
+            return None
+        row = conn.execute(
+            "SELECT url, year, title, date, html, content_sha256"
+            " FROM posts WHERE id = ?", (post_id,)).fetchone()
+        if row is None:
+            return None
+        images = conn.execute(
+            "SELECT pi.ordinal, pi.status, pi.image_sha256,"
+            " im.relative_path"
+            " FROM post_images pi"
+            " LEFT JOIN images im ON im.sha256 = pi.image_sha256"
+            " WHERE pi.post_id = ?"
+            " ORDER BY pi.ordinal", (post_id,)).fetchall()
+        image_sig = tuple(
+            (int(r[0]), r[1], r[2], r[3]) for r in images)
+        resource_sig = ()
+        if self._post_resources_table_exists():
+            rows = conn.execute(
+                "SELECT pr.ordinal, pr.role, pr.status,"
+                " pr.resource_sha256, rs.relative_path, pr.mime_type"
+                " FROM post_resources pr"
+                " LEFT JOIN resources rs"
+                " ON rs.sha256 = pr.resource_sha256"
+                " WHERE pr.post_id = ?"
+                " ORDER BY pr.ordinal", (post_id,)).fetchall()
+            packaged = []
+            for ordinal, role, status, sha, rel, mime in rows:
+                if status != "downloaded":
+                    continue
+                if _epub_resource_member_name(sha, rel) is None:
+                    continue
+                packaged.append(
+                    (int(ordinal), role, sha, rel, mime))
+            resource_sig = tuple(packaged)
+        return (row[0], int(row[1] or 0), row[2], row[3], row[4],
+                row[5], image_sig, resource_sig)
+
+    def _bump_if_visible_changed(self, conn, post_id, before) -> None:
+        """+1 on ``source_generation`` only when the book moved.
+
+        ``before`` is the signature read inside this same write
+        transaction, before the mutation. The after-read, the
+        comparison and the bump all run on the caller's connection
+        inside that transaction, so an unchanged post (identical
+        re-upsert, metadata-only refresh, still-failed retry) leaves
+        the counter — and the rebuild decision derived from it —
+        exactly where it was, while any visible change still fails
+        closed on corrupt metadata like every other bump (#21).
+        """
+        if self._visible_signature(conn, post_id) != before:
+            self._bump_source_generation(conn)
+
     def source_generation(self) -> int:
         return self._read_generation(self._conn, "source_generation")
 
@@ -2483,11 +2580,17 @@ class YearEpubStore:
 
     @contextmanager
     def publish_transaction(self):
-        """Exclusive write transaction for the publish sequence.
+        """Exclusive write transaction (publish sequence and writes).
 
         Rolls back on any exception or early exit; commits only when
         the body completes. The generator's exit must never be
-        swallowed by callers.
+        swallowed by callers. Also used by the general book writes
+        (``upsert_post``, ``promote_pending_revision``): their
+        before/after visible-signature comparison and the bump must
+        happen inside ONE ``BEGIN IMMEDIATE`` transaction on this
+        single connection, so a concurrent writer can neither commit
+        between the comparison and the mutation nor be compared
+        through a second connection.
         """
         self._begin_immediate()
         try:
@@ -3045,7 +3148,15 @@ class YearEpubStore:
         the old revision's images. Legacy pending revisions without
         image rows keep the existing post_images. ``checked_at``,
         when given, also sets last_checked_at. True if a pending
-        row matched."""
+        row matched.
+
+        review12 §4 / #25: the promotion runs in one ``BEGIN
+        IMMEDIATE`` transaction and bumps ``source_generation`` only
+        when the promoted book-visible state (html, swapped image
+        rows, swapped resource rows) differs from the main one, so
+        promoting an identical revision is a bookkeeping no-op. An
+        exception (the fail-closed bump on corrupt metadata included)
+        rolls the promotion back."""
         if self._conn is None:
             return False
         pending = self.get_pending_revision(post_id)
@@ -3095,22 +3206,30 @@ class YearEpubStore:
         params.append(checked_at)
         params.append(post_id)
         try:
-            with self._conn:
-                cur = self._conn.execute(
+            with self.publish_transaction() as conn:
+                # The before-signature is read inside this same write
+                # transaction, so a peer's committed change cannot
+                # slip between the check and the mutation below.
+                before = self._visible_signature(conn, post_id)
+                cur = conn.execute(
                     f"UPDATE posts SET {', '.join(sets)} WHERE id = ?",
                     params)
                 if has_table and cur.rowcount > 0:
                     self._swap_pending_images(
-                        self._conn, post_id, captured=captured_flag)
+                        conn, post_id, captured=captured_flag)
                 if has_res_table and cur.rowcount > 0:
                     self._swap_pending_resources(
-                        self._conn, post_id,
+                        conn, post_id,
                         captured=resources_captured_flag)
                 if cur.rowcount > 0:
-                    self._bump_source_generation(self._conn)
+                    # review12 §4: only a promoted visible change
+                    # advances the generation.
+                    self._bump_if_visible_changed(
+                        conn, post_id, before)
+                promoted = cur.rowcount > 0
         except sqlite3.Error:
             return False
-        return cur.rowcount > 0
+        return promoted
 
     def clear_pending_revision(self, post_id) -> bool:
         """Drop the pending revision without touching the main one."""
@@ -3377,6 +3496,18 @@ class YearEpubStore:
         ...}) so their bytes are stored through the same
         media-before-transaction rule. A missing post_resources
         table (legacy/read-only store) is a no-op, never an error.
+
+        review12 §4 / #25: ``source_generation`` advances only when
+        the BOOK-visible state moves. The whole write runs in one
+        ``BEGIN IMMEDIATE`` transaction: the before/after signature
+        pair (``_visible_signature``) and the conditional bump all
+        happen on that connection inside it, so an identical or
+        metadata-only re-upsert (same html, same image rows, same
+        packaged resources; only captured_at / fingerprint /
+        last_checked_at / source_status / comment bookkeeping
+        differing) leaves the counter — and the rebuild decision
+        derived from it — untouched, and any exception (including the
+        fail-closed bump on corrupt metadata) rolls the write back.
         """
         url = entry.get("url") or ""
         title = entry.get("title") or ""
@@ -3468,8 +3599,13 @@ class YearEpubStore:
         html_text = _rewrite_stored_image_srcs(html_text, per_record)
 
         content_sha = hashlib.sha256(html_text.encode("utf-8")).hexdigest()
-        conn = self._conn
-        with conn:  # transaction
+        # One write transaction for the whole mutation: the visible
+        # signature is read inside it (BEGIN IMMEDIATE already holds
+        # the write lock, so no peer can commit between the read and
+        # the write), the rows are replaced, and the bump happens only
+        # if the signature moved. Any exception rolls everything back.
+        with self.publish_transaction() as conn:
+            before = self._visible_signature(conn, post_id)
             conn.execute(
                 """
                 INSERT INTO posts(id, url, year, title, date, html,
@@ -3570,7 +3706,9 @@ class YearEpubStore:
                          row["size_bytes"], row["next_retry_at"],
                          row["kind"], row["consumers"]),
                     )
-            self._bump_source_generation(conn)
+            # review12 §4: bump only when the book-visible signature
+            # actually moved inside this transaction.
+            self._bump_if_visible_changed(conn, post_id, before)
         return post_id
 
     def get_post(self, post_id_or_url) -> dict | None:
@@ -12484,12 +12622,14 @@ async def run(args):
 
             # M2: rebuild decisions are driven by the persisted
             # DB generations (source vs published), never by the
-            # session-only _epub_changed_years hint: every content
-            # mutation bumps source_generation in its own
-            # transaction (including image recoveries above), so
+            # session-only _epub_changed_years hint: every
+            # book-visible mutation bumps source_generation in its
+            # own transaction (including image recoveries above), so
             # the generations reflect changes from ANY process,
-            # including same-ID changes made before a crash. The
-            # hint is retained only as a log/diagnostic aid.
+            # including same-ID changes made before a crash, while a
+            # write that leaves the book output identical does not
+            # move them (review12 §4). The hint is retained only as
+            # a log/diagnostic aid.
             _epub_hint_years = set(
                 checkpoint.get("_epub_changed_years") or set())
             _epub_hint_years |= set(

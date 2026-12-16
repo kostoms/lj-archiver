@@ -208,10 +208,15 @@ def test_generations_fresh_zero_and_upsert_bumps(tmp_path):
     store.upsert_post(_entry(), [_img(1)])
     assert store.source_generation() == 1
     assert store.published_generation() == 0
+    # review12 §4: the identical re-upsert changes nothing the book
+    # shows, so it does not advance the generation.
     store.upsert_post(_entry(), [_img(1)])
-    assert store.source_generation() == 2
+    assert store.source_generation() == 1
     store.upsert_post(
         _entry(url=URL2, title="Second", date="2024-02-02 11:00"), [])
+    assert store.source_generation() == 2
+    # A changed title is a book change.
+    store.upsert_post(_entry(title="Renamed"), [_img(1)])
     assert store.source_generation() == 3
     store.close()
     # Generations persist across reopen and read via a ro store.
@@ -264,7 +269,8 @@ def test_record_image_result_bumps_and_rewrite_bumps(tmp_path):
 def test_mark_published_sets_only_published(tmp_path):
     store = lj_archiver.YearEpubStore(tmp_path, 2024)
     store.upsert_post(_entry(), [])
-    store.upsert_post(_entry(), [])
+    # A book-visible change: the identical re-upsert would not bump.
+    store.upsert_post(_entry(html="<p>v2</p>"), [])
     store.mark_published(2)
     assert store.published_generation() == 2
     assert store.source_generation() == 2
