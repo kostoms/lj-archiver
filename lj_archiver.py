@@ -1387,6 +1387,92 @@ CREATE TABLE IF NOT EXISTS pending_post_images (
 );
 """
 
+# review12 #24 §1: capture-layer resource rows (M4/M5). Purely
+# additive: schema_version stays "2" and every statement below is
+# CREATE ... IF NOT EXISTS, run on each create=True open exactly like
+# pending_post_images above, so a legacy DB opens with zero resource
+# rows and behaves as it did before. resources is the content
+# addressed pool for non-image media (stylesheet/font) under
+# epub-data/styles/ and epub-data/fonts/; post_resources is the
+# per-post association (ordinal = capture load order, diagnostic
+# only); pending_post_resources mirrors the H1/H5 pending-image
+# design so promotion never pairs new html with the old revision's
+# stylesheets. Deliberate omission (plan §1): NO rows for images
+# referenced from captured CSS — the page's own <img> traffic is
+# already recorded in post_images by source_url, so a url() that
+# names one resolves there at packaging time and anything else is
+# dropped, which keeps the network surface and the DB growth bounded
+# by what the page already fetched.
+_RESOURCE_ROLE_STYLESHEET = "stylesheet"
+_RESOURCE_ROLE_FONT = "font"
+_RESOURCE_ROLES = frozenset(
+    {_RESOURCE_ROLE_STYLESHEET, _RESOURCE_ROLE_FONT})
+
+_RESOURCES_TABLE_DDL = """
+CREATE TABLE IF NOT EXISTS resources (
+    sha256 TEXT PRIMARY KEY,
+    relative_path TEXT NOT NULL,
+    mime_type TEXT NOT NULL,
+    role TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL
+);
+"""
+
+_POST_RESOURCES_TABLE_DDL = """
+CREATE TABLE IF NOT EXISTS post_resources (
+    post_id TEXT NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+    ordinal INTEGER NOT NULL,
+    role TEXT NOT NULL,
+    source_url TEXT NOT NULL,
+    final_url TEXT NOT NULL,
+    resource_sha256 TEXT REFERENCES resources(sha256),
+    status TEXT NOT NULL,
+    attempt_count INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    mime_type TEXT,
+    size_bytes INTEGER,
+    next_retry_at TEXT,
+    kind TEXT,
+    consumers TEXT NOT NULL DEFAULT 'epub',
+    PRIMARY KEY (post_id, ordinal)
+);
+"""
+
+_POST_RESOURCES_INDEX_DDL = """
+CREATE INDEX IF NOT EXISTS idx_post_resources_sha
+    ON post_resources(resource_sha256);
+"""
+
+_PENDING_POST_RESOURCES_TABLE_DDL = """
+CREATE TABLE IF NOT EXISTS pending_post_resources (
+    post_id TEXT NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+    ordinal INTEGER NOT NULL,
+    role TEXT NOT NULL,
+    source_url TEXT NOT NULL,
+    final_url TEXT NOT NULL,
+    resource_sha256 TEXT REFERENCES resources(sha256),
+    status TEXT NOT NULL,
+    attempt_count INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    mime_type TEXT,
+    size_bytes INTEGER,
+    next_retry_at TEXT,
+    kind TEXT,
+    consumers TEXT NOT NULL DEFAULT 'epub',
+    PRIMARY KEY (post_id, ordinal)
+);
+"""
+
+# Executescript() source of truth for the create=True path; the
+# migration path below runs the same statements one by one because
+# executescript() would COMMIT the surrounding BEGIN IMMEDIATE.
+_RESOURCES_DDL = "\n".join(
+    stmt.strip("\n") for stmt in (
+        _RESOURCES_TABLE_DDL,
+        _POST_RESOURCES_TABLE_DDL,
+        _POST_RESOURCES_INDEX_DDL,
+        _PENDING_POST_RESOURCES_TABLE_DDL))
+
 _YEAR_SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
@@ -1437,6 +1523,7 @@ CREATE TABLE IF NOT EXISTS post_images (
 );
 """
 _YEAR_SCHEMA += _PENDING_POST_IMAGES_DDL
+_YEAR_SCHEMA += _RESOURCES_DDL
 
 # Schema v2 additions (Ruling 4), applied to v1 DBs via ALTER TABLE
 # when opened with create=True. comment_count was reserved here for
@@ -1463,6 +1550,10 @@ _SCHEMA_V2_POSTS_COLUMNS = (
     # images; NULL/0 = unknown). Promotion clears on 1, preserves
     # (legacy) on falsy. Same guarded ALTER pattern; version stays '2'.
     ("pending_images_captured", "INTEGER"),
+    # review12 #24 §1: the same tri-state for captured EPUB resources
+    # (stylesheets/fonts), so promotion never binds promoted html to
+    # the superseded revision's stylesheets.
+    ("pending_resources_captured", "INTEGER"),
 )
 _SCHEMA_V2_POST_IMAGES_COLUMNS = (
     ("alt_text", "TEXT"),
@@ -1482,6 +1573,18 @@ def epub_db_path(base_dir, year) -> Path:
 
 def epub_media_dir(base_dir, year) -> Path:
     return epub_year_dir(base_dir, year) / "epub-data" / "images"
+
+
+# review12 #24 §1/§4: content-addressed media for captured
+# stylesheets and fonts. Not images: the image pool keeps its own
+# dedup and filename rules, and a captured resource never reuses
+# image-only columns.
+def epub_styles_dir(base_dir, year) -> Path:
+    return epub_year_dir(base_dir, year) / "epub-data" / "styles"
+
+
+def epub_fonts_dir(base_dir, year) -> Path:
+    return epub_year_dir(base_dir, year) / "epub-data" / "fonts"
 
 
 def epub_book_path(base_dir, username, year) -> Path:
@@ -1785,6 +1888,71 @@ def _sniff_image_ext(data: bytes) -> str | None:
     return None
 
 
+# review12 #24 §4: font magic bytes -> canonical extension/mime. The
+# signature wins over the (possibly wrong) URL extension because
+# dedup is by SHA-256 of the actual bytes.
+_FONT_SIGNATURES = (
+    (b"wOF2", ".woff2", "font/woff2"),
+    (b"wOFF", ".woff", "font/woff"),
+    (b"OTTO", ".otf", "font/otf"),
+    (b"\x00\x01\x00\x00", ".ttf", "font/ttf"),
+    (b"true", ".ttf", "font/ttf"),
+    (b"ttcf", ".ttf", "font/ttf"),
+)
+_FONT_EXTS_BY_NAME = {
+    ".woff2": ".woff2", ".woff": ".woff", ".ttf": ".ttf",
+    ".otf": ".otf", ".eot": ".eot",
+}
+# Declared media type -> canonical extension (the promotion path has
+# no bytes to sniff, only the recorded mime).
+_FONT_MIME_EXT = {
+    "font/woff2": ".woff2", "font/woff": ".woff", "font/ttf": ".ttf",
+    "font/otf": ".otf", "application/font-woff": ".woff",
+    "application/font-woff2": ".woff2",
+    "application/x-font-ttf": ".ttf", "application/x-font-otf": ".otf",
+    "application/vnd.ms-opentype": ".eot",
+}
+
+
+def _font_ext_for_mime(mime) -> str:
+    """Whitelisted font extension for a declared media type.
+
+    An unknown type gets the ``.bin``-equivalent: an opaque binary
+    that the packager will refuse rather than rename (review12 §4).
+    """
+    text = str(mime or "").split(";")[0].strip().lower()
+    return _FONT_MIME_EXT.get(text, ".bin")
+
+
+def _sniff_font_ext(data: bytes) -> str | None:
+    """Canonical font extension from magic bytes (None if unknown)."""
+    for signature, ext, _mime in _FONT_SIGNATURES:
+        if data[:len(signature)] == signature:
+            return ext
+    return None
+
+
+def _font_ext_for_name(basis) -> str | None:
+    """Whitelisted font extension of a local name / URL (else None).
+
+    A path whose extension is not a known font type is refused (§4:
+    "else .bin-equivalent refusal"): an unknown extension would put
+    an opaque binary in the book.
+    """
+    suffix = Path(str(basis or "")).suffix.lower()
+    return _FONT_EXTS_BY_NAME.get(suffix)
+
+
+def _resource_mime_for_role(role, data: bytes):
+    """Canonical mime for captured bytes of one role (None if not)."""
+    if role == _RESOURCE_ROLE_STYLESHEET:
+        return "text/css"
+    for _signature, _ext, mime in _FONT_SIGNATURES:
+        if data[:len(_signature)] == _signature:
+            return mime
+    return None
+
+
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_name(
@@ -2007,6 +2175,36 @@ def record_image_result(store, post_id, ordinal, **fields):
 _MD_WRITE_FAILED_PREFIX = "md write failed:"
 
 
+def record_resource_result(store, post_id, ordinal, **fields):
+    """Module-level wrapper around
+    YearEpubStore.record_resource_result.
+
+    Accepts friendly field names: sha256/sha/resource_sha256, status,
+    error/last_error, attempts/attempt_count, mime_type, size_bytes,
+    relative_path, kind, next_retry_at, consumers.
+    """
+    sha = fields.pop("sha256", None)
+    if sha is None:
+        sha = fields.pop("sha", None)
+    else:
+        fields.pop("sha", None)
+    if sha is None:
+        sha = fields.pop("resource_sha256", None)
+    error = fields.pop("error", None)
+    if error is None:
+        error = fields.pop("last_error", None)
+    attempts = fields.pop("attempts", None)
+    if attempts is None:
+        attempts = fields.pop("attempt_count", None)
+    else:
+        fields.pop("attempt_count", None)
+    return store.record_resource_result(
+        post_id, ordinal, sha, fields.pop("status", None), error,
+        attempts, fields.pop("mime_type", None),
+        fields.pop("size_bytes", None),
+        fields.pop("relative_path", None), **fields)
+
+
 def _consumer_status_and_error(rec):
     """Map an embed/manual record to (row_status, row_error).
 
@@ -2063,6 +2261,9 @@ class YearEpubStore:
         self.year = int(year)
         self.db_path = epub_db_path(base_dir, year)
         self.media_dir = epub_media_dir(base_dir, year)
+        # review12 #24 §1: captured stylesheet/font media pools.
+        self.styles_dir = epub_styles_dir(base_dir, year)
+        self.fonts_dir = epub_fonts_dir(base_dir, year)
         self._conn = None
         self.missing = False
         # True only for a validated create=False connection; drives
@@ -2344,6 +2545,13 @@ class YearEpubStore:
                                 raise
             # Pending-revision images table (H1) for old venues.
             self._conn.execute(_PENDING_POST_IMAGES_DDL)
+            # review12 #24 §1: resource tables + guarded column.
+            # Statement by statement: executescript() would commit
+            # this BEGIN IMMEDIATE first.
+            self._conn.execute(_RESOURCES_TABLE_DDL)
+            self._conn.execute(_POST_RESOURCES_TABLE_DDL)
+            self._conn.execute(_POST_RESOURCES_INDEX_DDL)
+            self._conn.execute(_PENDING_POST_RESOURCES_TABLE_DDL)
             self._conn.execute(
                 "INSERT INTO meta(key, value)"
                 " VALUES ('schema_version', ?)"
@@ -2401,15 +2609,100 @@ class YearEpubStore:
     # is invisible until promoted.
 
     def _pending_images_table_exists(self) -> bool:
-        if self._conn is None:
-            return False
-        try:
-            row = self._conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table'"
-                " AND name = 'pending_post_images'").fetchone()
-        except sqlite3.Error:
-            return False
-        return row is not None
+        return self._table_exists("pending_post_images")
+
+    def _prepare_pending_resource_rows(self, resources):
+        """Normalize pending resource records (same shape
+        upsert_post accepts); downloaded bytes go to the
+        content-addressed pool first, so pending rows reference a
+        durable sha. Pre-resolved records (sha256 keys, no data) are
+        accepted as-is and resolved against the resources pool."""
+        rows = []
+        for rec in resources or []:
+            role = rec.get("role") or _RESOURCE_ROLE_STYLESHEET
+            sha = rec.get("sha256") or rec.get("resource_sha256")
+            relative_path = rec.get("relative_path")
+            mime = rec.get("mime_type")
+            size = rec.get("size_bytes")
+            if rec.get("status") == "downloaded" \
+                    and rec.get("data") is not None:
+                info = self.store_resource_bytes(
+                    rec["data"], role,
+                    rec.get("local_name") or "",
+                    rec.get("source_url") or "")
+                sha = info["sha256"]
+                relative_path = info["relative_path"]
+                mime = info["mime_type"]
+                size = info["size_bytes"]
+            elif sha and not relative_path and self._conn is not None \
+                    and self._resources_table_exists():
+                try:
+                    existing = self._conn.execute(
+                        "SELECT relative_path, mime_type FROM resources"
+                        " WHERE sha256 = ?", (sha,)).fetchone()
+                except sqlite3.Error:
+                    existing = None
+                if existing is not None:
+                    relative_path = existing["relative_path"]
+                    mime = existing["mime_type"]
+            rows.append({
+                "post_id": None,  # filled by the caller
+                "ordinal": int(rec.get("ordinal") or 0),
+                "role": role,
+                "source_url": rec.get("source_url") or "",
+                "final_url": rec.get("final_url") or "",
+                "relative_path": relative_path,
+                "resource_sha256": sha,
+                "status": rec.get("status") or "skipped",
+                "attempts": int(rec.get("attempts")
+                                or rec.get("attempt_count") or 0),
+                "error": rec.get("error") or rec.get("last_error") or "",
+                "mime_type": mime,
+                "size_bytes": size,
+                "next_retry_at": rec.get("next_retry_at"),
+                "kind": rec.get("kind"),
+                "consumers": rec.get("consumers") or "epub",
+            })
+        return rows
+
+    def _insert_pending_resource_rows(self, conn, post_id, rows):
+        """Replace pending_post_resources for one post (in the
+        caller's transaction): pool rows first (the resource_sha256
+        FK points at them), then the pending rows themselves."""
+        conn.execute(
+            "DELETE FROM pending_post_resources WHERE post_id = ?",
+            (post_id,))
+        for row in rows:
+            if row["resource_sha256"] and row["relative_path"] \
+                    and row["mime_type"]:
+                size = row.get("size_bytes")
+                if size is None:
+                    media = self._resource_media_path(
+                        row["role"], row["relative_path"])
+                    try:
+                        size = media.stat().st_size
+                    except OSError:
+                        size = 0
+                conn.execute(
+                    "INSERT OR IGNORE INTO resources"
+                    " (sha256, relative_path, mime_type, role,"
+                    " size_bytes)"
+                    " VALUES (?, ?, ?, ?, ?)",
+                    (row["resource_sha256"], row["relative_path"],
+                     row["mime_type"], row["role"], int(size)))
+            conn.execute(
+                "INSERT INTO pending_post_resources"
+                " (post_id, ordinal, role, source_url, final_url,"
+                " resource_sha256, status, attempt_count, last_error,"
+                " mime_type, size_bytes, next_retry_at, kind, consumers)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (post_id, row["ordinal"], row["role"],
+                 row["source_url"], row["final_url"],
+                 row["resource_sha256"], row["status"],
+                 row["attempts"], row["error"] or None,
+                 row["mime_type"], row["size_bytes"],
+                 row["next_retry_at"], row["kind"],
+                 row["consumers"]))
 
     def _prepare_pending_image_rows(self, images, fingerprint):
         """Normalize pending image records (same shape upsert_post
@@ -2502,7 +2795,7 @@ class YearEpubStore:
 
     def upsert_pending_revision(self, post_id, html, fingerprint,
                                 captured_at, comments_status=None,
-                                images=None) -> bool:
+                                images=None, resources=None) -> bool:
         """Store a pending revision; True if a row matched.
 
         The posts row must already exist (callers upsert the main
@@ -2518,6 +2811,12 @@ class YearEpubStore:
         stale pending rows of the superseded revision are cleared
         (they must not pair with this html) but promotion will
         preserve the main post_images.
+
+        Resource state (review12 #24 §7) is the same tri-state for
+        the captured stylesheet/font rows, carried in
+        pending_resources_captured: a list (incl. []) is captured
+        (1), None is unknown (0) and promotion then preserves the
+        main post_resources. Resources never touch the pending html.
         """
         if self._conn is None:
             return False
@@ -2526,7 +2825,12 @@ class YearEpubStore:
         if images is not None:
             rows = self._prepare_pending_image_rows(images, fingerprint)
             html = _rewrite_stored_image_srcs(html, rows)
+        resources_captured = 1 if resources is not None else 0
+        resource_rows = None
+        if resources is not None:
+            resource_rows = self._prepare_pending_resource_rows(resources)
         has_table = self._pending_images_table_exists()
+        has_res_table = self._pending_resources_table_exists()
         try:
             cols = self._table_columns("posts")
         except sqlite3.Error:
@@ -2540,6 +2844,9 @@ class YearEpubStore:
         if "pending_images_captured" in cols:
             sets.append("pending_images_captured = ?")
             params.append(captured)
+        if "pending_resources_captured" in cols:
+            sets.append("pending_resources_captured = ?")
+            params.append(resources_captured)
         params.append(post_id)
         try:
             with self._conn:
@@ -2553,6 +2860,16 @@ class YearEpubStore:
                     else:
                         self._conn.execute(
                             "DELETE FROM pending_post_images"
+                            " WHERE post_id = ?", (post_id,))
+                if has_res_table and cur.rowcount > 0:
+                    if resource_rows is not None:
+                        self._insert_pending_resource_rows(
+                            self._conn, post_id, resource_rows)
+                    else:
+                        # Stale pending rows of a superseded
+                        # revision must not pair with this html.
+                        self._conn.execute(
+                            "DELETE FROM pending_post_resources"
                             " WHERE post_id = ?", (post_id,))
         except sqlite3.Error:
             return False
@@ -2653,6 +2970,70 @@ class YearEpubStore:
             "DELETE FROM pending_post_images WHERE post_id = ?",
             (post_id,))
 
+    def _swap_pending_resources(self, conn, post_id,
+                                 captured=_UNSET_SENTINEL) -> None:
+        """Swap post_resources to the pending capture's own rows, in
+        the caller's transaction (review12 #24 §7, H5 tri-state).
+
+        pending_resources_captured truthy (a list, incl. [], was
+        stored): DELETE the main rows and INSERT from the pending
+        rows — zero pending rows therefore CLEARS main resources, so
+        promoted html is never published against the superseded
+        revision's stylesheets. Falsy/NULL (unknown, legacy, or a DB
+        predating the column): preserve the main rows untouched.
+        Either way the pending rows are consumed.
+        """
+        if not self._pending_resources_table_exists():
+            return
+        if captured is _UNSET_SENTINEL:
+            try:
+                captured_row = conn.execute(
+                    "SELECT pending_resources_captured FROM posts"
+                    " WHERE id = ?", (post_id,)).fetchone()
+                captured = captured_row[0] if captured_row else None
+            except sqlite3.Error:
+                captured = None
+        if not captured:
+            conn.execute(
+                "DELETE FROM pending_post_resources WHERE post_id = ?",
+                (post_id,))
+            return
+        rows = conn.execute(
+            "SELECT resource_sha256, role, mime_type, size_bytes"
+            " FROM pending_post_resources WHERE post_id = ?"
+            " AND resource_sha256 IS NOT NULL", (post_id,)).fetchall()
+        for sha, role, mime, size in rows:
+            role = role if role in _RESOURCE_ROLES \
+                else _RESOURCE_ROLE_STYLESHEET
+            if role == _RESOURCE_ROLE_STYLESHEET:
+                relative_path = f"styles/{sha}.css"
+            else:
+                relative_path = (
+                    f"fonts/{sha}{_font_ext_for_mime(mime)}")
+            conn.execute(
+                "INSERT OR IGNORE INTO resources"
+                " (sha256, relative_path, mime_type, role, size_bytes)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (sha, relative_path,
+                 mime or "application/octet-stream", role,
+                 int(size or 0)))
+        conn.execute(
+            "DELETE FROM post_resources WHERE post_id = ?", (post_id,))
+        conn.execute(
+            "INSERT INTO post_resources"
+            " (post_id, ordinal, role, source_url, final_url,"
+            " resource_sha256, status, attempt_count, last_error,"
+            " mime_type, size_bytes, next_retry_at, kind, consumers)"
+            " SELECT post_id, ordinal, role, source_url, final_url,"
+            " resource_sha256, status, COALESCE(attempt_count, 0),"
+            " last_error, mime_type, size_bytes, next_retry_at, kind,"
+            " COALESCE(consumers, 'epub')"
+            " FROM pending_post_resources WHERE post_id = ?",
+            (post_id,))
+        conn.execute(
+            "DELETE FROM pending_post_resources WHERE post_id = ?",
+            (post_id,))
+
     def promote_pending_revision(self, post_id, checked_at=None) -> bool:
         """Promote the pending revision to the main columns.
 
@@ -2673,8 +3054,9 @@ class YearEpubStore:
         sha = hashlib.sha256(
             (pending["html"] or "").encode("utf-8")).hexdigest()
         has_table = self._pending_images_table_exists()
-        # Read the captured flag BEFORE clearing it below: the
-        # swap decision must use the pending capture's own state.
+        has_res_table = self._pending_resources_table_exists()
+        # Read the captured flags BEFORE clearing them below: the
+        # swap decisions must use the pending capture's own state.
         try:
             _cap_row = self._conn.execute(
                 "SELECT pending_images_captured FROM posts"
@@ -2682,6 +3064,14 @@ class YearEpubStore:
             captured_flag = _cap_row[0] if _cap_row else None
         except sqlite3.Error:
             captured_flag = None
+        try:
+            _res_cap_row = self._conn.execute(
+                "SELECT pending_resources_captured FROM posts"
+                " WHERE id = ?", (post_id,)).fetchone()
+            resources_captured_flag = (
+                _res_cap_row[0] if _res_cap_row else None)
+        except sqlite3.Error:
+            resources_captured_flag = None
         try:
             cols = self._table_columns("posts")
         except sqlite3.Error:
@@ -2699,6 +3089,8 @@ class YearEpubStore:
             sets.append("pending_comments_status = NULL")
         if "pending_images_captured" in cols:
             sets.append("pending_images_captured = NULL")
+        if "pending_resources_captured" in cols:
+            sets.append("pending_resources_captured = NULL")
         sets.append("last_checked_at = COALESCE(?, last_checked_at)")
         params.append(checked_at)
         params.append(post_id)
@@ -2710,6 +3102,10 @@ class YearEpubStore:
                 if has_table and cur.rowcount > 0:
                     self._swap_pending_images(
                         self._conn, post_id, captured=captured_flag)
+                if has_res_table and cur.rowcount > 0:
+                    self._swap_pending_resources(
+                        self._conn, post_id,
+                        captured=resources_captured_flag)
                 if cur.rowcount > 0:
                     self._bump_source_generation(self._conn)
         except sqlite3.Error:
@@ -2731,6 +3127,9 @@ class YearEpubStore:
             sets.append("pending_comments_status = NULL")
         if "pending_images_captured" in cols:
             sets.append("pending_images_captured = NULL")
+        if "pending_resources_captured" in cols:
+            sets.append("pending_resources_captured = NULL")
+        has_res_table = self._pending_resources_table_exists()
         try:
             with self._conn:
                 cur = self._conn.execute(
@@ -2739,6 +3138,10 @@ class YearEpubStore:
                 if has_table:
                     self._conn.execute(
                         "DELETE FROM pending_post_images"
+                        " WHERE post_id = ?", (post_id,))
+                if has_res_table:
+                    self._conn.execute(
+                        "DELETE FROM pending_post_resources"
                         " WHERE post_id = ?", (post_id,))
         except sqlite3.Error:
             return False
@@ -2809,6 +3212,96 @@ class YearEpubStore:
         return False
 
     # -- media ------------------------------------------------------
+    def _resource_dir(self, role):
+        """Directory holding one resource role's content-addressed
+        media (a read-only store may still answer the question)."""
+        if role == _RESOURCE_ROLE_FONT:
+            return self.fonts_dir
+        return self.styles_dir
+
+    def _resources_table_exists(self) -> bool:
+        return self._table_exists("resources")
+
+    def _post_resources_table_exists(self) -> bool:
+        return self._table_exists("post_resources")
+
+    def _pending_resources_table_exists(self) -> bool:
+        return self._table_exists("pending_post_resources")
+
+    def _table_exists(self, table) -> bool:
+        """True when ``table`` exists (a v1 read-only DB answers no).
+
+        Never raises: a store without the review12 resource tables
+        must read (and preflight) as "no resources", not crash.
+        """
+        if self._conn is None:
+            return False
+        try:
+            row = self._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table'"
+                " AND name = ?", (table,)).fetchone()
+        except sqlite3.Error:
+            return False
+        return row is not None
+
+    def store_resource_bytes(self, data: bytes, role,
+                             local_name: str = "",
+                             source_url: str = "") -> dict:
+        """Store captured stylesheet/font bytes, deduplicated by
+        SHA-256.
+
+        Returns {"sha256", "relative_path", "mime_type", "size_bytes"}
+        with relative_path 'styles/<sha>.css' or 'fonts/<sha>.<ext>'.
+        Mirrors store_image_bytes: an existing resources row's
+        relative_path wins; otherwise the extension comes from the
+        font magic bytes (then the URL's whitelisted extension), and
+        a file whose bytes do not match its hash is atomically
+        rewritten (same-size corruption must stay recoverable).
+        """
+        role = role if role in _RESOURCE_ROLES \
+            else _RESOURCE_ROLE_STYLESHEET
+        sha = hashlib.sha256(data).hexdigest()
+        basis = local_name or source_url
+        mime = (_resource_mime_for_role(role, data)
+                or mimetypes.guess_type(basis)[0]
+                or "application/octet-stream")
+        existing = None
+        if self._conn is not None and self._resources_table_exists():
+            try:
+                existing = self._conn.execute(
+                    "SELECT relative_path, mime_type FROM resources"
+                    " WHERE sha256 = ?", (sha,),
+                ).fetchone()
+            except sqlite3.Error:
+                existing = None
+        if existing is not None and existing["relative_path"]:
+            relative_path = existing["relative_path"]
+            mime = existing["mime_type"] or mime
+        else:
+            if role == _RESOURCE_ROLE_STYLESHEET:
+                relative_path = f"styles/{sha}.css"
+            else:
+                ext = (_sniff_font_ext(data)
+                       or _font_ext_for_name(basis)
+                       or ".bin")
+                relative_path = f"fonts/{sha}{ext}"
+        target = self._resource_dir(role) / Path(relative_path).name
+        intact = False
+        try:
+            intact = (target.is_file()
+                      and hashlib.sha256(target.read_bytes()).hexdigest()
+                      == sha)
+        except OSError:
+            intact = False
+        if not intact:
+            _atomic_write_bytes(target, data)
+        return {"sha256": sha, "relative_path": relative_path,
+                "mime_type": mime, "size_bytes": len(data)}
+
+    def _resource_media_path(self, role, relative_path):
+        """Absolute path of one stored resource's bytes."""
+        return self._resource_dir(role) / Path(str(relative_path)).name
+
     def store_image_bytes(self, data: bytes, local_name: str = "",
                           source_url: str = "") -> dict:
         """Store binary image bytes deduplicated by SHA-256.
@@ -2859,6 +3352,7 @@ class YearEpubStore:
 
     # -- posts ------------------------------------------------------
     def upsert_post(self, entry: dict, image_records,
+                    resource_records=None,
                     comment_count=None, comments_status=None) -> str:
         """Insert/replace one post and its image rows; return post id.
 
@@ -2873,6 +3367,16 @@ class YearEpubStore:
         post_images rows untouched (metadata-only re-upsert);
         ``[]`` confirms zero images and clears them; a list
         replaces them (capture upserts pass explicit lists).
+
+        review12 #24 §7: ``resource_records`` carries the same
+        tri-state for the captured stylesheet/font rows and never
+        touches the html (a stylesheet is a structural association,
+        not markup): None preserves post_resources, [] clears them,
+        a list replaces them. Records are shaped like image records
+        ({"ordinal","source_url","final_url","role","status","data",
+        ...}) so their bytes are stored through the same
+        media-before-transaction rule. A missing post_resources
+        table (legacy/read-only store) is a no-op, never an error.
         """
         url = entry.get("url") or ""
         title = entry.get("title") or ""
@@ -2918,6 +3422,46 @@ class YearEpubStore:
                 row["mime_type"] = rec.get("mime_type")
                 row["size_bytes"] = rec.get("size_bytes")
             per_record.append(row)
+
+        # Captured EPUB resources (stylesheets/fonts): same
+        # media-first rule, but no DOM rewrite — nothing in the
+        # stored html names a stylesheet.
+        preserve_resources = resource_records is None
+        resource_rows = []
+        for rec in (resource_records or []):
+            role = rec.get("role") or _RESOURCE_ROLE_STYLESHEET
+            row = {
+                "ordinal": int(rec.get("ordinal") or 0),
+                "role": role,
+                "source_url": rec.get("source_url") or "",
+                "final_url": rec.get("final_url") or "",
+                "status": rec.get("status") or "skipped",
+                "error": rec.get("error") or rec.get("last_error") or "",
+                "attempts": int(rec.get("attempts")
+                                or rec.get("attempt_count") or 0),
+                "sha256": None, "relative_path": None,
+                "mime_type": None, "size_bytes": None,
+                "kind": rec.get("kind"),
+                "next_retry_at": rec.get("next_retry_at"),
+                "consumers": rec.get("consumers") or "epub",
+            }
+            if row["status"] == "downloaded" \
+                    and rec.get("data") is not None:
+                info = self.store_resource_bytes(
+                    rec["data"], role,
+                    rec.get("local_name") or "", row["source_url"])
+                row["sha256"] = info["sha256"]
+                row["relative_path"] = info["relative_path"]
+                row["mime_type"] = info["mime_type"]
+                row["size_bytes"] = info["size_bytes"]
+            elif row["status"] == "downloaded" and (
+                    rec.get("sha256") or rec.get("resource_sha256")):
+                row["sha256"] = rec.get("sha256") \
+                    or rec.get("resource_sha256")
+                row["relative_path"] = rec.get("relative_path")
+                row["mime_type"] = rec.get("mime_type")
+                row["size_bytes"] = rec.get("size_bytes")
+            resource_rows.append(row)
 
         # DOM-rewrite downloaded srcs to content-addressed names
         # (also strips srcset; failed rows keep placeholder logic).
@@ -2966,6 +3510,12 @@ class YearEpubStore:
                 conn.execute(
                     "DELETE FROM post_images WHERE post_id = ?",
                     (post_id,))
+            if preserve_resources:
+                resource_rows = []
+            elif self._post_resources_table_exists():
+                conn.execute(
+                    "DELETE FROM post_resources WHERE post_id = ?",
+                    (post_id,))
             for row in per_record:
                 if row["sha256"]:
                     conn.execute(
@@ -2990,6 +3540,36 @@ class YearEpubStore:
                      row["error"] or None, row["alt_text"],
                      row["consumers"], row["next_retry_at"], row["kind"]),
                 )
+            for row in resource_rows:
+                if row["sha256"] and self._resources_table_exists():
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO resources
+                            (sha256, relative_path, mime_type, role,
+                             size_bytes)
+                        VALUES (?, ?, ?, ?, ?)
+                        """,
+                        (row["sha256"], row["relative_path"],
+                         row["mime_type"], row["role"],
+                         row["size_bytes"]),
+                    )
+                if self._post_resources_table_exists():
+                    conn.execute(
+                        """
+                        INSERT INTO post_resources
+                            (post_id, ordinal, role, source_url,
+                             final_url, resource_sha256, status,
+                             attempt_count, last_error, mime_type,
+                             size_bytes, next_retry_at, kind, consumers)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (post_id, row["ordinal"], row["role"],
+                         row["source_url"], row["final_url"],
+                         row["sha256"], row["status"], row["attempts"],
+                         row["error"] or None, row["mime_type"],
+                         row["size_bytes"], row["next_retry_at"],
+                         row["kind"], row["consumers"]),
+                    )
             self._bump_source_generation(conn)
         return post_id
 
@@ -3018,6 +3598,23 @@ class YearEpubStore:
             (post["id"],),
         ).fetchall()
         post["images"] = [dict(r) for r in images]
+        # review12 #24 §7: captured stylesheet/font rows, same join
+        # idiom. Absent on a legacy/read-only DB (empty list, never
+        # an error) so a v1 store keeps building exactly as before.
+        resources = []
+        if self._post_resources_table_exists():
+            resources = self._conn.execute(
+                """
+                SELECT pr.*, rs.relative_path, rs.mime_type AS pool_mime
+                FROM post_resources pr
+                LEFT JOIN resources rs
+                    ON rs.sha256 = pr.resource_sha256
+                WHERE pr.post_id = ?
+                ORDER BY pr.ordinal
+                """,
+                (post["id"],),
+            ).fetchall()
+        post["resources"] = [dict(r) for r in resources]
         return post
 
     def verify_post(self, post_id) -> tuple[bool, str]:
@@ -3059,6 +3656,25 @@ class YearEpubStore:
                 return False, f"image file missing: {rel}"
             if hashlib.sha256(data).hexdigest() != sha:
                 return False, f"image hash mismatch: {rel}"
+        # review12 #24 §7: downloaded resource rows are verified the
+        # same way (their bytes live under styles/ or fonts/); a
+        # failed row never invalidates the post, exactly like images.
+        for res in post.get("resources") or []:
+            if res.get("status") != "downloaded":
+                continue
+            sha = res.get("resource_sha256")
+            rel = res.get("relative_path")
+            if not sha or not rel:
+                return False, (
+                    f"resource ordinal {res['ordinal']} has no media")
+            media_path = self._resource_media_path(
+                res.get("role"), rel)
+            try:
+                data = media_path.read_bytes()
+            except OSError:
+                return False, f"resource file missing: {rel}"
+            if hashlib.sha256(data).hexdigest() != sha:
+                return False, f"resource hash mismatch: {rel}"
         return True, "ok"
 
     def list_posts(self) -> list[dict]:
@@ -3221,6 +3837,85 @@ class YearEpubStore:
                     (status is not None
                      and status != old_row["status"])
                     or sha256_or_None != old_row["image_sha256"]):
+                self._bump_source_generation(self._conn)
+
+    def record_resource_result(self, post_id, ordinal,
+                               sha256_or_None=None,
+                               status=None, error=None, attempts=None,
+                               mime_type=None, size_bytes=None,
+                               relative_path=None, *,
+                               kind=_UNSET_SENTINEL,
+                               next_retry_at=_UNSET_SENTINEL,
+                               consumers=None):
+        """Update one post_resources row after a (re)fetch attempt.
+
+        Mirrors record_image_result, including its generation rule
+        (M2/review12 §7): the bump happens ONLY when the book-visible
+        state changes (status or the resource hash), so a still
+        failed retry that leaves the packaged bytes identical does
+        not force a rebuild. Only used by the resource retry path;
+        the browser capture itself writes rows through upsert_post.
+        """
+        if self._conn is None:
+            return
+        if not self._post_resources_table_exists():
+            # A legacy/read-only store has no resource rows to update.
+            return
+        with self._conn:
+            old_row = self._conn.execute(
+                "SELECT status, resource_sha256 FROM post_resources"
+                " WHERE post_id = ? AND ordinal = ?",
+                (post_id, ordinal)).fetchone()
+            if sha256_or_None and relative_path \
+                    and self._resources_table_exists():
+                self._conn.execute(
+                    """
+                    INSERT OR IGNORE INTO resources
+                        (sha256, relative_path, mime_type, role,
+                         size_bytes)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (sha256_or_None, relative_path,
+                     mime_type or "application/octet-stream",
+                     _RESOURCE_ROLE_STYLESHEET, size_bytes or 0),
+                )
+            sets = ["resource_sha256 = ?"]
+            params = [sha256_or_None]
+            if status is not None:
+                sets.append("status = ?")
+                params.append(status)
+            if attempts is not None:
+                sets.append("attempt_count = ?")
+                params.append(attempts)
+            else:
+                sets.append("attempt_count = attempt_count + 1")
+            sets.append("last_error = ?")
+            params.append(error or None)
+            if kind is not _UNSET_SENTINEL:
+                sets.append("kind = ?")
+                params.append(kind)
+            if next_retry_at is not _UNSET_SENTINEL:
+                sets.append("next_retry_at = ?")
+                params.append(next_retry_at)
+            if mime_type is not None:
+                sets.append("mime_type = ?")
+                params.append(mime_type)
+            if size_bytes is not None:
+                sets.append("size_bytes = ?")
+                params.append(size_bytes)
+            if consumers is not None:
+                sets.append("consumers = ?")
+                params.append(consumers)
+            params.extend([post_id, ordinal])
+            cur = self._conn.execute(
+                f"UPDATE post_resources SET {', '.join(sets)}"
+                " WHERE post_id = ? AND ordinal = ?",
+                params,
+            )
+            if cur.rowcount > 0 and old_row is not None and (
+                    (status is not None
+                     and status != old_row["status"])
+                    or sha256_or_None != old_row["resource_sha256"]):
                 self._bump_source_generation(self._conn)
 
     def rewrite_post_image_src(self, post_id, source_url,
@@ -4048,6 +4743,357 @@ def _epub_css_member_name(css_text) -> str:
     return f"{_EPUB_CSS_MEMBER_PREFIX}{_epub_css_digest(css_text)}.css"
 
 
+# -------------------- EPUB resource capture (review12 #24 §2/§6) ----
+# M4: Playwright response metadata plus ONE body drain. The event
+# handler never awaits (page progress is never delayed) and only
+# stylesheet/font/document responses are recorded, so XHR noise never
+# reaches the store. Bounds are per post and explicit: a response
+# beyond a cap is recorded as "skipped" with the reason, and an
+# unreadable body as "retryable_failed", so one bad stylesheet never
+# crashes a run and never silently disappears from the ledger.
+MAX_CSS_PER_POST = 12
+MAX_FONTS_PER_POST = 12
+MAX_RESOURCES_PER_POST = 24
+MAX_CSS_BYTES = 256 * 1024
+MAX_FONT_BYTES = 1024 * 1024
+MAX_RESOURCE_BYTES_PER_POST = 4 * 1024 * 1024
+# Chromium buffers a whole body before Python sees it, so the caps
+# bound what is KEPT; Content-Length is still honoured to skip early
+# (documented residual, plan §9).
+_RESOURCE_PORTS = frozenset({80, 443, 8080, 8443})
+_RESOURCE_BODY_TIMEOUT_SECONDS = 30.0
+_RESOURCE_CAPTURE_TYPES = frozenset(
+    {"stylesheet", "font", "document"})
+# Acquisition is browser-body only (plan §6 path A): the pinned HTTP
+# refetch of §6 path B is DEFERRED to the recovery milestone, so a
+# skipped row is repaired by a fresh capture, never by an unpinned
+# fetch. Chromium's own egress policy (_chromium_egress_blocked)
+# already vetted every request this collector sees.
+_FONT_MIME_ALIASES = {
+    ".woff2": frozenset({"font/woff2", "application/font-woff2"}),
+    ".woff": frozenset({"font/woff", "application/font-woff"}),
+    ".ttf": frozenset({"font/ttf", "application/x-font-ttf"}),
+    ".otf": frozenset({"font/otf", "application/x-font-otf"}),
+}
+
+
+def _is_ip_literal_host(host) -> bool:
+    """True for an IPv4/IPv6 literal (no DNS bypass attempt)."""
+    text = str(host or "").strip().strip("[]")
+    if not text:
+        return False
+    try:
+        ipaddress.ip_address(text)
+    except ValueError:
+        return False
+    return True
+
+
+def _resource_role_for_mime(mime, resource_type=""):
+    """'stylesheet' / 'font' / None for one response's declared type.
+
+    The declared Content-Type decides first (plan §2); Playwright's
+    resource_type is the fallback for a response without a usable
+    header. Anything else is not a styling resource and is not
+    captured at all.
+    """
+    text = str(mime or "").split(";")[0].strip().lower()
+    if text == "text/css":
+        return _RESOURCE_ROLE_STYLESHEET
+    if text.startswith("font/") or text in _FONT_MIME_EXT:
+        return _RESOURCE_ROLE_FONT
+    rtype = str(resource_type or "").lower()
+    if rtype == "stylesheet":
+        return _RESOURCE_ROLE_STYLESHEET
+    if rtype == "font":
+        return _RESOURCE_ROLE_FONT
+    return None
+
+
+def _resource_url_policy(url: str) -> str:
+    """Reason string for a refused resource URL; '' means allowed.
+
+    Capture-side half of the §6 policy (the packaging half is
+    _classify_epub_image_ref and the CSS scanner, the refetch half is
+    _validate_image_url): http/https only, no userinfo, no
+    IP-literal host, no exotic port and no dotless/local name. A
+    protocol-relative URL is refused rather than defaulted to https
+    — it has no scheme, hence no verdict.
+    """
+    text = str(url or "").strip()
+    if not text:
+        return "empty resource url"
+    try:
+        parts = urlsplit(text)
+    except ValueError as e:
+        return f"unparseable resource url: {e}"
+    scheme = (parts.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        return f"blocked resource URL scheme: {parts.scheme!r}"
+    if parts.username or parts.password:
+        return "userinfo in resource URL"
+    host = parts.hostname
+    if not host:
+        return "resource URL without host"
+    if _is_ip_literal_host(host):
+        return f"IP-literal resource host refused: {host}"
+    if host == "localhost" or host.endswith(".localhost"):
+        return f"local resource host refused: {host}"
+    if "." not in host:
+        return f"dotless resource host refused: {host}"
+    try:
+        port = parts.port or (443 if scheme == "https" else 80)
+    except ValueError:
+        return "invalid resource URL port"
+    if port not in _RESOURCE_PORTS:
+        return f"blocked resource URL port: {port}"
+    return ""
+
+
+def _validate_resource_content(data, role, declared_mime=None):
+    """(ok, canonical_mime, error) for captured resource bytes.
+
+    Stylesheets must be text (no NUL byte, no leading HTML tag, which
+    is what a login wall or an error page serves); fonts must match a
+    known signature (wOFF/wOF2/OTTO/TTF/ttcf). The declared
+    Content-Type must agree with the sniffed bytes in family, exactly
+    like _validate_image_content.
+    """
+    if not data:
+        return (False, None, "empty resource content")
+    declared = str(declared_mime or "").split(";")[0].strip().lower()
+    if role == _RESOURCE_ROLE_FONT:
+        ext = _sniff_font_ext(data)
+        if ext is None:
+            return (False, None, "unrecognized font signature")
+        mime = _resource_mime_for_role(_RESOURCE_ROLE_FONT, data)
+        if declared and declared not in _FONT_MIME_ALIASES.get(
+                ext, frozenset({mime})):
+            return (False, None,
+                    f"declared mime {declared} does not match "
+                    f"sniffed {mime}")
+        return (True, mime, "")
+    if data[:1] == b"<":
+        return (False, None, "HTML payload, not a stylesheet")
+    if b"\x00" in data:
+        return (False, None, "binary payload, not a stylesheet")
+    if declared and declared != "text/css":
+        return (False, None,
+                f"declared mime {declared} is not text/css")
+    return (True, "text/css", "")
+
+
+class _PageResourceCollector:
+    """Synchronous metadata recorder for Playwright 'response' events.
+
+    The handler keeps only cheap metadata and never awaits, so page
+    progress is never delayed. Bodies are read once, at the single
+    drain point, by _drain_page_resources: Playwright keeps the body
+    while the Response object is alive, and if it was already dropped
+    body() raises and the row is recorded as retryable_failed (plan
+    §9). The captured page HTML response is kept as ``document``
+    metadata only — its bytes are already ``page.content()`` — so it
+    is never packaged or persisted as a resource.
+    """
+
+    def __init__(self):
+        self.responses = []   # metadata dicts, in page-load order
+        self.document = None  # metadata of the page's HTML response
+        self._seen = set()    # ids of already recorded Response objects
+
+    def on_response(self, response):
+        # One Response event fires once, but a page that requests the
+        # same URL twice can report the same object twice: never read
+        # one response body twice.
+        key = id(response)
+        if key in self._seen:
+            return
+        meta = self._metadata(response)
+        if meta is None:
+            return
+        self._seen.add(key)
+        self.responses.append(meta)
+        if meta["resource_type"] == "document":
+            self.document = meta
+
+    @staticmethod
+    def _metadata(response):
+        request = getattr(response, "request", None)
+        rtype = str(
+            getattr(request, "resource_type", "") or "").lower()
+        if rtype not in _RESOURCE_CAPTURE_TYPES:
+            return None
+        source_url = str(getattr(request, "url", "") or "")
+        final_url = str(getattr(response, "url", "") or source_url)
+        headers = getattr(response, "headers", None) or {}
+        declared = ""
+        content_length = 0
+        try:
+            items = list(headers.items())
+        except Exception:
+            items = []
+        for key, value in items:
+            name = str(key).lower()
+            if name == "content-type" and not declared:
+                declared = str(value)
+            elif name == "content-length" and not content_length:
+                try:
+                    content_length = int(str(value).strip())
+                except (TypeError, ValueError):
+                    content_length = 0
+        redirects = 0
+        node = getattr(response, "redirected_from", None)
+        while node is not None and redirects <= MAX_IMAGE_REDIRECTS:
+            redirects += 1
+            node = getattr(node, "redirected_from", None)
+        return {"source_url": source_url, "final_url": final_url,
+                "status": getattr(response, "status", None),
+                "mime": declared, "resource_type": rtype,
+                "role": _resource_role_for_mime(declared, rtype),
+                "content_length": content_length,
+                "redirects": redirects, "response": response}
+
+
+def _attach_page_resource_collector(page, collector) -> bool:
+    """Attach the collector to a page's 'response' events.
+
+    True when the handler was registered. A page without an event API
+    (test fakes, other drivers) simply gets no capture: resource
+    capture is best-effort and must never fail a post.
+    """
+    hook = getattr(page, "on", None)
+    if not callable(hook):
+        return False
+    try:
+        hook("response", collector.on_response)
+    except Exception as e:
+        logger.debug(f"Resource capture not attached: {e}")
+        return False
+    return True
+
+
+async def _drain_page_resources(collector, page_url=""):
+    """resource_records for one captured page (the single drain point).
+
+    Reads one body per recorded response, in page-load order, and
+    returns records shaped like the post_images records (ordinal /
+    source_url / final_url / sha256 / relative_path / status / data /
+    error / attempts / mime / size / kind / consumers) so
+    upsert_post can store their bytes through the same
+    media-before-transaction rule. Dedup is by content hash: the
+    first capture of a hash keeps its ordinal and a later identical
+    response adds no row. A response the policy refuses, a cap
+    rejects, a non-200 status or a bad content type becomes a
+    'skipped' row carrying the reason; an unreadable body becomes
+    'retryable_failed'. A missing post_resources table makes every
+    persistence path a no-op, so a legacy store simply keeps no
+    resources.
+    """
+    records = []
+    seen: set[str] = set()
+    css_count = 0
+    font_count = 0
+    total_bytes = 0
+    for meta in list(getattr(collector, "responses", None) or []):
+        role = meta.get("role")
+        if role is None:
+            continue  # document metadata only: nothing to package
+        is_css = role == _RESOURCE_ROLE_STYLESHEET
+        cap = MAX_CSS_BYTES if is_css else MAX_FONT_BYTES
+        source_url = meta.get("source_url") or ""
+        final_url = meta.get("final_url") or ""
+        record = {"ordinal": 0, "role": role, "source_url": source_url,
+                  "final_url": final_url, "status": "skipped",
+                  "error": "", "attempts": 0, "kind": None,
+                  "next_retry_at": None, "consumers": "epub",
+                  "data": None, "sha256": None, "relative_path": None,
+                  "mime_type": None, "size_bytes": None}
+
+        def _skip(reason):
+            record["error"] = str(reason)
+            records.append(record)
+
+        if not final_url:
+            _skip("response has no final url")
+            continue
+        reason = _resource_url_policy(final_url)
+        if reason:
+            _skip(reason)
+            continue
+        if meta.get("redirects", 0) > MAX_IMAGE_REDIRECTS:
+            _skip(f"too many redirects (> {MAX_IMAGE_REDIRECTS})")
+            continue
+        if meta.get("status") != 200:
+            _skip(f"HTTP status {meta.get('status')}")
+            continue
+        count = css_count if is_css else font_count
+        if count >= (MAX_CSS_PER_POST if is_css else MAX_FONTS_PER_POST):
+            _skip(f"per-post {role} count cap reached")
+            continue
+        if (css_count + font_count) >= MAX_RESOURCES_PER_POST:
+            _skip("per-post resource count cap reached")
+            continue
+        if meta.get("content_length") and meta["content_length"] > cap:
+            _skip(f"{role} too large (> {cap} bytes)")
+            continue
+        response = meta.get("response")
+        if response is None:
+            _skip("response object no longer available")
+            continue
+        try:
+            data = await asyncio.wait_for(
+                response.body(),
+                timeout=_RESOURCE_BODY_TIMEOUT_SECONDS)
+        except Exception as e:
+            # Playwright raises when the body was already dropped;
+            # a failed read is retryable, never a crash (plan §9).
+            record["status"] = "retryable_failed"
+            record["error"] = f"response body unreadable: {e}"
+            records.append(record)
+            continue
+        if not isinstance(data, (bytes, bytearray)):
+            record["status"] = "retryable_failed"
+            record["error"] = "response body is not bytes"
+            records.append(record)
+            continue
+        data = bytes(data)
+        if len(data) > cap:
+            _skip(f"{role} too large (> {cap} bytes)")
+            continue
+        ok, mime, error = _validate_resource_content(
+            data, role, meta.get("mime"))
+        if not ok:
+            _skip(error)
+            continue
+        if total_bytes + len(data) > MAX_RESOURCE_BYTES_PER_POST:
+            _skip(f"per-post resource byte cap reached "
+                  f"(> {MAX_RESOURCE_BYTES_PER_POST} bytes)")
+            continue
+        sha = hashlib.sha256(data).hexdigest()
+        if sha in seen:
+            continue  # same bytes already captured: no second row
+        seen.add(sha)
+        total_bytes += len(data)
+        if is_css:
+            css_count += 1
+        else:
+            font_count += 1
+        record.update({"status": "downloaded", "data": data,
+                       "sha256": sha, "mime_type": mime,
+                       "size_bytes": len(data), "error": ""})
+        records.append(record)
+    for index, record in enumerate(records, start=1):
+        record["ordinal"] = index
+    if page_url and any(r["status"] != "downloaded" for r in records):
+        logger.debug(
+            f"EPUB resource capture for {page_url}: "
+            f"{sum(1 for r in records if r['status'] == 'downloaded')}"
+            " captured, "
+            f"{sum(1 for r in records if r['status'] != 'downloaded')}"
+            " skipped/failed")
+    return records
+
+
 def _epub_href_is_safe(value) -> bool:
     """Scheme safety of a hyperlink (``a href``).
 
@@ -4338,6 +5384,7 @@ def build_year_epub(base_dir, username, year, expected_post_ids) -> dict:
     year = int(year)
     report = {"year": year, "status": "FAILED", "chapters": 0,
               "images_embedded": 0, "images_unavailable": 0,
+              "resources_embedded": 0, "resources_unavailable": 0,
               "path": None, "error": None,
               "source_generation": 0, "published_generation": 0}
 
@@ -4355,7 +5402,9 @@ def build_year_epub(base_dir, username, year, expected_post_ids) -> dict:
     tmp_path = None
     posts = []
     added_images: set[str] = set()
+    added_resources: set[str] = set()
     unavailable = 0
+    resources_unavailable = 0
     try:
         if not epub_db_path(base_dir, year).is_file():
             return fail("year database missing")
@@ -4418,7 +5467,9 @@ def build_year_epub(base_dir, username, year, expected_post_ids) -> dict:
                 by_month: dict[int, list] = {}
                 added_images = set()
                 added_css = set()
+                added_resources = set()
                 unavailable = 0
+                resources_unavailable = 0
                 placeholder_added = False
                 with tqdm(total=len(posts), desc=f"Building EPUB {year}",
                           unit="post") as bar:
@@ -4452,6 +5503,21 @@ def build_year_epub(base_dir, username, year, expected_post_ids) -> dict:
                                 unavailable += 1
                                 if img.get("source_url"):
                                     failed_refs.append(img["source_url"])
+
+                        # review12 #24 §7: captured stylesheet/font
+                        # rows are read (and their bytes verified by
+                        # _verify_post_dict above) but packaging them
+                        # as EPUB items stays a follow-up milestone,
+                        # so a store with or without resource rows
+                        # builds exactly the same book today.
+                        for res in post.get("resources") or []:
+                            rel = res.get("relative_path")
+                            if res.get("status") == "downloaded" and rel \
+                                    and store._resource_media_path(
+                                        res.get("role"), rel).is_file():
+                                added_resources.add(rel)
+                            else:
+                                resources_unavailable += 1
 
                         def _rewrite(match, _avail=available_by_stem):
                             quote, name = match.group(1), match.group(2)
@@ -4686,6 +5752,8 @@ def build_year_epub(base_dir, username, year, expected_post_ids) -> dict:
         "status": "SUCCESS", "chapters": len(posts),
         "images_embedded": len(added_images),
         "images_unavailable": unavailable,
+        "resources_embedded": len(added_resources),
+        "resources_unavailable": resources_unavailable,
         "path": target, "error": None,
     })
     logger.info(
@@ -8552,6 +9620,13 @@ async def archive_post(
         # ---- Browser stage: visit once, generate only the missing ----
         missing_set = set(missing)
         page = await context.new_page()
+        # review12 #24 M4: capture the page's stylesheet/font
+        # responses from here on. The handler records metadata only
+        # (never awaits) and the bodies are read once, at the drain
+        # point after the final page.content(). A page without an
+        # event API simply gets no capture: best-effort, never fatal.
+        resource_collector = _PageResourceCollector()
+        _attach_page_resource_collector(page, resource_collector)
 
         # Navigate to post with longer timeout and retry; transient
         # HTTP statuses raise inside _goto_page so retry_async retries
@@ -8652,6 +9727,19 @@ async def archive_post(
         # Get page content (refresh after scrolling if comments exist)
         if post_has_comments:
             html = await page.content()
+
+        # review12 #24 M4: the SINGLE drain point — after the final
+        # page.content(), before any store write. Only the EPUB
+        # consumer needs captured resources, so a PDF/MD-only run
+        # never pays for reading stylesheet bodies.
+        resource_records = []
+        if "epub" in missing_set:
+            try:
+                resource_records = await _drain_page_resources(
+                    resource_collector, url)
+            except Exception as e:
+                logger.debug(f"Resource capture skipped for {url}: {e}")
+                resource_records = []
 
         soup = BeautifulSoup(html, 'html.parser')
 
@@ -8860,6 +9948,13 @@ async def archive_post(
         need_md = "md" in missing_set
         need_epub = "epub" in missing_set
         need_images = need_md or need_epub
+        # review12 #24 §7 tri-state parity with images: only a run
+        # that actually drained responses passes an explicit list
+        # (incl. [] = confirmed zero stylesheets). A run that did
+        # not drain (PDF/WARC-only, or md-only re-embed of an
+        # already-complete epub) passes None, which preserves the
+        # stored resource rows instead of clearing them.
+        _capture_resources = resource_records if need_epub else None
         if need_images:
             try:
                 # H3: comment images go through the same pipeline
@@ -8971,6 +10066,7 @@ async def archive_post(
                                 epub_entry_id(url, stored_title, epub_date))
                             store.upsert_post(
                                 epub_entry, image_records,
+                                _capture_resources,
                                 comments_status=comments_status)
                         if _old_fp != capture_fingerprint:
                             _note_epub_source_change(checkpoint, year)
@@ -9019,6 +10115,7 @@ async def archive_post(
                     # (incl. [] = confirmed zero); embed did not
                     # run (PDF/WARC-only or already-complete
                     # md/epub) -> None preserves stored rows.
+                    # _capture_resources follows the same rule.
                     _capture_images = image_records if need_images \
                         else None
                     store.upsert_post({
@@ -9031,7 +10128,7 @@ async def archive_post(
                         "source_status": "ok",
                         "comment_count": comment_count,
                         "comments_status": comments_status,
-                    }, _capture_images,
+                    }, _capture_images, _capture_resources,
                         comments_status=comments_status)
                     # Full success: any pending revision is promoted
                     # by this upsert, so drop it.
@@ -9074,7 +10171,9 @@ async def archive_post(
                 _pid_epub = epub_entry_id(url, stored_title, epub_date)
                 # H5: unknown-images capture (embed did not run)
                 # stores pending images=None so promotion
-                # preserves main rows.
+                # preserves main rows. The same holds for captured
+                # resources (review12 #24 §7): an unknown-resources
+                # capture leaves the main post_resources rows alone.
                 _capture_images = image_records if need_images \
                     else None
                 with YearEpubStore(base_dir, int(year)) as store:
@@ -9089,16 +10188,19 @@ async def archive_post(
                             "source_status": "ok",
                             "comment_count": comment_count,
                             "comments_status": comments_status,
-                        }, _capture_images,
+                        }, _capture_images, _capture_resources,
                             comments_status=comments_status)
                     # H1/8.1: the pending revision carries the SAME
                     # structured image records as the main upsert, so
-                    # promotion never pairs new html with old images.
+                    # promotion never pairs new html with old images —
+                    # and the SAME resource records, so promoted html
+                    # never pairs with the old revision's stylesheets.
                     store.upsert_pending_revision(
                         _pid_epub, _combined, capture_fingerprint,
                         _utc_now_iso(),
                         comments_status=comments_status,
-                        images=_capture_images)
+                        images=_capture_images,
+                        resources=_capture_resources)
                 pending_revision = {
                     "html": _combined,
                     "fingerprint": capture_fingerprint,
