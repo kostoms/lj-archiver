@@ -2274,6 +2274,27 @@ class YearEpubStore:
             self._conn = sqlite3.connect(str(self.db_path))
             self._conn.row_factory = sqlite3.Row
             self._conn.execute("PRAGMA foreign_keys=ON")
+            # Refuse an unsupported future schema BEFORE WAL or any
+            # executescript: such a database must stay untouched.
+            try:
+                has_meta = self._conn.execute(
+                    "SELECT 1 FROM sqlite_master"
+                    " WHERE type = 'table' AND name = 'meta'"
+                ).fetchone() is not None
+                early_version = (
+                    self._read_schema_version() if has_meta else None)
+            except sqlite3.Error:
+                early_version = None
+            if early_version is not None \
+                    and early_version not in EPUB_SUPPORTED_SCHEMA_VERSIONS:
+                self.close()
+                raise RuntimeError(
+                    f"EPUB database {self.db_path} has schema "
+                    f"version {early_version!r}; this version supports "
+                    f"{sorted(EPUB_SUPPORTED_SCHEMA_VERSIONS)}. "
+                    "Upgrade lj-archiver or rebuild the epub/ "
+                    "directory from scratch."
+                )
             # Multi-process hardening: another process may hold the
             # same yearly DB open and write concurrently, so wait
             # out lock contention (30s) instead of failing with
@@ -3159,54 +3180,63 @@ class YearEpubStore:
         rolls the promotion back."""
         if self._conn is None:
             return False
-        pending = self.get_pending_revision(post_id)
-        if pending is None:
-            return False
-        sha = hashlib.sha256(
-            (pending["html"] or "").encode("utf-8")).hexdigest()
-        has_table = self._pending_images_table_exists()
-        has_res_table = self._pending_resources_table_exists()
-        # Read the captured flags BEFORE clearing them below: the
-        # swap decisions must use the pending capture's own state.
-        try:
-            _cap_row = self._conn.execute(
-                "SELECT pending_images_captured FROM posts"
-                " WHERE id = ?", (post_id,)).fetchone()
-            captured_flag = _cap_row[0] if _cap_row else None
-        except sqlite3.Error:
-            captured_flag = None
-        try:
-            _res_cap_row = self._conn.execute(
-                "SELECT pending_resources_captured FROM posts"
-                " WHERE id = ?", (post_id,)).fetchone()
-            resources_captured_flag = (
-                _res_cap_row[0] if _res_cap_row else None)
-        except sqlite3.Error:
-            resources_captured_flag = None
-        try:
-            cols = self._table_columns("posts")
-        except sqlite3.Error:
-            cols = set()
-        sets = ["html = ?", "fingerprint = ?", "content_sha256 = ?",
-                "captured_at = ?", "pending_html = NULL",
-                "pending_fingerprint = NULL",
-                "pending_captured_at = NULL"]
-        params = [pending["html"], pending["fingerprint"], sha,
-                  pending["captured_at"] or _utc_now_iso()]
-        if "comments_status" in cols:
-            sets.append("comments_status = COALESCE(?, comments_status)")
-            params.append(pending.get("comments_status"))
-        if "pending_comments_status" in cols:
-            sets.append("pending_comments_status = NULL")
-        if "pending_images_captured" in cols:
-            sets.append("pending_images_captured = NULL")
-        if "pending_resources_captured" in cols:
-            sets.append("pending_resources_captured = NULL")
-        sets.append("last_checked_at = COALESCE(?, last_checked_at)")
-        params.append(checked_at)
-        params.append(post_id)
         try:
             with self.publish_transaction() as conn:
+                # Every pending read (html/fingerprint/captured_at,
+                # captured flags and posts columns) happens AFTER
+                # BEGIN IMMEDIATE on this connection, so a peer cannot
+                # replace the pending revision between these reads and
+                # the swap below.
+                pending = self.get_pending_revision(post_id)
+                if pending is None:
+                    return False
+                sha = hashlib.sha256(
+                    (pending["html"] or "").encode("utf-8")).hexdigest()
+                has_table = self._pending_images_table_exists()
+                has_res_table = self._pending_resources_table_exists()
+                # Read the captured flags BEFORE clearing them below:
+                # the swap decisions use this pending capture's state.
+                try:
+                    _cap_row = conn.execute(
+                        "SELECT pending_images_captured FROM posts"
+                        " WHERE id = ?", (post_id,)).fetchone()
+                    captured_flag = _cap_row[0] if _cap_row else None
+                except sqlite3.Error:
+                    captured_flag = None
+                try:
+                    _res_cap_row = conn.execute(
+                        "SELECT pending_resources_captured FROM posts"
+                        " WHERE id = ?", (post_id,)).fetchone()
+                    resources_captured_flag = (
+                        _res_cap_row[0] if _res_cap_row else None)
+                except sqlite3.Error:
+                    resources_captured_flag = None
+                try:
+                    cols = self._table_columns("posts")
+                except sqlite3.Error:
+                    cols = set()
+                sets = ["html = ?", "fingerprint = ?",
+                        "content_sha256 = ?", "captured_at = ?",
+                        "pending_html = NULL",
+                        "pending_fingerprint = NULL",
+                        "pending_captured_at = NULL"]
+                params = [pending["html"], pending["fingerprint"], sha,
+                          pending["captured_at"] or _utc_now_iso()]
+                if "comments_status" in cols:
+                    sets.append(
+                        "comments_status ="
+                        " COALESCE(?, comments_status)")
+                    params.append(pending.get("comments_status"))
+                if "pending_comments_status" in cols:
+                    sets.append("pending_comments_status = NULL")
+                if "pending_images_captured" in cols:
+                    sets.append("pending_images_captured = NULL")
+                if "pending_resources_captured" in cols:
+                    sets.append("pending_resources_captured = NULL")
+                sets.append(
+                    "last_checked_at = COALESCE(?, last_checked_at)")
+                params.append(checked_at)
+                params.append(post_id)
                 # The before-signature is read inside this same write
                 # transaction, so a peer's committed change cannot
                 # slip between the check and the mutation below.
@@ -4002,11 +4032,15 @@ class YearEpubStore:
             return
         with self._conn:
             old_row = self._conn.execute(
-                "SELECT status, resource_sha256 FROM post_resources"
+                "SELECT status, resource_sha256, role FROM post_resources"
                 " WHERE post_id = ? AND ordinal = ?",
                 (post_id, ordinal)).fetchone()
             if sha256_or_None and relative_path \
                     and self._resources_table_exists():
+                role = _RESOURCE_ROLE_STYLESHEET
+                if old_row is not None and old_row["role"] in (
+                        _RESOURCE_ROLE_STYLESHEET, _RESOURCE_ROLE_FONT):
+                    role = old_row["role"]
                 self._conn.execute(
                     """
                     INSERT OR IGNORE INTO resources
@@ -4016,7 +4050,7 @@ class YearEpubStore:
                     """,
                     (sha256_or_None, relative_path,
                      mime_type or "application/octet-stream",
-                     _RESOURCE_ROLE_STYLESHEET, size_bytes or 0),
+                     role, size_bytes or 0),
                 )
             sets = ["resource_sha256 = ?"]
             params = [sha256_or_None]
@@ -4535,6 +4569,50 @@ _EPUB_CSS_FONT_SRC_RE = re.compile(
     r"(?i)src\s*:\s*(?:url\s*\(\s*(?:'([^']*)'|\"([^\"]*)\""
     r"|([^)'\"]*))\s*\)|'([^']*)'|\"([^\"]*)\")")
 _EPUB_A_HREF_SAFE_SCHEMES = {"http", "https", "mailto"}
+_EPUB_CSS_BANNED_FUNCTIONS = (
+    "image-set(", "-webkit-image-set(", "-moz-image-set(",
+    "image(", "cross-fade(", "-webkit-cross-fade(", "src(",
+)
+
+
+def _epub_css_structural_problem(text):
+    """Reason a CSS fragment is structurally unsafe, else None.
+
+    Rejects CSS escapes outside quoted strings (they can hide
+    ``url()``, ``@import`` or a dangerous token from a literal
+    scanner) and resource-loading functions that bypass ``url()``
+    such as ``image-set()``. Escapes inside a quoted string are
+    allowed; any URL value there is still classified separately.
+    """
+    text = str(text or "")
+    lowered = text.lower()
+    for token in _EPUB_CSS_DANGEROUS_TOKENS:
+        if token in lowered:
+            return f"dangerous css token {token!r}"
+    for token in _EPUB_CSS_BANNED_FUNCTIONS:
+        if token in lowered:
+            return f"unsupported css function {token!r}"
+    quote = None
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if quote is not None:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in "\"'":
+            quote = ch
+            i += 1
+            continue
+        if ch == "\\":
+            return "css escape outside string"
+        i += 1
+    return None
 
 
 def _css_url_candidates(text):
@@ -4586,6 +4664,9 @@ def _epub_css_reference_problem(name, css_text, member_paths=None,
     "<style>", None for a packaged ``.css`` member).
     """
     suffix = f" in {where}" if where else ""
+    structural = _epub_css_structural_problem(css_text)
+    if structural:
+        return f"{name}: unsafe css construct{suffix}: {structural}"
     for value in _css_url_candidates(css_text):
         cls = _epub_css_ref_class(value, None, member_paths, source_member)
         if cls not in _EPUB_IMAGE_REF_SAFE_CLASSES:
@@ -4601,6 +4682,8 @@ def _epub_css_declaration_is_safe(declaration, available_stems=None,
     only its own declaration, so the safe declarations beside it
     survive untouched.
     """
+    if _epub_css_structural_problem(declaration):
+        return False
     for value in _css_url_candidates(declaration):
         cls = _epub_css_ref_class(value, available_stems, member_paths,
                                  source_member)
@@ -4792,10 +4875,8 @@ def _epub_css_chunk_is_safe(chunk) -> bool:
     other target (external, protocol-relative, ``file:``/``ftp:``/
     any other scheme, an unresolved local path) fails closed.
     """
-    lowered = chunk.lower()
-    for token in _EPUB_CSS_DANGEROUS_TOKENS:
-        if token in lowered:
-            return False
+    if _epub_css_structural_problem(chunk):
+        return False
     for value in _css_url_candidates(chunk):
         if _epub_css_ref_class(value) not in _EPUB_CSS_URL_SAFE_CLASSES:
             return False
@@ -5403,6 +5484,10 @@ def _validate_epub_book(path, expected_post_ids=()) -> tuple[bool, str]:
                 tag_name = tag.name.lower()
                 if tag_name == "img":
                     refs = [("src", tag.get("src"))]
+                    refs.extend(
+                        ("srcset", value)
+                        for value in _epub_srcset_values(
+                            tag.get("srcset")))
                 elif tag_name == "source":
                     refs = [
                         ("srcset", value)
