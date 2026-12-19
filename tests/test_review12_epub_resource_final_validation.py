@@ -162,13 +162,16 @@ def test_validate_epub_accepts_relative_member_paths(tmp_path):
     # A chapter in a sub-directory uses ``../`` references; each one
     # must resolve to a real ZIP member, including the newly scanned
     # video/audio src and the style attribute.
-    body = _wrap(
+    body = (
+        '<html><head>'
+        '<link rel="stylesheet" href="../styles/a.css"/>'
+        '</head><body>'
         '<img src="../images/x.png"/>'
         '<svg><image href="../images/x.png"/></svg>'
         '<video src="../media/clip.mp4"></video>'
         '<audio src="../media/audio.mp3"></audio>'
         '<div style="background-image:url(../images/x.png)">x</div>'
-        '<link rel="stylesheet" href="../styles/a.css"/>')
+        '</body></html>')
     book = tmp_path / "relative.epub"
     _tiny_book(book, body, LOCAL_MEMBERS, chapter="EPUB/text/chap.xhtml")
     ok, reason = lj_archiver._validate_epub_book(book)
@@ -255,7 +258,9 @@ def test_validate_epub_rejects_unsafe_css_and_a_hrefs(tmp_path, fragment):
 
 def test_validate_epub_rejects_dangling_css_link_href(tmp_path):
     book = tmp_path / "dangling.epub"
-    body = _wrap('<link rel="stylesheet" href="styles/missing.css"/>')
+    body = ('<html><head>'
+            '<link rel="stylesheet" href="styles/missing.css"/>'
+            '</head><body></body></html>')
     _tiny_book(book, body, LOCAL_MEMBERS)
     ok, reason = lj_archiver._validate_epub_book(book)
     assert not ok

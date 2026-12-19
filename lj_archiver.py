@@ -8106,15 +8106,16 @@ def _epub_smil_problem(name, tag, member_paths, embedded_stems,
 
 
 def _epub_scan_nested_document(name, text, member_paths, embedded_stems,
-                               depth, budget) -> str | None:
+                               depth, budget, manifest_paths=None):
     """Scan the HTML carried by a ``srcdoc`` attribute recursively."""
     return _epub_scan_member(
         f"{name} (srcdoc)", text, member_paths, embedded_stems,
-        depth=depth + 1, budget=budget)
+        depth=depth + 1, budget=budget,
+        manifest_paths=manifest_paths)
 
 
 def _epub_scan_member(name, text, member_paths, embedded_stems, *,
-                      depth=0, budget=None) -> str | None:
+                      depth=0, budget=None, manifest_paths=None) -> str | None:
     """First unsafe construct in one XHTML/HTML/SVG member, or ``None``.
 
     Parsing failures, nested-document depth, the shared node budget,
@@ -8159,7 +8160,7 @@ def _epub_scan_member(name, text, member_paths, embedded_stems, *,
         if srcdoc is not None:
             problem = _epub_scan_nested_document(
                 name, str(srcdoc), member_paths, embedded_stems,
-                depth, budget)
+                depth, budget, manifest_paths=manifest_paths)
             if problem is not None:
                 return problem
             return f"{name}: active srcdoc attribute is not allowed"
@@ -8182,6 +8183,10 @@ def _epub_scan_member(name, text, member_paths, embedded_stems, *,
                             "is not allowed")
             if "stylesheet" in rel_tokens:
                 href = tag.get("href")
+                if tag.find_parent("head") is None:
+                    return (
+                        f"{name}: unsafe stylesheet reference outside "
+                        "the XHTML head is not allowed")
                 if _epub_url_has_control(href):
                     return (f"{name}: unsafe href attribute "
                             f"(control characters): {href!r}")
@@ -8201,6 +8206,12 @@ def _epub_scan_member(name, text, member_paths, embedded_stems, *,
                     return (
                         f"{name}: stylesheet reference is not a .css "
                         f"member: {href!r}")
+                target = _epub_resolved_member(
+                    href, member_paths, name)
+                if manifest_paths and target not in manifest_paths:
+                    return (
+                        f"{name}: stylesheet reference is not in the "
+                        f"EPUB manifest: {href!r}")
         for attr in list(tag.attrs):
             attr_name = str(attr)
             local_attr = attr_name.lower().rsplit(":", 1)[-1]
@@ -8218,6 +8229,18 @@ def _epub_scan_member(name, text, member_paths, embedded_stems, *,
                         "style attribute")
                     if problem is not None:
                         return problem
+                    if manifest_paths:
+                        for ref in _css_discover_references(
+                                style_text, name,
+                                declarations_only=True):
+                            target = _epub_resolved_member(
+                                ref.value, member_paths, name)
+                            if target is not None \
+                                    and target not in manifest_paths:
+                                return (
+                                    f"{name}: style reference is not "
+                                    f"in the EPUB manifest: "
+                                    f"{ref.value!r}")
                 continue
             if local_attr in _EPUB_SVG_PRESENTATION_ATTRIBUTES:
                 problem = _epub_css_value_problem(
@@ -8236,11 +8259,34 @@ def _epub_scan_member(name, text, member_paths, embedded_stems, *,
                 member_paths=member_paths, source_member=name)
             if problem is not None:
                 return problem
+            if manifest_paths:
+                candidates = (_epub_srcset_values(value)
+                              if local_attr == "srcset"
+                              else [_epub_url_text(value)])
+                for candidate in candidates:
+                    target = _epub_resolved_member(
+                        candidate, member_paths, name)
+                    if target is not None \
+                            and target not in manifest_paths:
+                        return (
+                            f"{name}: reference is not in the EPUB "
+                            f"manifest: {candidate!r}")
         if local == "style":
+            style_text = tag.get_text()
             problem = _epub_css_reference_problem(
-                name, tag.get_text(), member_paths, name, "<style>")
+                name, style_text, member_paths, name, "<style>")
             if problem is not None:
                 return problem
+            if manifest_paths:
+                for ref in _css_discover_references(
+                        _epub_unwrap_style_cdata(style_text), name):
+                    target = _epub_resolved_member(
+                        ref.value, member_paths, name)
+                    if target is not None \
+                            and target not in manifest_paths:
+                        return (
+                            f"{name}: <style> reference is not in the "
+                            f"EPUB manifest: {ref.value!r}")
     return None
 
 
@@ -8501,6 +8547,26 @@ def _epub_validate_package(zf, opf_name, member_paths):
     return f"{opf_name}: nav item is not an XHTML document"
 
 
+def _epub_manifest_targets(zf, opf_name, member_paths):
+    """Manifest href targets of one package, or an empty set."""
+    try:
+        raw = zf.read(opf_name)
+        soup = _epub_parse_xml(raw.decode("utf-8"))
+    except (OSError, KeyError, UnicodeDecodeError,
+            zipfile.BadZipFile):
+        return set()
+    targets = set()
+    for item in soup.find_all(True):
+        if _epub_local_name(item.name) != "item":
+            continue
+        href = item.get("href")
+        target = _epub_zip_member_for_path(
+            href, member_paths, opf_name)
+        if target is not None:
+            targets.add(target)
+    return targets
+
+
 def _epub_canonical_image_url(value, available_by_stem) -> str | None:
     """Canonical ``images/<stored>`` name for a known image stem."""
     if _epub_url_has_control(value):
@@ -8700,6 +8766,8 @@ def _validate_epub_book(path, expected_post_ids=()) -> tuple[bool, str]:
         problem = _epub_validate_package(zf, opf_name, member_paths)
         if problem is not None:
             return False, problem
+        manifest_targets = _epub_manifest_targets(
+            zf, opf_name, member_paths)
         for name in names:
             if name.lower().endswith((".xhtml", ".html", ".svg")):
                 try:
@@ -8707,7 +8775,8 @@ def _validate_epub_book(path, expected_post_ids=()) -> tuple[bool, str]:
                 except (OSError, KeyError, zipfile.BadZipFile) as e:
                     return False, f"unreadable chapter {name}: {e}"
                 problem = _epub_scan_member(
-                    name, text, member_paths, embedded_stems)
+                    name, text, member_paths, embedded_stems,
+                    manifest_paths=manifest_targets)
                 if problem is not None:
                     return False, problem
                 continue
@@ -8721,6 +8790,21 @@ def _validate_epub_book(path, expected_post_ids=()) -> tuple[bool, str]:
                 name, text, member_paths, name)
             if problem is not None:
                 return False, problem
+            # Every local CSS reference must be manifested, not merely
+            # present in the ZIP (review13 #31).
+            for ref in _css_discover_references(text, name):
+                if ref.kind not in ("url", "import", "src-string"):
+                    continue
+                if _is_data_uri(ref.value) or str(
+                        ref.value or "").strip().startswith("#"):
+                    continue
+                target = _epub_resolved_member(
+                    ref.value, member_paths, name)
+                if manifest_targets and target is not None \
+                        and target not in manifest_targets:
+                    return False, (
+                        f"{name}: css reference is not in the EPUB "
+                        f"manifest: {ref.value!r}")
     return True, "ok"
 
 
@@ -8997,9 +9081,92 @@ def build_year_epub(base_dir, username, year, expected_post_ids) -> dict:
                         # hash is added once, and a row that cannot be
                         # packaged is counted as unavailable instead of
                         # leaking a reference.
-                        resource_links = []
-                        for row in catalog["post_rows"].get(
-                                post["id"]) or []:
+                        post_rows = catalog["post_rows"].get(
+                            post["id"]) or []
+                        style_rows = [
+                            row for row in post_rows
+                            if row["role"] == _RESOURCE_ROLE_STYLESHEET]
+                        style_by_url = {}
+                        for row in style_rows:
+                            for value in (
+                                    row.get("source_url"),
+                                    row.get("final_url"),
+                                    row.get("base_url")):
+                                key = _resource_url_key(value)
+                                if key:
+                                    style_by_url.setdefault(key, row)
+                        packaged_memo = {}
+
+                        def _add_css_member(packaged):
+                            member = _epub_packaged_css_member_name(
+                                packaged)
+                            if member not in added_resources:
+                                item = epub.EpubItem(
+                                    uid=f"style_{member}",
+                                    file_name=member,
+                                    media_type="text/css",
+                                    content=packaged.encode("utf-8"))
+                                book.add_item(item)
+                                added_resources.add(member)
+                            return member
+
+                        def _package_style_row(row, stack, depth=0):
+                            if depth > _CSS_IMPORT_MAX_DEPTH:
+                                return None
+                            info = catalog["resources"].get(
+                                str(row.get("sha256"))) or {}
+                            data = info.get("data")
+                            if not row.get("packageable") \
+                                    or data is None:
+                                return None
+                            base_url = (row.get("final_url")
+                                        or row.get("base_url")
+                                        or row.get("source_url") or "")
+                            memo_key = (str(row.get("sha256")), base_url)
+                            if memo_key in packaged_memo:
+                                return packaged_memo[memo_key]
+                            if memo_key in stack:
+                                return None
+                            text, _encoding = _css_decode_resource_bytes(
+                                data, row.get("charset"))
+
+                            def resolve(ref, _row=row):
+                                key = _resource_url_key(
+                                    ref.resolved_url)
+                                if ref.kind == "import":
+                                    child = style_by_url.get(key)
+                                    if child is None or child is _row:
+                                        return None
+                                    child_member = _package_style_row(
+                                        child, stack | {memo_key},
+                                        depth + 1)
+                                    if not child_member:
+                                        return None
+                                    catalog["member_paths"].add(
+                                        "EPUB/" + child_member)
+                                    return _epub_member_relative_ref(
+                                        "styles/0.css", child_member)
+                                target = catalog["url_members"].get(key)
+                                if not target:
+                                    return None
+                                return _epub_member_relative_ref(
+                                    "styles/0.css", target)
+
+                            rewritten = _css_rewrite_references(
+                                text, resolve, base_url=base_url)
+                            packaged = _safe_epub_css(
+                                rewritten,
+                                member_paths=catalog["member_paths"],
+                                source_member="EPUB/styles/0.css",
+                                allow_import=True)
+                            if not packaged.strip():
+                                return None
+                            member = _add_css_member(packaged)
+                            packaged_memo[memo_key] = member
+                            return member
+
+                        chapter_links = set()
+                        for row in post_rows:
                             if row["status"] != "downloaded":
                                 resources_unavailable += 1
                                 continue
@@ -9029,9 +9196,6 @@ def build_year_epub(base_dir, username, year, expected_post_ids) -> dict:
                                     added_resources.add(member)
                                 continue
                             if role == _RESOURCE_ROLE_FONT:
-                                # A font is bytes, not CSS: nothing to
-                                # sanitize, and the manifest carries the
-                                # sniffed media type.
                                 if member not in added_resources:
                                     item = epub.EpubItem(
                                         uid=f"font_{row['sha256']}",
@@ -9041,30 +9205,73 @@ def build_year_epub(base_dir, username, year, expected_post_ids) -> dict:
                                     book.add_item(item)
                                     added_resources.add(member)
                                 continue
-                            packaged = _epub_package_stylesheet(
-                                data.decode("utf-8", "replace"),
-                                base_url=(row["final_url"]
-                                          or row["source_url"]),
-                                url_members=catalog["url_members"],
-                                member_paths=catalog["member_paths"])
-                            if not packaged.strip():
-                                # Everything the scanner accepted was
-                                # unsafe: no member and no link.
+                            if row.get("source_stylesheet") \
+                                    or row.get("disabled") \
+                                    or row.get("alternate"):
+                                # Imported/disabled/alternate sheets are
+                                # not top-level links; imports are
+                                # packaged through their parent.
+                                if row.get("source_stylesheet"):
+                                    _package_style_row(row, set())
+                                continue
+                            packaged_member = _package_style_row(row, set())
+                            if not packaged_member:
                                 resources_unavailable += 1
                                 continue
-                            member = _epub_packaged_css_member_name(
-                                packaged)
-                            if member not in resource_links:
-                                resource_links.append(member)
-                            if member in added_resources:
+                            link_key = (packaged_member,
+                                        row.get("media") or "")
+                            if link_key in chapter_links:
                                 continue
-                            added_resources.add(member)
-                            item = epub.EpubItem(
-                                uid=f"style_{member}",
-                                file_name=member,
-                                media_type="text/css",
-                                content=packaged.encode("utf-8"))
-                            book.add_item(item)
+                            chapter_links.add(link_key)
+                            link_kwargs = {
+                                "href": packaged_member,
+                                "rel": "stylesheet",
+                                "type": "text/css",
+                            }
+                            if row.get("media"):
+                                link_kwargs["media"] = row["media"]
+                            chapter.add_link(**link_kwargs)
+
+                        # Legacy/no-metadata fallback: stored inline
+                        # <style> CSS is packaged in its historical
+                        # position (after captured sheets) only when the
+                        # capture did not already store an inline style
+                        # association.
+                        has_inline_row = any(
+                            str(row.get("source_url") or "").startswith(
+                                "inline:")
+                            for row in style_rows)
+                        if not has_inline_row:
+                            default_style_css = _epub_style_css_text(
+                                post.get("html") or "")
+                            for block in _epub_style_css_blocks(
+                                    post.get("html") or "",
+                                    base_url=post.get("url") or "",
+                                    source_member="styles/0.css",
+                                    url_members=catalog["url_members"],
+                                    member_paths=catalog["member_paths"]):
+                                style_css = block["css_text"]
+                                css_name = _epub_css_member_name(style_css)
+                                if css_name not in added_css:
+                                    item = epub.EpubItem(
+                                        uid=("style_"
+                                             f"{_epub_css_digest(style_css)}"),
+                                        file_name=css_name,
+                                        media_type="text/css",
+                                        content=style_css.encode("utf-8"),
+                                    )
+                                    book.add_item(item)
+                                    added_css.add(css_name)
+                                if style_css != default_style_css:
+                                    added_resources.add(css_name)
+                                link_kwargs = {
+                                    "href": css_name,
+                                    "rel": "stylesheet",
+                                    "type": "text/css",
+                                }
+                                if block["media"]:
+                                    link_kwargs["media"] = block["media"]
+                                chapter.add_link(**link_kwargs)
 
                         def _rewrite(match, _avail=available_by_stem):
                             quote, name = match.group(1), match.group(2)
@@ -9089,42 +9296,6 @@ def build_year_epub(base_dir, username, year, expected_post_ids) -> dict:
                                         _img_candidate_values(_tag)) \
                                         and _tag.get("src"):
                                     failed_set.add(_tag.get("src"))
-                        # review12 #24 P6/M3: the post's own CSS is
-                        # captured from the stored fragment BEFORE
-                        # sanitize_xhtml removes its <style> elements,
-                        # so the stored html stays byte-identical.
-                        default_style_css = _epub_style_css_text(
-                            post.get("html") or "")
-                        style_css = _epub_style_css_text(
-                            post.get("html") or "",
-                            base_url=post.get("url") or "",
-                            source_member="styles/0.css",
-                            url_members=catalog["url_members"],
-                            member_paths=catalog["member_paths"])
-                        style_link = ""
-                        if style_css.strip():
-                            # One member per content hash: the same
-                            # stylesheet in 200 posts is one file and
-                            # one manifest entry (review12 §4). A body
-                            # whose packaged text gained member refs
-                            # (only possible with #26 context) counts
-                            # as an embedded resource; ref-free inline
-                            # CSS keeps the review12 counter behavior.
-                            css_name = _epub_css_member_name(style_css)
-                            if css_name not in added_css:
-                                item = epub.EpubItem(
-                                    uid=f"style_{_epub_css_digest(style_css)}",
-                                    file_name=css_name,
-                                    media_type="text/css",
-                                    content=style_css.encode("utf-8"),
-                                )
-                                book.add_item(item)
-                                added_css.add(css_name)
-                            if style_css != default_style_css:
-                                added_resources.add(css_name)
-                            style_link = (
-                                '<link rel="stylesheet" type="text/css" '
-                                f'href="{css_name}"/>')
                         post_html = re.sub(
                             r'''src\s*=\s*(["'])(?:\./)?images/([^"\']+)\1''',
                             _rewrite,
@@ -9243,16 +9414,13 @@ def build_year_epub(base_dir, username, year, expected_post_ids) -> dict:
                                 base_url=post.get("url") or "",
                                 url_members=catalog["url_members"]):
                             post_html = str(dom)
-                        # Captured stylesheets are linked in capture
-                        # order, so the fragment's own CSS (emitted
-                        # last) still wins the cascade.
-                        style_links = "".join(
-                            '<link rel="stylesheet" type="text/css" '
-                            f'href="{name}"/>' for name in resource_links)
+                        # Stylesheet links are attached through
+                        # EbookLib's chapter API (head), never as raw
+                        # body <link> elements (review13 #31).
                         chapter.content = f"""
                         <h1>{html.escape(post.get('title') or '')}</h1>
                         <p><em>{html.escape(post.get('date') or '')}</em></p>
-                        {post_html}{style_links}{style_link}
+                        {post_html}
                     """
                         book.add_item(chapter)
                         chapters.append(chapter)
