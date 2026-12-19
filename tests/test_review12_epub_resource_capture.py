@@ -891,10 +891,10 @@ def test_record_resource_result_retry_only_does_not_bump(tmp_path):
         rows = _post_resources(tmp_path, pid)
         assert rows[0]["attempt_count"] == 2
         assert rows[0]["kind"] == "transient"
-        # A status change IS book-visible: it bumps.
+        # A failed -> failed status change packages nothing: no bump.
         lj_archiver.record_resource_result(
             store, pid, 1, status="skipped", error="gone")
-        assert store.source_generation() == gen + 1
+        assert store.source_generation() == gen
         # A recovered hash IS book-visible: it bumps again.
         gen = store.source_generation()
         lj_archiver.record_resource_result(

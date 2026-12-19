@@ -1393,21 +1393,26 @@ CREATE TABLE IF NOT EXISTS pending_post_images (
 # CREATE ... IF NOT EXISTS, run on each create=True open exactly like
 # pending_post_images above, so a legacy DB opens with zero resource
 # rows and behaves as it did before. resources is the content
-# addressed pool for non-image media (stylesheet/font) under
-# epub-data/styles/ and epub-data/fonts/; post_resources is the
-# per-post association (ordinal = capture load order, diagnostic
-# only); pending_post_resources mirrors the H1/H5 pending-image
-# design so promotion never pairs new html with the old revision's
-# stylesheets. Deliberate omission (plan §1): NO rows for images
-# referenced from captured CSS — the page's own <img> traffic is
-# already recorded in post_images by source_url, so a url() that
-# names one resolves there at packaging time and anything else is
-# dropped, which keeps the network surface and the DB growth bounded
-# by what the page already fetched.
+# addressed pool for non-post media (stylesheet/font and, since #26,
+# CSS-only image) under epub-data/styles/, epub-data/fonts/ and the
+# existing epub-data/images/; post_resources is the per-post
+# association (ordinal = capture load order, diagnostic only);
+# pending_post_resources mirrors the H1/H5 pending-image design so
+# promotion never pairs new html with the old revision's stylesheets.
+# post_images stays chapter-image-only: a CSS background image is not
+# a chapter image slot and never perturbs chapter ordinals or alt text.
 _RESOURCE_ROLE_STYLESHEET = "stylesheet"
 _RESOURCE_ROLE_FONT = "font"
+_RESOURCE_ROLE_IMAGE = "image"
 _RESOURCE_ROLES = frozenset(
-    {_RESOURCE_ROLE_STYLESHEET, _RESOURCE_ROLE_FONT})
+    {_RESOURCE_ROLE_STYLESHEET, _RESOURCE_ROLE_FONT,
+     _RESOURCE_ROLE_IMAGE})
+
+
+def _normalize_resource_role(role, default=_RESOURCE_ROLE_STYLESHEET) -> str:
+    """Role when it is in _RESOURCE_ROLES, else default."""
+    return role if role in _RESOURCE_ROLES else default
+
 
 _RESOURCES_TABLE_DDL = """
 CREATE TABLE IF NOT EXISTS resources (
@@ -1613,6 +1618,19 @@ _IMAGE_EXTS_BY_MIME = {
     "image/webp": {".webp"}, "image/bmp": {".bmp"},
     "image/x-bmp": {".bmp"},
 }
+
+
+def _image_ext_for_mime(mime) -> str:
+    """Whitelisted image extension for a declared media type.
+
+    An unknown type gets ``.bin``: an opaque binary that the packager
+    refuses rather than names (review12 §4).
+    """
+    text = str(mime or "").split(";")[0].strip().lower()
+    allowed = _IMAGE_EXTS_BY_MIME.get(text)
+    if allowed:
+        return sorted(allowed)[0]
+    return ".bin"
 
 
 def _validate_image_content(data, declared_mime=None):
@@ -1948,10 +1966,22 @@ def _resource_mime_for_role(role, data: bytes):
     """Canonical mime for captured bytes of one role (None if not)."""
     if role == _RESOURCE_ROLE_STYLESHEET:
         return "text/css"
+    if role == _RESOURCE_ROLE_IMAGE:
+        ext = _sniff_image_ext(data)
+        return _IMAGE_MIME_BY_EXT.get(ext) if ext else None
     for _signature, _ext, mime in _FONT_SIGNATURES:
         if data[:len(_signature)] == _signature:
             return mime
     return None
+
+
+def _resource_byte_cap(role) -> int:
+    """Per-role byte cap for one captured resource body."""
+    if role == _RESOURCE_ROLE_FONT:
+        return MAX_FONT_BYTES
+    if role == _RESOURCE_ROLE_IMAGE:
+        return MAX_IMAGE_BYTES
+    return MAX_CSS_BYTES
 
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
@@ -2102,6 +2132,9 @@ def _pdf_bytes_present(path) -> bool:
 
 _UNSET_SENTINEL = object()
 
+# #26: one retry pass fetches at most this many due resource rows.
+MAX_RESOURCE_RETRIES_PER_RUN = 200
+
 
 def _image_row_due(row, include_permanent, now_dt) -> bool:
     """Due-for-retry predicate for one post_images row dict."""
@@ -2118,6 +2151,18 @@ def _image_row_due(row, include_permanent, now_dt) -> bool:
         return True
     moment = now_dt or datetime.datetime.now(datetime.timezone.utc)
     return due_dt <= moment
+
+
+def _resource_row_due(row, include_permanent, now_dt) -> bool:
+    """Due-for-retry predicate for one post_resources row dict.
+
+    ``skipped`` rows are never retried (they were deliberately not
+    fetched); permanent/blocked rows only with ``include_permanent``;
+    everything else follows the image due-time rule.
+    """
+    if row.get("status") == "skipped":
+        return False
+    return _image_row_due(row, include_permanent, now_dt)
 
 
 def _image_kind_and_retry(status, error, attempts):
@@ -2497,8 +2542,10 @@ class YearEpubStore:
         SHA-256 and local media path, and every resource row that is
         actually packaged (a ``downloaded`` row whose content SHA-256
         and content-addressed media name resolve to a real member), by
-        role, content SHA-256, local media path and declared media
-        type.
+        role, content SHA-256, local media path, declared media type
+        and normalized source/final URL: a recovered or renamed
+        resource and a URL mapping change both alter what the build
+        can rewrite.
 
         Deliberately excluded, because the builder never reads them:
         ``captured_at``, ``fingerprint``, ``last_checked_at``,
@@ -2527,31 +2574,41 @@ class YearEpubStore:
             return None
         images = conn.execute(
             "SELECT pi.ordinal, pi.status, pi.image_sha256,"
-            " im.relative_path"
+            " im.relative_path, pi.source_url"
             " FROM post_images pi"
             " LEFT JOIN images im ON im.sha256 = pi.image_sha256"
             " WHERE pi.post_id = ?"
             " ORDER BY pi.ordinal", (post_id,)).fetchall()
         image_sig = tuple(
-            (int(r[0]), r[1], r[2], r[3]) for r in images)
+            (int(r[0]), r[1], r[2], r[3],
+             _resource_url_key(r[4])
+             if r[1] == "downloaded" and r[3] else "")
+            for r in images)
         resource_sig = ()
         if self._post_resources_table_exists():
             rows = conn.execute(
                 "SELECT pr.ordinal, pr.role, pr.status,"
-                " pr.resource_sha256, rs.relative_path, pr.mime_type"
+                " pr.resource_sha256, rs.relative_path, pr.mime_type,"
+                " pr.source_url, pr.final_url"
                 " FROM post_resources pr"
                 " LEFT JOIN resources rs"
                 " ON rs.sha256 = pr.resource_sha256"
                 " WHERE pr.post_id = ?"
                 " ORDER BY pr.ordinal", (post_id,)).fetchall()
             packaged = []
-            for ordinal, role, status, sha, rel, mime in rows:
+            for (ordinal, role, status, sha, rel, mime,
+                    source_url, final_url) in rows:
                 if status != "downloaded":
                     continue
-                if _epub_resource_member_name(sha, rel) is None:
+                member_role = (role if role == _RESOURCE_ROLE_IMAGE
+                               else None)
+                if _epub_resource_member_name(
+                        sha, rel, member_role) is None:
                     continue
                 packaged.append(
-                    (int(ordinal), role, sha, rel, mime))
+                    (int(ordinal), role, sha, rel, mime,
+                     _resource_url_key(source_url),
+                     _resource_url_key(final_url)))
             resource_sig = tuple(packaged)
         return (row[0], int(row[1] or 0), row[2], row[3], row[4],
                 row[5], image_sig, resource_sig)
@@ -2744,7 +2801,7 @@ class YearEpubStore:
         accepted as-is and resolved against the resources pool."""
         rows = []
         for rec in resources or []:
-            role = rec.get("role") or _RESOURCE_ROLE_STYLESHEET
+            role = _normalize_resource_role(rec.get("role"))
             sha = rec.get("sha256") or rec.get("resource_sha256")
             relative_path = rec.get("relative_path")
             mime = rec.get("mime_type")
@@ -3128,10 +3185,12 @@ class YearEpubStore:
             " FROM pending_post_resources WHERE post_id = ?"
             " AND resource_sha256 IS NOT NULL", (post_id,)).fetchall()
         for sha, role, mime, size in rows:
-            role = role if role in _RESOURCE_ROLES \
-                else _RESOURCE_ROLE_STYLESHEET
+            role = _normalize_resource_role(role)
             if role == _RESOURCE_ROLE_STYLESHEET:
                 relative_path = f"styles/{sha}.css"
+            elif role == _RESOURCE_ROLE_IMAGE:
+                relative_path = (
+                    f"images/{sha}{_image_ext_for_mime(mime)}")
             else:
                 relative_path = (
                     f"fonts/{sha}{_font_ext_for_mime(mime)}")
@@ -3367,6 +3426,8 @@ class YearEpubStore:
         media (a read-only store may still answer the question)."""
         if role == _RESOURCE_ROLE_FONT:
             return self.fonts_dir
+        if role == _RESOURCE_ROLE_IMAGE:
+            return self.media_dir
         return self.styles_dir
 
     def _resources_table_exists(self) -> bool:
@@ -3397,19 +3458,20 @@ class YearEpubStore:
     def store_resource_bytes(self, data: bytes, role,
                              local_name: str = "",
                              source_url: str = "") -> dict:
-        """Store captured stylesheet/font bytes, deduplicated by
-        SHA-256.
+        """Store captured resource bytes, deduplicated by SHA-256.
 
         Returns {"sha256", "relative_path", "mime_type", "size_bytes"}
-        with relative_path 'styles/<sha>.css' or 'fonts/<sha>.<ext>'.
-        Mirrors store_image_bytes: an existing resources row's
-        relative_path wins; otherwise the extension comes from the
-        font magic bytes (then the URL's whitelisted extension), and
-        a file whose bytes do not match its hash is atomically
-        rewritten (same-size corruption must stay recoverable).
+        with relative_path 'styles/<sha>.css', 'fonts/<sha>.<ext>' or
+        (for the CSS-only image role) 'images/<sha>.<ext>'. Mirrors
+        store_image_bytes: an existing resources row's relative_path
+        wins; an image whose SHA-256 is already in the legacy images
+        pool reuses that row's file and media type; otherwise the
+        extension comes from the magic bytes (then the URL's
+        whitelisted extension), and a file whose bytes do not match its
+        hash is atomically rewritten (same-size corruption must stay
+        recoverable).
         """
-        role = role if role in _RESOURCE_ROLES \
-            else _RESOURCE_ROLE_STYLESHEET
+        role = _normalize_resource_role(role)
         sha = hashlib.sha256(data).hexdigest()
         basis = local_name or source_url
         mime = (_resource_mime_for_role(role, data)
@@ -3427,6 +3489,25 @@ class YearEpubStore:
         if existing is not None and existing["relative_path"]:
             relative_path = existing["relative_path"]
             mime = existing["mime_type"] or mime
+        elif role == _RESOURCE_ROLE_IMAGE:
+            pool_row = None
+            if self._conn is not None:
+                try:
+                    pool_row = self._conn.execute(
+                        "SELECT relative_path, mime_type FROM images"
+                        " WHERE sha256 = ?", (sha,),
+                    ).fetchone()
+                except sqlite3.Error:
+                    pool_row = None
+            pool_path = (pool_row["relative_path"]
+                         if pool_row is not None else "")
+            if pool_row is not None and str(pool_path).startswith(
+                    "images/"):
+                relative_path = pool_path
+                mime = pool_row["mime_type"] or mime
+            else:
+                ext = _sniff_image_ext(data) or _image_ext(basis, mime)
+                relative_path = f"images/{sha}{ext}"
         else:
             if role == _RESOURCE_ROLE_STYLESHEET:
                 relative_path = f"styles/{sha}.css"
@@ -3519,10 +3600,11 @@ class YearEpubStore:
         replaces them (capture upserts pass explicit lists).
 
         review12 #24 §7: ``resource_records`` carries the same
-        tri-state for the captured stylesheet/font rows and never
-        touches the html (a stylesheet is a structural association,
-        not markup): None preserves post_resources, [] clears them,
-        a list replaces them. Records are shaped like image records
+        tri-state for the captured stylesheet/font/CSS-image rows and
+        never touches the html (a stylesheet is a structural
+        association, not markup): None preserves post_resources, []
+        clears them, a list replaces them. Records are shaped like
+        image records
         ({"ordinal","source_url","final_url","role","status","data",
         ...}) so their bytes are stored through the same
         media-before-transaction rule. A missing post_resources
@@ -3591,7 +3673,7 @@ class YearEpubStore:
         preserve_resources = resource_records is None
         resource_rows = []
         for rec in (resource_records or []):
-            role = rec.get("role") or _RESOURCE_ROLE_STYLESHEET
+            role = _normalize_resource_role(rec.get("role"))
             row = {
                 "ordinal": int(rec.get("ordinal") or 0),
                 "role": role,
@@ -3909,6 +3991,43 @@ class YearEpubStore:
                 due.append(row)
         return due
 
+    def pending_resource_retries(self, post_id=None, *,
+                                 include_permanent=False, now=None):
+        """Failed resource rows due for retry (optionally for one post).
+
+        Covers every role in ``post_resources`` with the
+        ``get_post()['resources']`` row shape (the pool join included).
+        ``skipped`` rows are never selected; permanent/blocked rows
+        (and legacy ``unavailable`` rows with kind NULL) only with
+        ``include_permanent=True``; the rest use the image due-time
+        rule. A missing table/connection yields ``[]``.
+        """
+        if self._conn is None \
+                or not self._post_resources_table_exists():
+            return []
+        sql = ("SELECT pr.*, rs.relative_path,"
+               " rs.mime_type AS pool_mime"
+               " FROM post_resources pr"
+               " LEFT JOIN resources rs"
+               " ON rs.sha256 = pr.resource_sha256"
+               " WHERE pr.status != 'downloaded'")
+        params = ()
+        if post_id is not None:
+            sql += " AND pr.post_id = ?"
+            params = (post_id,)
+        sql += " ORDER BY pr.post_id, pr.ordinal"
+        try:
+            rows = self._conn.execute(sql, params).fetchall()
+        except sqlite3.Error:
+            return []
+        now_dt = _parse_iso_datetime(now) if now is not None else None
+        due = []
+        for r in rows:
+            row = dict(r)
+            if _resource_row_due(row, include_permanent, now_dt):
+                due.append(row)
+        return due
+
     def downloaded_md_failed_rows(self, post_id=None) -> list:
         """Downloaded rows whose MD copy failed (H5 marker).
 
@@ -4039,9 +4158,8 @@ class YearEpubStore:
             if sha256_or_None and relative_path \
                     and self._resources_table_exists():
                 role = _RESOURCE_ROLE_STYLESHEET
-                if old_row is not None and old_row["role"] in (
-                        _RESOURCE_ROLE_STYLESHEET, _RESOURCE_ROLE_FONT):
-                    role = old_row["role"]
+                if old_row is not None:
+                    role = _normalize_resource_role(old_row["role"])
                 self._conn.execute(
                     """
                     INSERT OR IGNORE INTO resources
@@ -4086,10 +4204,17 @@ class YearEpubStore:
                 " WHERE post_id = ? AND ordinal = ?",
                 params,
             )
-            if cur.rowcount > 0 and old_row is not None and (
-                    (status is not None
-                     and status != old_row["status"])
-                    or sha256_or_None != old_row["resource_sha256"]):
+            old_visible = old_row is not None and (
+                old_row["status"] == "downloaded")
+            new_status = (status if status is not None
+                          else (old_row["status"]
+                                if old_row is not None else None))
+            new_visible = new_status == "downloaded"
+            visible_change = old_visible != new_visible or (
+                new_visible and old_row is not None
+                and sha256_or_None != old_row["resource_sha256"])
+            if cur.rowcount > 0 and old_row is not None \
+                    and visible_change:
                 self._bump_source_generation(self._conn)
 
     def rewrite_post_image_src(self, post_id, source_url,
@@ -4387,6 +4512,134 @@ async def retry_pending_epub_images(base_dir, checkpoint) -> dict:
 
 
 
+async def retry_pending_epub_resources(base_dir, checkpoint) -> dict:
+    """Locally retry due failed EPUB resources from stored URLs.
+
+    Uses the same pinned downloader/retry policy as the image retry,
+    covers every resource role, never fetches ``skipped``,
+    permanent/blocked rows, re-validates bytes against the per-role
+    cap and the shared content rules, stores bytes before flipping the
+    row, and stops after ``MAX_RESOURCE_RETRIES_PER_RUN`` fetches.
+    Returns {"retried", "recovered", "still_failed",
+    "recovered_years"} exactly like retry_pending_epub_images.
+    """
+    counts = {"retried": 0, "recovered": 0, "still_failed": 0,
+              "recovered_years": set()}
+    by_year: dict[int, list[dict]] = {}
+    for post in checkpoint.get("posts") or []:
+        if not isinstance(post, dict):
+            continue
+        try:
+            year = int(str(post.get("date") or "")[:4])
+        except (TypeError, ValueError):
+            continue
+        by_year.setdefault(year, []).append(post)
+
+    def mark_permanent(store, post_id, row, error, attempts):
+        store.record_resource_result(
+            post_id, row["ordinal"], None, "unavailable", error,
+            attempts, kind="permanent", next_retry_at=None)
+        counts["still_failed"] += 1
+
+    for year in sorted(by_year):
+        if not epub_db_path(base_dir, year).exists():
+            continue
+        try:
+            store = YearEpubStore(base_dir, year, create=True)
+        except sqlite3.Error:
+            continue
+        with store:
+            for post in by_year[year]:
+                post_id = epub_entry_id(
+                    str(post.get("url") or ""),
+                    str(post.get("title") or ""),
+                    f"{post.get('date') or ''} "
+                    f"{post.get('time') or '00:00'}",
+                )
+                try:
+                    ok, _ = store.verify_post(post_id)
+                    pending = (store.pending_resource_retries(post_id)
+                               if ok else [])
+                except sqlite3.Error:
+                    continue
+                for row in pending:
+                    if counts["retried"] >= \
+                            MAX_RESOURCE_RETRIES_PER_RUN:
+                        return counts
+                    src = row.get("source_url") or ""
+                    attempts = int(row.get("attempt_count") or 0)
+                    prior_next = row.get("next_retry_at")
+                    reason = _resource_url_policy(src)
+                    if reason:
+                        mark_permanent(store, post_id, row, reason,
+                                       attempts)
+                        continue
+                    counts["retried"] += 1
+                    outcome = await _fetch_image(src)
+                    attempts += int(outcome.get("attempts") or 0)
+                    role = _normalize_resource_role(row.get("role"))
+                    status = outcome.get("status")
+                    data = outcome.get("data")
+                    if status == "downloaded":
+                        invalid = None
+                        if not isinstance(data, (bytes, bytearray)):
+                            invalid = "downloaded body is not bytes"
+                        elif len(data) > _resource_byte_cap(role):
+                            invalid = (
+                                "resource too large "
+                                f"(> {_resource_byte_cap(role)} bytes)")
+                        else:
+                            ok, _mime, verdict = \
+                                _validate_resource_content(
+                                    bytes(data), role,
+                                    outcome.get("declared_mime"))
+                            if not ok:
+                                invalid = (
+                                    f"invalid resource content: "
+                                    f"{verdict}")
+                        if invalid is not None:
+                            mark_permanent(store, post_id, row,
+                                           invalid, attempts)
+                            continue
+                        info = store.store_resource_bytes(
+                            bytes(data), role, "", src)
+                        store.record_resource_result(
+                            post_id, row["ordinal"], info["sha256"],
+                            "downloaded", "", attempts,
+                            info["mime_type"], info["size_bytes"],
+                            info["relative_path"],
+                            kind=None, next_retry_at=None)
+                        counts["recovered"] += 1
+                        counts["recovered_years"].add(year)
+                        continue
+                    error = outcome.get("error") or "retry failed"
+                    kind, nxt = _image_kind_and_retry(
+                        status, error, attempts)
+                    lowered = str(error).lower()
+                    if kind == "blocked" or any(
+                            marker in lowered for marker in
+                            ("blocked", "non-public", "refused")):
+                        kind, nxt = "permanent", None
+                    if kind == "permanent":
+                        mark_permanent(store, post_id, row, error,
+                                       attempts)
+                        continue
+                    if prior_next is None and row.get("kind") == kind:
+                        # The row already carried this classification
+                        # without a schedule (a failed capture): keep
+                        # it immediately retryable instead of parking
+                        # it behind a backoff the capture never set.
+                        # A new kind, or an existing schedule, gets
+                        # the normal backoff.
+                        nxt = None
+                    store.record_resource_result(
+                        post_id, row["ordinal"], None,
+                        "retryable_failed", error, attempts,
+                        kind=kind, next_retry_at=nxt)
+                    counts["still_failed"] += 1
+    return counts
+
+
 # -------------------- Yearly EPUB book building --------------------
 # Image references inside a chapter are classified, not
 # string-prefix matched: embedded in-book resources, inline data
@@ -4502,6 +4755,47 @@ def _epub_resolved_member(value, member_paths, source_member) -> str | None:
         segments.append(segment)
     resolved = "/".join(segments)
     return resolved if resolved and resolved in member_paths else None
+
+
+def _epub_member_relative_ref(source_member, target_member) -> str:
+    """Relative reference from one book member to another.
+
+    Both members are book-relative (an optional leading ``EPUB/`` is
+    ignored). ``styles/a.css`` -> ``images/x.png`` becomes
+    ``../images/x.png`` and ``abc.xhtml`` -> ``images/x.png`` stays
+    ``images/x.png``. A member whose ``..`` segments leave the book
+    raises ``ValueError``: a packaged reference must never escape.
+    """
+    def segments(member):
+        raw = str(member or "").strip()
+        if raw.startswith("/"):
+            raise ValueError(f"absolute member refused: {member!r}")
+        if raw.startswith("EPUB/"):
+            raw = raw[len("EPUB/"):]
+        parts = []
+        for part in raw.split("/"):
+            if part in ("", "."):
+                continue
+            if part == "..":
+                if not parts:
+                    raise ValueError(
+                        f"member leaves the book: {member!r}")
+                parts.pop()
+                continue
+            parts.append(part)
+        return parts
+
+    source = segments(source_member)
+    target = segments(target_member)
+    if not source:
+        raise ValueError(f"empty source member: {source_member!r}")
+    base = source[:-1]
+    common = 0
+    while common < len(base) and common < len(target) \
+            and base[common] == target[common]:
+        common += 1
+    parts = [".."] * (len(base) - common) + target[common:]
+    return "/".join(parts) or "."
 
 
 # review12 #27: bounded, dependency-free CSS tokenizer and iterative
@@ -5331,9 +5625,128 @@ def _css_document_references(doc, base_url=None):
     return refs
 
 
-def _css_discover_references(css_text, base_url=None):
-    """Pure, local, deterministic reference extraction."""
-    return _css_document_references(_css_parse(css_text), base_url)
+_CSS_IMPORT_MAX_DEPTH = 8
+_CSS_IMPORT_MAX_SOURCES = 64
+
+
+def _css_discover_references(css_text, base_url=None, *,
+                             declarations_only=False):
+    """Pure, local, deterministic reference extraction.
+
+    ``declarations_only=True`` parses a ``style`` attribute declaration
+    list instead of a stylesheet; the default call is unchanged.
+    """
+    return _css_document_references(
+        _css_parse(css_text, declarations_only=declarations_only),
+        base_url)
+
+
+def _resource_url_key(value) -> str:
+    """Stable http(s) correlation key for one URL ('' when unusable).
+
+    Fragment stripped, scheme/host lowercased, default ports dropped,
+    path/query preserved, and a protocol-relative value treated as
+    ``https`` for correlation only (it never authorizes a fetch;
+    ``_resource_url_policy`` still refuses it). Relative, ``data:``,
+    non-http(s) and unparseable values return ``''``.
+    """
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if text.startswith("//"):
+        text = "https:" + text
+    try:
+        parts = urlsplit(text)
+    except ValueError:
+        return ""
+    scheme = (parts.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        return ""
+    host = parts.hostname
+    if not host:
+        return ""
+    try:
+        port = parts.port
+    except ValueError:
+        return ""
+    host = host.lower()
+    if ":" in host:
+        host = f"[{host}]"
+    if port is not None and port != (443 if scheme == "https" else 80):
+        host = f"{host}:{port}"
+    key = f"{scheme}://{host}{parts.path or ''}"
+    if parts.query:
+        key += f"?{parts.query}"
+    return key
+
+
+def _css_expand_import_sources(seeds, css_by_url, *,
+                               max_depth=_CSS_IMPORT_MAX_DEPTH,
+                               max_sources=_CSS_IMPORT_MAX_SOURCES):
+    """Seed dicts in depth-first traversal order, each with ``depth``.
+
+    ``seeds`` carry key/css_text/base_url/declarations_only;
+    ``css_by_url`` maps ``_resource_url_key(url)`` to a seed dict.
+    Depth-first in seed order; each key once; a discovered ``@import``
+    whose resolved URL key is captured is followed unless already
+    visited, deeper than ``max_depth``, or beyond ``max_sources``.
+    Never fetches: a non-captured import is ignored.
+    """
+    mapping = css_by_url or {}
+    expanded = []
+    visited = set()
+    stack = []
+
+    def push_imports(row):
+        if row["depth"] >= max_depth:
+            return
+        targets = []
+        try:
+            refs = _css_discover_references(
+                row["css_text"], row["base_url"],
+                declarations_only=row["declarations_only"])
+        except Exception:
+            refs = []
+        for ref in refs:
+            if ref.kind != "import":
+                continue
+            target = mapping.get(_resource_url_key(ref.resolved_url))
+            if target is not None:
+                targets.append(target)
+        if targets:
+            stack.append([row["depth"], targets, 0])
+
+    def add(seed, depth):
+        if len(expanded) >= max_sources:
+            return None
+        key = seed.get("key")
+        if key in visited:
+            return None
+        visited.add(key)
+        row = {"key": key, "css_text": seed.get("css_text") or "",
+               "base_url": seed.get("base_url") or "",
+               "declarations_only": bool(seed.get("declarations_only")),
+               "depth": int(depth)}
+        expanded.append(row)
+        return row
+
+    for seed in seeds or ():
+        if len(expanded) >= max_sources:
+            break
+        row = add(seed, 0)
+        if row is not None:
+            push_imports(row)
+        while stack:
+            frame = stack[-1]
+            depth, targets, index = frame
+            if index >= len(targets):
+                stack.pop()
+                continue
+            frame[2] += 1
+            row = add(targets[index], depth + 1)
+            if row is not None:
+                push_imports(row)
+    return expanded
 
 
 def _css_apply_replacements(css_text, replacements):
@@ -5390,10 +5803,12 @@ def _css_unquoted_url_safe(value):
     return True
 
 
-def _css_rewrite_references(css_text, resolver, *, base_url=None):
+def _css_rewrite_references(css_text, resolver, *, base_url=None,
+                            declarations_only=False):
     """Rewrite discovered reference spans via ``resolver(ref)``."""
     source = str(css_text or "")
-    refs = _css_discover_references(source, base_url=base_url)
+    refs = _css_discover_references(
+        source, base_url=base_url, declarations_only=declarations_only)
     replacements = []
     for ref in refs:
         replacement = resolver(ref)
@@ -5412,6 +5827,28 @@ def _css_rewrite_references(css_text, resolver, *, base_url=None):
             replacements.append((ref.start, ref.end,
                                  'url("' + quoted + '")'))
     return _css_apply_replacements(source, replacements)
+
+
+def _epub_rewrite_css_refs(css_text, *, base_url, source_member,
+                           url_members, declarations_only=False) -> str:
+    """Rewrite only references whose resolved URL is packaged.
+
+    Unmapped references (external, ``data:``, ``#fragment``, an
+    unresolved local name) stay byte-identical for the policy pass to
+    reject or keep; the #27 discovery/span-splice primitives are used,
+    so nothing else is reserialized.
+    """
+    mapping = url_members or {}
+
+    def resolve(ref):
+        target = mapping.get(_resource_url_key(ref.resolved_url))
+        if not target:
+            return None
+        return _epub_member_relative_ref(source_member, target)
+
+    return _css_rewrite_references(
+        css_text, resolve, base_url=base_url,
+        declarations_only=declarations_only)
 
 
 def _classify_epub_image_ref(value, available_stems=None,
@@ -5932,6 +6369,36 @@ def _epub_unwrap_style_cdata(text):
     return inner
 
 
+def _epub_html_css_sources(html_text, page_url="") -> list[dict]:
+    """Seed dicts for every non-empty ``<style>`` body and ``style``
+    attribute in document order.
+
+    Keys are ``inline:<index>``; the base URL is the post/page URL;
+    ``declarations_only`` is False for ``<style>`` bodies and True for
+    style attributes; a style body has one outer CDATA wrapper
+    unwrapped. The input string is never mutated or re-serialized.
+    """
+    soup = BeautifulSoup(str(html_text or ""), "html.parser")
+    sources = []
+    for tag in soup.find_all(True):
+        if tag.name == "style":
+            text = _epub_unwrap_style_cdata(tag.get_text())
+            if text.strip():
+                sources.append({
+                    "key": f"inline:{len(sources)}", "css_text": text,
+                    "base_url": page_url,
+                    "declarations_only": False})
+        attr = tag.get("style")
+        if attr is not None:
+            text = str(attr)
+            if text.strip():
+                sources.append({
+                    "key": f"inline:{len(sources)}", "css_text": text,
+                    "base_url": page_url,
+                    "declarations_only": True})
+    return sources
+
+
 def _epub_style_markup_problem(text):
     """Reject XML-transparent markup in XHTML ``<style>`` text."""
     if "<" in text or "&" in text:
@@ -5997,6 +6464,29 @@ def _epub_sanitize_style_attribute(value, available_stems=None,
         if raw:
             kept.append(raw)
     return "; ".join(kept)
+
+
+def _epub_rewrite_style_attribute(value, *, base_url, source_member,
+                                  url_members, member_paths) -> str:
+    """Member-aware rewrite/sanitize of one ``style`` attribute.
+
+    First rewrites packaged references relative to ``source_member``,
+    then returns the rewritten text unchanged when every declaration is
+    already safe in the member context; otherwise it drops the unsafe
+    declarations with :func:`_epub_sanitize_style_attribute` (same
+    member context). A safe, ref-free value is returned byte-identical.
+    """
+    original = str(value or "")
+    rewritten = _epub_rewrite_css_refs(
+        original, base_url=base_url, source_member=source_member,
+        url_members=url_members, declarations_only=True)
+    if _epub_css_declaration_is_safe(
+            rewritten, member_paths=member_paths,
+            source_member=source_member):
+        return rewritten
+    return _epub_sanitize_style_attribute(
+        rewritten, member_paths=member_paths,
+        source_member=source_member)
 
 
 # review12 #24 M2 / #27: packaged CSS is rendered from exact accepted
@@ -6100,7 +6590,8 @@ def _css_salvage_preview(source, document):
 _CSS_MAX_SALVAGE_ROUNDS = 8
 
 
-def _safe_epub_css(css_text) -> str:
+def _safe_epub_css(css_text, *, member_paths=None, source_member=None,
+                   allow_import=False) -> str:
     """Sanitized stylesheet built from exact accepted source slices.
 
     ``@import`` never survives, unsafe declarations are dropped while
@@ -6108,11 +6599,24 @@ def _safe_epub_css(css_text) -> str:
     loses every meaningful child is dropped whole, unsafe comments are
     blanked with same-length spaces, and malformed input truncates at
     the broken construct. Comments/whitespace-only output becomes ``""``.
+
+    When ``member_paths`` is given, the shared analyzer also resolves
+    relative references against ``source_member`` inside the book, so
+    rewritten ``images/``/``fonts/`` references classify ``embedded``
+    and survive. The default (``member_paths=None``) keeps the exact
+    previous behavior: no local reference and no import is accepted.
     """
     source = str(css_text or "")
-    analysis = _css_policy_analyze(
-        source, mode="stylesheet", allow_local_members=False,
-        allow_import=False)
+    allow_local = member_paths is not None
+    import_ok = bool(allow_import) and allow_local
+
+    def analyze(text):
+        return _css_policy_analyze(
+            text, mode="stylesheet", member_paths=member_paths,
+            source_member=source_member,
+            allow_local_members=allow_local, allow_import=import_ok)
+
+    analysis = analyze(source)
     for _ in range(_CSS_MAX_SALVAGE_ROUNDS):
         if not any(finding.code == "malformed"
                    for finding in analysis.findings):
@@ -6121,9 +6625,7 @@ def _safe_epub_css(css_text) -> str:
         if repaired is None or repaired == source:
             break
         source = repaired
-        analysis = _css_policy_analyze(
-            source, mode="stylesheet", allow_local_members=False,
-            allow_import=False)
+        analysis = analyze(source)
     document = analysis.document
     limit = _css_malformed_limit(document)
     for node in document.children:
@@ -6157,12 +6659,15 @@ def _safe_epub_css(css_text) -> str:
     return _css_apply_replacements(source, replacements)
 
 
-def _safe_epub_style_css(css_text) -> str:
+def _safe_epub_style_css(css_text, *, member_paths=None,
+                         source_member=None, allow_import=False) -> str:
     """Sanitize one XHTML ``<style>`` text (CDATA-aware, fail closed)."""
     source = _epub_unwrap_style_cdata(css_text)
     if _epub_style_markup_problem(source) is not None:
         return ""
-    return _safe_epub_css(source)
+    return _safe_epub_css(
+        source, member_paths=member_paths, source_member=source_member,
+        allow_import=allow_import)
 
 
 def _epub_css_structural_problem(text):
@@ -6182,18 +6687,39 @@ def _css_url_candidates(text):
     return values
 
 
-def _epub_style_css_text(html_str) -> str:
+def _epub_style_css_text(html_str, *, base_url="",
+                         source_member="styles/0.css",
+                         url_members=None, member_paths=None) -> str:
     """Sanitized CSS text of the ``<style>`` elements of a fragment.
 
     ``<link>`` elements are never a CSS source here (this slice fetches
     no stylesheet) and the fragment is only read, so the stored HTML
     stays byte-identical. The capture happens before
     ``sanitize_xhtml`` removes the ``<style>`` elements.
+
+    With ``url_members``/``member_paths`` supplied, each body is first
+    rewritten relative to ``source_member`` (book-relative) and then
+    sanitized with the matching ``EPUB/``-prefixed member context, so
+    packaged references survive. Default arguments reproduce the
+    previous output byte-for-byte.
     """
     soup = BeautifulSoup(str(html_str or ""), "html.parser")
+    context_member = None
+    if member_paths is not None:
+        context_member = str(source_member or "")
+        if context_member.startswith("EPUB/"):
+            context_member = context_member[len("EPUB/"):]
+        context_member = "EPUB/" + context_member
     parts = []
     for tag in soup.find_all("style"):
-        sanitized = _safe_epub_style_css(tag.get_text())
+        text = _epub_unwrap_style_cdata(tag.get_text())
+        if url_members is not None:
+            text = _epub_rewrite_css_refs(
+                text, base_url=base_url, source_member=source_member,
+                url_members=url_members)
+        sanitized = _safe_epub_style_css(
+            text, member_paths=member_paths,
+            source_member=context_member)
         if sanitized.strip():
             parts.append(sanitized)
     return "\n".join(parts)
@@ -6214,15 +6740,48 @@ def _epub_css_member_name(css_text) -> str:
     return f"{_EPUB_CSS_MEMBER_PREFIX}{_epub_css_digest(css_text)}.css"
 
 
+def _epub_packaged_css_member_name(css_text) -> str:
+    """``styles/<sha256(css_text)>.css`` for one emitted stylesheet.
+
+    The full 64-hex digest addresses the packaged bytes; for captured
+    CSS that sanitizes without ref rewriting this equals the existing
+    raw-SHA member name.
+    """
+    digest = hashlib.sha256(
+        str(css_text or "").encode("utf-8")).hexdigest()
+    return f"{_EPUB_CSS_MEMBER_PREFIX}{digest}.css"
+
+
+def _epub_package_stylesheet(css_text, *, base_url, url_members,
+                             member_paths) -> str:
+    """Rewrite and sanitize one captured stylesheet for the book.
+
+    References mapped in ``url_members`` become member-relative
+    (``../images/...``/``../fonts/...``) and the shared #27 policy then
+    runs in member context; unmapped references are dropped exactly as
+    before. An empty result means nothing packageable survived.
+    """
+    rewritten = _epub_rewrite_css_refs(
+        css_text, base_url=base_url, source_member="styles/0.css",
+        url_members=url_members)
+    return _safe_epub_css(
+        rewritten, member_paths=member_paths,
+        source_member="EPUB/styles/0.css")
+
+
 # review12 #24 §4/M6: the font extensions a packaged member may carry
 # (without their leading dot). Only the signatures
 # _validate_resource_content recognises are accepted: an opaque
 # ``bin`` would put an unidentifiable binary in the book, and ``eot``
 # has no recognised signature at all.
 _EPUB_FONT_MEMBER_EXTS = ("woff2", "woff", "otf", "ttf")
+# #26: CSS-only images join the book only with a signature-backed
+# extension; the packager never names an opaque binary.
+_EPUB_IMAGE_MEMBER_EXTS = ("jpg", "png", "gif", "webp", "bmp")
 
 
-def _epub_resource_member_name(resource_sha256, relative_path):
+def _epub_resource_member_name(resource_sha256, relative_path,
+                               role=None):
     """EPUB-relative member name of one captured resource row.
 
     The stored, content-addressed name (``styles/<sha>.css`` /
@@ -6230,19 +6789,35 @@ def _epub_resource_member_name(resource_sha256, relative_path):
     plain relative name inside the book's own media directories AND
     its stem is the row's own SHA-256: a tampered row can then neither
     place a member outside ``styles/``/``fonts/`` nor name a file its
-    bytes do not back. ``None`` means the row is not packageable, and
-    the caller counts it as unavailable instead of publishing it.
+    bytes do not back. The default (``role=None``) keeps that
+    stylesheet/font contract; ``role="image"`` accepts
+    ``images/<sha>.<jpg|png|gif|webp|bmp>`` instead. Anything else is
+    ``None``: the row is not packageable, and the caller counts it as
+    unavailable instead of publishing it.
     """
     text = str(relative_path or "").strip()
     parts = text.split("/")
     sha = str(resource_sha256 or "").strip().lower()
-    if len(parts) != 2 or parts[0] not in ("styles", "fonts"):
+    if len(parts) != 2:
+        return None
+    directory = parts[0]
+    if role is None:
+        if directory not in ("styles", "fonts"):
+            return None
+    elif role == _RESOURCE_ROLE_IMAGE:
+        if directory != "images":
+            return None
+    else:
         return None
     stem, separator, ext = parts[1].rpartition(".")
     if not separator or stem != sha:
         return None
-    allowed = (_EPUB_FONT_MEMBER_EXTS if parts[0] == "fonts"
-               else ("css",))
+    if directory == "images":
+        allowed = _EPUB_IMAGE_MEMBER_EXTS
+    elif directory == "fonts":
+        allowed = _EPUB_FONT_MEMBER_EXTS
+    else:
+        allowed = ("css",)
     return text if ext.lower() in allowed else None
 
 
@@ -6250,7 +6825,8 @@ def _epub_resource_media_path(store, role, relative_path):
     """Absolute path of one captured resource row's bytes.
 
     The role chooses the media directory (``epub-data/fonts/`` for a
-    font, ``epub-data/styles/`` otherwise), because a stored
+    font, ``epub-data/images/`` for a CSS-only image,
+    ``epub-data/styles/`` otherwise), because a stored
     ``relative_path`` is relative to it; a row that names the image
     media directory is still read from where its bytes live. Only the
     last path segment is used, so a stored name can never walk out of
@@ -6259,7 +6835,7 @@ def _epub_resource_media_path(store, role, relative_path):
     rel = str(relative_path or "").strip()
     name = Path(rel).name
     prefix = rel.split("/", 1)[0] if "/" in rel else ""
-    if prefix == "images":
+    if prefix == "images" or role == _RESOURCE_ROLE_IMAGE:
         return store.media_dir / name
     if prefix == "fonts" or role == _RESOURCE_ROLE_FONT:
         return store.fonts_dir / name
@@ -6284,8 +6860,7 @@ def _read_epub_resource_bytes(path, expected_sha, role,
         size = path.stat().st_size
     except OSError as e:
         return None, f"unreadable resource file: {e}"
-    if size > (MAX_FONT_BYTES if role == _RESOURCE_ROLE_FONT
-               else MAX_CSS_BYTES):
+    if size > _resource_byte_cap(role):
         return None, f"resource too large: {size} bytes"
     try:
         data = path.read_bytes()
@@ -6300,20 +6875,126 @@ def _read_epub_resource_bytes(path, expected_sha, role,
     return data, mime
 
 
+def _epub_resource_catalog(store, posts) -> dict:
+    """Read-only catalog of the resources packaged into one book.
+
+    Returns {
+      "resources": {sha256: {"role", "relative_path", "mime_type",
+          "data", "packageable", "reason"}},
+      "post_rows": {post_id: [row metadata in ordinal order]},
+      "url_members": {_resource_url_key(url): member},
+      "member_paths": {"EPUB/" + member, ...},
+    }.
+
+    Every downloaded row's bytes are read through
+    :func:`_read_epub_resource_bytes` at most once per
+    ``(role, sha256, relative_path)``; a content/cap failure becomes
+    ``packageable=False`` with the reason the builder reports as
+    unavailable. Nothing is fetched and the database is never written.
+    A legacy store without resource rows yields empty maps and only
+    the chapter/post-image members.
+    """
+    catalog = {"resources": {}, "post_rows": {},
+               "url_members": {}, "member_paths": set()}
+    cache = {}
+
+    def remember(value, member):
+        key = _resource_url_key(value)
+        if key and member:
+            catalog["url_members"].setdefault(key, member)
+
+    def inspect(role, sha, rel, declared):
+        cached = cache.get((role, sha, rel))
+        if cached is not None:
+            return cached
+        member = _epub_resource_member_name(
+            sha, rel,
+            role if role == _RESOURCE_ROLE_IMAGE else None)
+        if member is None:
+            info = {"role": role, "relative_path": rel,
+                    "mime_type": declared, "data": None,
+                    "packageable": False,
+                    "reason": "resource member name is not packageable"}
+        else:
+            data, detail = _read_epub_resource_bytes(
+                _epub_resource_media_path(store, role, rel), sha, role,
+                declared)
+            if data is None:
+                info = {"role": role, "relative_path": member,
+                        "mime_type": declared, "data": None,
+                        "packageable": False, "reason": detail}
+            else:
+                info = {"role": role, "relative_path": member,
+                        "mime_type": detail, "data": data,
+                        "packageable": True, "reason": ""}
+        cache[(role, sha, rel)] = info
+        return info
+
+    for post in posts or []:
+        post_id = str(post.get("id") or "")
+        catalog["member_paths"].add(f"EPUB/{post_id}.xhtml")
+        for img in post.get("images") or []:
+            if img.get("status") != "downloaded":
+                continue
+            rel = img.get("relative_path")
+            if not rel:
+                continue
+            member = f"images/{Path(str(rel)).name}"
+            catalog["member_paths"].add("EPUB/" + member)
+            remember(img.get("source_url"), member)
+        rows = []
+        for res in post.get("resources") or []:
+            role = _normalize_resource_role(res.get("role"))
+            sha = res.get("resource_sha256")
+            rel = res.get("relative_path")
+            declared = res.get("mime_type") or res.get("pool_mime")
+            row = {
+                "ordinal": int(res.get("ordinal") or 0),
+                "role": role, "sha256": sha,
+                "relative_path": rel,
+                "source_url": res.get("source_url") or "",
+                "final_url": res.get("final_url") or "",
+                "status": res.get("status"),
+                "error": res.get("last_error") or "",
+                "packageable": False, "reason": "",
+            }
+            if row["status"] == "downloaded" and sha and rel:
+                info = inspect(role, str(sha), str(rel), declared)
+                row["packageable"] = info["packageable"]
+                row["reason"] = info["reason"]
+                catalog["resources"].setdefault(str(sha), info)
+                if info["packageable"] and role in (
+                        _RESOURCE_ROLE_IMAGE, _RESOURCE_ROLE_FONT):
+                    member = info["relative_path"]
+                    catalog["member_paths"].add("EPUB/" + member)
+                    remember(row["source_url"], member)
+                    remember(row["final_url"], member)
+            elif row["status"] == "downloaded":
+                row["reason"] = "resource row has no stored media"
+            rows.append(row)
+        catalog["post_rows"][post_id] = rows
+    return catalog
+
+
 # -------------------- EPUB resource capture (review12 #24 §2/§6) ----
 # M4: Playwright response metadata plus ONE body drain. The event
-# handler never awaits (page progress is never delayed) and only
-# stylesheet/font/document responses are recorded, so XHR noise never
-# reaches the store. Bounds are per post and explicit: a response
-# beyond a cap is recorded as "skipped" with the reason, and an
-# unreadable body as "retryable_failed", so one bad stylesheet never
-# crashes a run and never silently disappears from the ledger.
+# handler never awaits (page progress is never delayed): stylesheet/
+# font/document metadata goes to ``responses``, image metadata to a
+# separate bucket, and XHR noise never reaches the store. Bounds are
+# per post and explicit: a response beyond a cap is recorded as
+# "skipped" with the reason, and an unreadable body as
+# "retryable_failed", so one bad resource never crashes a run and
+# never silently disappears from the ledger.
 MAX_CSS_PER_POST = 12
 MAX_FONTS_PER_POST = 12
 MAX_RESOURCES_PER_POST = 24
 MAX_CSS_BYTES = 256 * 1024
 MAX_FONT_BYTES = 1024 * 1024
 MAX_RESOURCE_BYTES_PER_POST = 4 * 1024 * 1024
+# #26: images referenced only from CSS are discovered at the drain
+# point and bounded separately from the stylesheet/font caps.
+MAX_CSS_IMAGES_PER_POST = 32
+MAX_CSS_IMAGE_BYTES_PER_POST = 8 * 1024 * 1024
 # Chromium buffers a whole body before Python sees it, so the caps
 # bound what is KEPT; Content-Length is still honoured to skip early
 # (documented residual, plan §9).
@@ -6321,11 +7002,14 @@ _RESOURCE_PORTS = frozenset({80, 443, 8080, 8443})
 _RESOURCE_BODY_TIMEOUT_SECONDS = 30.0
 _RESOURCE_CAPTURE_TYPES = frozenset(
     {"stylesheet", "font", "document"})
-# Acquisition is browser-body only (plan §6 path A): the pinned HTTP
-# refetch of §6 path B is DEFERRED to the recovery milestone, so a
-# skipped row is repaired by a fresh capture, never by an unpinned
-# fetch. Chromium's own egress policy (_chromium_egress_blocked)
-# already vetted every request this collector sees.
+# Image responses are metadata-only at event time; the drain point
+# reads a body only when discovered CSS references its URL.
+_RESOURCE_IMAGE_TYPES = frozenset({"image"})
+# Acquisition is browser-body only (plan §6 path A): a dropped body
+# is repaired locally by retry_pending_epub_resources through the
+# pinned downloader, while a skipped row is never fetched implicitly.
+# Chromium's own egress policy (_chromium_egress_blocked) already
+# vetted every request this collector sees.
 _FONT_MIME_ALIASES = {
     ".woff2": frozenset({"font/woff2", "application/font-woff2"}),
     ".woff": frozenset({"font/woff", "application/font-woff"}),
@@ -6465,6 +7149,8 @@ def _validate_resource_content(data, role, declared_mime=None):
     if not data:
         return (False, None, "empty resource content")
     declared = str(declared_mime or "").split(";")[0].strip().lower()
+    if role == _RESOURCE_ROLE_IMAGE:
+        return _validate_image_content(data, declared_mime)
     if role == _RESOURCE_ROLE_FONT:
         ext = _sniff_font_ext(data)
         if ext is None:
@@ -6492,18 +7178,22 @@ class _PageResourceCollector:
     """Synchronous metadata recorder for Playwright 'response' events.
 
     The handler keeps only cheap metadata and never awaits, so page
-    progress is never delayed. Bodies are read once, at the single
-    drain point, by _drain_page_resources: Playwright keeps the body
-    while the Response object is alive, and if it was already dropped
-    body() raises and the row is recorded as retryable_failed (plan
-    §9). The captured page HTML response is kept as ``document``
-    metadata only — its bytes are already ``page.content()`` — so it
-    is never packaged or persisted as a resource.
+    progress is never delayed. Stylesheet/font metadata is recorded in
+    ``responses``; image metadata is recorded separately in
+    ``image_responses`` and its body is read only if discovered CSS
+    references the URL. Bodies are read once, at the single drain
+    point, by _drain_page_resources: Playwright keeps the body while
+    the Response object is alive, and if it was already dropped body()
+    raises and the row is recorded as retryable_failed (plan §9). The
+    captured page HTML response is kept as ``document`` metadata only
+    — its bytes are already ``page.content()`` — so it is never
+    packaged or persisted as a resource.
     """
 
     def __init__(self):
-        self.responses = []   # metadata dicts, in page-load order
-        self.document = None  # metadata of the page's HTML response
+        self.responses = []       # metadata dicts, in page-load order
+        self.image_responses = []  # image metadata only, no body reads
+        self.document = None      # metadata of the page's HTML response
         self._seen = set()    # ids of already recorded Response objects
 
     def on_response(self, response):
@@ -6517,6 +7207,9 @@ class _PageResourceCollector:
         if meta is None:
             return
         self._seen.add(key)
+        if meta.get("role") == _RESOURCE_ROLE_IMAGE:
+            self.image_responses.append(meta)
+            return
         self.responses.append(meta)
         if meta["resource_type"] == "document":
             self.document = meta
@@ -6526,7 +7219,8 @@ class _PageResourceCollector:
         request = getattr(response, "request", None)
         rtype = str(
             getattr(request, "resource_type", "") or "").lower()
-        if rtype not in _RESOURCE_CAPTURE_TYPES:
+        is_image = rtype in _RESOURCE_IMAGE_TYPES
+        if not is_image and rtype not in _RESOURCE_CAPTURE_TYPES:
             return None
         source_url = str(getattr(request, "url", "") or "")
         final_url = str(getattr(response, "url", "") or source_url)
@@ -6551,10 +7245,17 @@ class _PageResourceCollector:
         while node is not None and redirects <= MAX_IMAGE_REDIRECTS:
             redirects += 1
             node = getattr(node, "redirected_from", None)
+        if is_image:
+            # A declared text/css (or any other) type must never route
+            # an image response into the stylesheet pool: the browser's
+            # resource_type is authoritative for this metadata bucket.
+            role = _RESOURCE_ROLE_IMAGE
+        else:
+            role = _resource_role_for_mime(declared, rtype)
         return {"source_url": source_url, "final_url": final_url,
                 "status": getattr(response, "status", None),
                 "mime": declared, "resource_type": rtype,
-                "role": _resource_role_for_mime(declared, rtype),
+                "role": role,
                 "content_length": content_length,
                 "redirects": redirects, "response": response}
 
@@ -6577,7 +7278,217 @@ def _attach_page_resource_collector(page, collector) -> bool:
     return True
 
 
-async def _drain_page_resources(collector, page_url=""):
+def _css_image_record_stub(source_url, final_url):
+    """Resource record shape for one CSS-discovered image (pre-ordinal)."""
+    return {"ordinal": 0, "role": _RESOURCE_ROLE_IMAGE,
+            "source_url": source_url, "final_url": final_url,
+            "status": "skipped", "error": "", "attempts": 0,
+            "kind": None, "next_retry_at": None, "consumers": "epub",
+            "data": None, "sha256": None, "relative_path": None,
+            "mime_type": None, "size_bytes": None}
+
+
+async def _drain_css_image_records(collector, records, page_url,
+                                   html_text):
+    """role='image' records for CSS refs of captured/inline sources.
+
+    ``records`` are the already-drained stylesheet/font rows, so a
+    stylesheet body and its final URL are the base for its references.
+    Captured ``@import`` bodies are followed locally (never fetched);
+    an unobserved reference is ``skipped`` and never fetched, a dropped
+    body is ``retryable_failed`` with the image backoff, and rows
+    dedupe by resolved URL while identical bytes across URLs share a
+    hash. Bodies are read at most once per referenced response.
+    """
+    css_seeds = []
+    css_by_url = {}
+    for record in records:
+        if record.get("role") != _RESOURCE_ROLE_STYLESHEET:
+            continue
+        if record.get("status") != "downloaded" \
+                or record.get("data") is None:
+            continue
+        source_url = record.get("source_url") or ""
+        final_url = record.get("final_url") or source_url
+        base_url = final_url or source_url
+        if not base_url:
+            continue
+        seed = {
+            "key": f"css:{record.get('sha256')}:"
+                   f"{_resource_url_key(base_url)}",
+            "css_text": bytes(record["data"]).decode("utf-8", "replace"),
+            "base_url": base_url,
+            "declarations_only": False,
+        }
+        css_seeds.append(seed)
+        url_key = _resource_url_key(base_url)
+        if url_key:
+            css_by_url.setdefault(url_key, seed)
+    css_seeds.extend(_epub_html_css_sources(html_text, page_url))
+    sources = _css_expand_import_sources(css_seeds, css_by_url)
+
+    captured_keys = set()
+    for record in records:
+        if record.get("role") not in (
+                _RESOURCE_ROLE_STYLESHEET, _RESOURCE_ROLE_FONT):
+            continue
+        for url in (record.get("source_url"),
+                    record.get("final_url")):
+            url_key = _resource_url_key(url)
+            if url_key:
+                captured_keys.add(url_key)
+    image_by_key = {}
+    for meta in list(getattr(collector, "image_responses", None) or []):
+        for url in (meta.get("source_url"), meta.get("final_url")):
+            url_key = _resource_url_key(url)
+            if url_key:
+                image_by_key.setdefault(url_key, meta)
+
+    out = []
+    seen_keys = set()
+    counted_shas = set()
+    total_bytes = 0
+    body_cache = {}
+    for source in sources:
+        try:
+            refs = _css_discover_references(
+                source["css_text"], source["base_url"],
+                declarations_only=source["declarations_only"])
+        except Exception:
+            continue
+        for ref in refs:
+            if ref.kind == "import" or not ref.resolved_url:
+                continue
+            key = _resource_url_key(ref.resolved_url)
+            if not key:
+                # A real CSS ref that is not an http(s) URL after
+                # resolution is never fetched: record it and move on.
+                if ref.resolved_url in seen_keys:
+                    continue
+                seen_keys.add(ref.resolved_url)
+            else:
+                if key in captured_keys or key in seen_keys:
+                    continue
+                seen_keys.add(key)
+            if len(out) >= MAX_CSS_IMAGES_PER_POST:
+                # Bound the ledger too, not just the downloaded
+                # bytes: one final skipped row marks the cap and no
+                # further CSS ref can create a row.
+                record = _css_image_record_stub(
+                    ref.resolved_url, ref.resolved_url)
+                record["error"] = "per-post image count cap reached"
+                out.append(record)
+                return out
+            if not key:
+                record = _css_image_record_stub(
+                    ref.resolved_url, ref.resolved_url)
+                record["error"] = (
+                    _resource_url_policy(ref.resolved_url)
+                    or "unsupported image url")
+                out.append(record)
+                continue
+            meta = image_by_key.get(key)
+            if meta is None:
+                record = _css_image_record_stub(
+                    ref.resolved_url, ref.resolved_url)
+                record["error"] = (
+                    "image response not observed in capture "
+                    "(not fetched)")
+                out.append(record)
+                continue
+            record = _css_image_record_stub(
+                meta.get("source_url") or ref.resolved_url,
+                meta.get("final_url") or "")
+            final_url = record["final_url"]
+            if not final_url:
+                record["error"] = "response has no final url"
+                out.append(record)
+                continue
+            reason = _resource_url_policy(final_url)
+            if reason:
+                record["error"] = reason
+                out.append(record)
+                continue
+            if meta.get("redirects", 0) > MAX_IMAGE_REDIRECTS:
+                record["error"] = (
+                    f"too many redirects (> {MAX_IMAGE_REDIRECTS})")
+                out.append(record)
+                continue
+            if meta.get("status") != 200:
+                record["error"] = f"HTTP status {meta.get('status')}"
+                out.append(record)
+                continue
+            if meta.get("content_length") \
+                    and meta["content_length"] > MAX_IMAGE_BYTES:
+                record["error"] = (
+                    f"image too large (> {MAX_IMAGE_BYTES} bytes)")
+                out.append(record)
+                continue
+            response = meta.get("response")
+            if response is None:
+                record["error"] = "response object no longer available"
+                out.append(record)
+                continue
+            cache_key = id(response)
+            if cache_key not in body_cache:
+                try:
+                    body_cache[cache_key] = (
+                        await asyncio.wait_for(
+                            response.body(),
+                            timeout=_RESOURCE_BODY_TIMEOUT_SECONDS),
+                        None)
+                except Exception as e:
+                    body_cache[cache_key] = (None, e)
+            data, body_error = body_cache[cache_key]
+            if body_error is not None:
+                record["status"] = "retryable_failed"
+                record["error"] = (
+                    f"response body unreadable: {body_error}")
+                kind, nxt = _image_kind_and_retry(
+                    "retryable_failed", str(body_error), 0)
+                record["kind"] = kind
+                record["next_retry_at"] = nxt
+                out.append(record)
+                continue
+            if not isinstance(data, (bytes, bytearray)):
+                record["status"] = "retryable_failed"
+                record["error"] = "response body is not bytes"
+                kind, nxt = _image_kind_and_retry(
+                    "retryable_failed", record["error"], 0)
+                record["kind"] = kind
+                record["next_retry_at"] = nxt
+                out.append(record)
+                continue
+            data = bytes(data)
+            if len(data) > MAX_IMAGE_BYTES:
+                record["error"] = (
+                    f"image too large (> {MAX_IMAGE_BYTES} bytes)")
+                out.append(record)
+                continue
+            ok, mime, error = _validate_image_content(
+                data, meta.get("mime"))
+            if not ok:
+                record["error"] = error
+                out.append(record)
+                continue
+            sha = hashlib.sha256(data).hexdigest()
+            if sha not in counted_shas:
+                if total_bytes + len(data) \
+                        > MAX_CSS_IMAGE_BYTES_PER_POST:
+                    record["error"] = (
+                        "per-post CSS image byte cap reached")
+                    out.append(record)
+                    continue
+                counted_shas.add(sha)
+                total_bytes += len(data)
+            record.update({"status": "downloaded", "data": data,
+                           "sha256": sha, "mime_type": mime,
+                           "size_bytes": len(data), "error": ""})
+            out.append(record)
+    return out
+
+
+async def _drain_page_resources(collector, page_url="", html_text=""):
     """resource_records for one captured page (the single drain point).
 
     Reads one body per recorded response, in page-load order, and
@@ -6590,9 +7501,12 @@ async def _drain_page_resources(collector, page_url=""):
     response adds no row. A response the policy refuses, a cap
     rejects, a non-200 status or a bad content type becomes a
     'skipped' row carrying the reason; an unreadable body becomes
-    'retryable_failed'. A missing post_resources table makes every
-    persistence path a no-op, so a legacy store simply keeps no
-    resources.
+    'retryable_failed'. After the stylesheet/font rows, image
+    references discovered in the captured CSS, its captured
+    ``@import``s and the ``html_text`` inline ``<style>``/``style``
+    sources become role='image' rows, in discovery order. A missing
+    post_resources table makes every persistence path a no-op, so a
+    legacy store simply keeps no resources.
     """
     records = []
     seen: set[str] = set()
@@ -6687,6 +7601,8 @@ async def _drain_page_resources(collector, page_url=""):
                        "sha256": sha, "mime_type": mime,
                        "size_bytes": len(data), "error": ""})
         records.append(record)
+    records.extend(await _drain_css_image_records(
+        collector, records, page_url, html_text))
     for index, record in enumerate(records, start=1):
         record["ordinal"] = index
     if page_url and any(r["status"] != "downloaded" for r in records):
@@ -7082,6 +7998,10 @@ def build_year_epub(base_dir, username, year, expected_post_ids) -> dict:
                     return fail("no posts for this year")
                 posts.sort(key=lambda p: (p.get("date") or "",
                                           p.get("title") or ""))
+                # #26: a read-only catalog of the packaged resources
+                # for exactly these posts. Rebuilt on every snapshot
+                # restart, like the snapshot itself.
+                catalog = _epub_resource_catalog(store, posts)
 
                 cyrillic_re = re.compile(r"[\u0400-\u04FF]")
                 has_cyrillic = any(
@@ -7125,51 +8045,61 @@ def build_year_epub(base_dir, username, year, expected_post_ids) -> dict:
                                 stem = stored.rsplit(".", 1)[0]
                                 available_by_stem[stem] = stored
                                 book_name = f"images/{stored}"
-                                if book_name not in added_images:
+                                if book_name not in added_images \
+                                        and book_name not in added_resources:
                                     item = epub.EpubImage()
                                     item.file_name = book_name
+                                    if img.get("mime_type"):
+                                        item.media_type = img["mime_type"]
                                     item.content = (
                                         store.media_dir / stored
                                     ).read_bytes()
                                     book.add_item(item)
-                                    added_images.add(book_name)
+                                added_images.add(book_name)
                             else:
                                 unavailable += 1
                                 if img.get("source_url"):
                                     failed_refs.append(img["source_url"])
 
-                        # review12 #24 §2/§7 M6: captured stylesheets
-                        # and fonts become book items. Bytes are read
-                        # from the local media directory only (never
-                        # the network), re-verified against the row's
-                        # SHA-256 and content-checked, the CSS is
-                        # sanitized with the conservative scanner
-                        # before it is packaged, and every row that
-                        # cannot be packaged is counted as unavailable
-                        # instead of leaking a reference.
+                        # review12 #24 §2/§7 M6 / #26: captured
+                        # stylesheets, fonts and CSS-only images become
+                        # book items. Bytes come from the read-only
+                        # catalog only (never the network), CSS is
+                        # rewritten against its own base URL and
+                        # sanitized in member context, every emitted
+                        # hash is added once, and a row that cannot be
+                        # packaged is counted as unavailable instead of
+                        # leaking a reference.
                         resource_links = []
-                        for res in post.get("resources") or []:
-                            sha = res.get("resource_sha256")
-                            rel = res.get("relative_path")
-                            role = (res.get("role")
-                                    or _RESOURCE_ROLE_STYLESHEET)
-                            member = (
-                                _epub_resource_member_name(sha, rel)
-                                if res.get("status") == "downloaded"
-                                else None)
-                            if member is None:
+                        for row in catalog["post_rows"].get(
+                                post["id"]) or []:
+                            if row["status"] != "downloaded":
                                 resources_unavailable += 1
                                 continue
-                            data, detail = _read_epub_resource_bytes(
-                                _epub_resource_media_path(store, role,
-                                                          rel),
-                                sha, role, res.get("mime_type"))
-                            if data is None:
+                            info = catalog["resources"].get(
+                                str(row["sha256"])) or {}
+                            data = info.get("data")
+                            role = row["role"]
+                            if not row["packageable"] or data is None:
+                                reason = (row["reason"]
+                                          or "no packageable media")
                                 logger.warning(
-                                    f"EPUB {year}: resource {rel} of post"
+                                    f"EPUB {year}: resource "
+                                    f"{row['relative_path']} of post"
                                     f" {post['id']} is not embedded:"
-                                    f" {detail}")
+                                    f" {reason}")
                                 resources_unavailable += 1
+                                continue
+                            member = info["relative_path"]
+                            if role == _RESOURCE_ROLE_IMAGE:
+                                if member not in added_resources:
+                                    if member not in added_images:
+                                        item = epub.EpubImage()
+                                        item.file_name = member
+                                        item.media_type = info["mime_type"]
+                                        item.content = data
+                                        book.add_item(item)
+                                    added_resources.add(member)
                                 continue
                             if role == _RESOURCE_ROLE_FONT:
                                 # A font is bytes, not CSS: nothing to
@@ -7177,31 +8107,36 @@ def build_year_epub(base_dir, username, year, expected_post_ids) -> dict:
                                 # sniffed media type.
                                 if member not in added_resources:
                                     item = epub.EpubItem(
-                                        uid=f"font_{sha}",
+                                        uid=f"font_{row['sha256']}",
                                         file_name=member,
-                                        media_type=detail,
+                                        media_type=info["mime_type"],
                                         content=data)
                                     book.add_item(item)
                                     added_resources.add(member)
                                 continue
-                            css_text = _safe_epub_css(
-                                data.decode("utf-8", "replace"))
-                            if not css_text.strip():
+                            packaged = _epub_package_stylesheet(
+                                data.decode("utf-8", "replace"),
+                                base_url=(row["final_url"]
+                                          or row["source_url"]),
+                                url_members=catalog["url_members"],
+                                member_paths=catalog["member_paths"])
+                            if not packaged.strip():
                                 # Everything the scanner accepted was
                                 # unsafe: no member and no link.
                                 resources_unavailable += 1
                                 continue
+                            member = _epub_packaged_css_member_name(
+                                packaged)
                             if member not in resource_links:
                                 resource_links.append(member)
-                            if member in added_css:
+                            if member in added_resources:
                                 continue
-                            added_css.add(member)
                             added_resources.add(member)
                             item = epub.EpubItem(
-                                uid=f"style_{sha}",
+                                uid=f"style_{member}",
                                 file_name=member,
                                 media_type="text/css",
-                                content=css_text.encode("utf-8"))
+                                content=packaged.encode("utf-8"))
                             book.add_item(item)
 
                         def _rewrite(match, _avail=available_by_stem):
@@ -7231,13 +8166,23 @@ def build_year_epub(base_dir, username, year, expected_post_ids) -> dict:
                         # captured from the stored fragment BEFORE
                         # sanitize_xhtml removes its <style> elements,
                         # so the stored html stays byte-identical.
-                        style_css = _epub_style_css_text(
+                        default_style_css = _epub_style_css_text(
                             post.get("html") or "")
+                        style_css = _epub_style_css_text(
+                            post.get("html") or "",
+                            base_url=post.get("url") or "",
+                            source_member="styles/0.css",
+                            url_members=catalog["url_members"],
+                            member_paths=catalog["member_paths"])
                         style_link = ""
                         if style_css.strip():
                             # One member per content hash: the same
                             # stylesheet in 200 posts is one file and
-                            # one manifest entry (review12 §4).
+                            # one manifest entry (review12 §4). A body
+                            # whose packaged text gained member refs
+                            # (only possible with #26 context) counts
+                            # as an embedded resource; ref-free inline
+                            # CSS keeps the review12 counter behavior.
                             css_name = _epub_css_member_name(style_css)
                             if css_name not in added_css:
                                 item = epub.EpubItem(
@@ -7248,6 +8193,8 @@ def build_year_epub(base_dir, username, year, expected_post_ids) -> dict:
                                 )
                                 book.add_item(item)
                                 added_css.add(css_name)
+                            if style_css != default_style_css:
+                                added_resources.add(css_name)
                             style_link = (
                                 '<link rel="stylesheet" type="text/css" '
                                 f'href="{css_name}"/>')
@@ -7300,12 +8247,28 @@ def build_year_epub(base_dir, username, year, expected_post_ids) -> dict:
                         _fix_posters = [
                             t for t in dom.find_all("video")
                             if _unsafe_ref(t.get("poster"))]
-                        _style_tags = [
-                            t for t in dom.find_all(attrs={"style": True})
-                            if not _epub_css_declaration_is_safe(
-                                t.get("style"), available_by_stem)]
+                        _style_changed = False
+                        for style_tag in dom.find_all(
+                                attrs={"style": True}):
+                            old_style = style_tag.get("style")
+                            if isinstance(old_style, list):
+                                old_style = " ".join(old_style)
+                            new_style = _epub_rewrite_style_attribute(
+                                old_style,
+                                base_url=post.get("url") or "",
+                                source_member=(
+                                    f"EPUB/{post['id']}.xhtml"),
+                                url_members=catalog["url_members"],
+                                member_paths=catalog["member_paths"])
+                            if new_style == old_style:
+                                continue
+                            if new_style:
+                                style_tag["style"] = new_style
+                            else:
+                                del style_tag.attrs["style"]
+                            _style_changed = True
                         if _fix_media or _drop_use or _fix_posters \
-                                or _style_tags:
+                                or _style_changed:
                             for media_tag in _fix_media:
                                 media_tag.attrs.pop("src", None)
                             for use_tag in _drop_use:
@@ -7313,14 +8276,6 @@ def build_year_epub(base_dir, username, year, expected_post_ids) -> dict:
                             for poster_tag in _fix_posters:
                                 poster_tag["poster"] = (
                                     f"images/{PLACEHOLDER_IMAGE_NAME}")
-                            for style_tag in _style_tags:
-                                cleaned = _epub_sanitize_style_attribute(
-                                    style_tag.get("style"),
-                                    available_by_stem)
-                                if cleaned:
-                                    style_tag["style"] = cleaned
-                                else:
-                                    del style_tag.attrs["style"]
                             post_html = str(dom)
                         # The placeholder is shared: a poster with no
                         # images of its own still needs the in-book
@@ -11419,19 +12374,6 @@ async def archive_post(
         if post_has_comments:
             html = await page.content()
 
-        # review12 #24 M4: the SINGLE drain point — after the final
-        # page.content(), before any store write. Only the EPUB
-        # consumer needs captured resources, so a PDF/MD-only run
-        # never pays for reading stylesheet bodies.
-        resource_records = []
-        if "epub" in missing_set:
-            try:
-                resource_records = await _drain_page_resources(
-                    resource_collector, url)
-            except Exception as e:
-                logger.debug(f"Resource capture skipped for {url}: {e}")
-                resource_records = []
-
         soup = BeautifulSoup(html, 'html.parser')
 
         # Extract entry content (post + comments)
@@ -11492,6 +12434,22 @@ async def archive_post(
             f"expanders_found={comments_info['expanders_found']} "
             f"clicked={comments_info['expanders_clicked']} "
             f"failed={comments_info['expanders_failed']}")
+        # review12 #24 M4 / #26: the SINGLE drain point — after the
+        # final page.content() and the comment extraction, before any
+        # store write. The fragment passed here is the inline CSS the
+        # builder can rewrite. Only the EPUB consumer needs captured
+        # resources, so a PDF/MD-only run never pays for reading
+        # stylesheet/image bodies.
+        resource_records = []
+        if "epub" in missing_set:
+            try:
+                resource_records = await _drain_page_resources(
+                    resource_collector, url,
+                    html_text=_entry_html_with_comments(
+                        str(entry_div), comments_html))
+            except Exception as e:
+                logger.debug(f"Resource capture skipped for {url}: {e}")
+                resource_records = []
         # Fingerprint parity: images use the embed pipeline's own
         # candidate rules (srcset>src>data-src>data-original), and
         # tags/security come from best-effort markup extraction
@@ -14013,6 +14971,17 @@ async def run(args):
                     f"{retry_counts['still_failed']} still failed "
                     f"(of {retry_counts['retried']} retried)"
                 )
+            resource_retry_counts = \
+                await retry_pending_epub_resources(
+                    base_dir, checkpoint)
+            if resource_retry_counts["retried"]:
+                logger.info(
+                    "EPUB resource retry pass: "
+                    f"{resource_retry_counts['recovered']} recovered, "
+                    f"{resource_retry_counts['still_failed']} still "
+                    f"failed (of {resource_retry_counts['retried']} "
+                    "retried)"
+                )
             # Aggregate image counters for the summary.
             totals = {"downloaded": 0, "unavailable": 0,
                       "retryable_failed": 0}
@@ -14042,6 +15011,8 @@ async def run(args):
                 checkpoint.get("_epub_changed_years") or set())
             _epub_hint_years |= set(
                 retry_counts.get("recovered_years") or set())
+            _epub_hint_years |= set(
+                resource_retry_counts.get("recovered_years") or set())
             if _epub_hint_years:
                 logger.debug(
                     f"EPUB changed-year hints (advisory only): "
