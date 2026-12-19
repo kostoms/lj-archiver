@@ -1465,6 +1465,39 @@ def _normalize_resource_role(role, default=_RESOURCE_ROLE_STYLESHEET) -> str:
     return role if role in _RESOURCE_ROLES else default
 
 
+def _resource_association_fields(rec) -> dict:
+    """Per-usage ordering/media/import metadata for a resource row.
+
+    Operational capture timestamps are stored for diagnostics but are
+    deliberately excluded from the book-visible signature/fingerprint.
+    """
+    ordinal = int(rec.get("ordinal") or 0)
+    try:
+        position = int(rec.get("position"))
+    except (TypeError, ValueError):
+        position = ordinal
+    import_position = rec.get("import_position")
+    try:
+        import_position = int(import_position) \
+            if import_position is not None else None
+    except (TypeError, ValueError):
+        import_position = None
+    return {
+        "position": position,
+        "media": str(rec.get("media") or ""),
+        "disabled": 1 if rec.get("disabled") else 0,
+        "rel": str(rec.get("rel") or ""),
+        "alternate": 1 if rec.get("alternate") else 0,
+        "base_url": str(rec.get("base_url") or ""),
+        "source_stylesheet": str(
+            rec.get("source_stylesheet") or ""),
+        "import_position": import_position,
+        "source_type": str(rec.get("source_type") or ""),
+        "captured_at": rec.get("captured_at") or _utc_now_iso(),
+        "charset": str(rec.get("charset") or ""),
+    }
+
+
 _RESOURCES_TABLE_DDL = """
 CREATE TABLE IF NOT EXISTS resources (
     sha256 TEXT PRIMARY KEY,
@@ -1491,6 +1524,17 @@ CREATE TABLE IF NOT EXISTS post_resources (
     next_retry_at TEXT,
     kind TEXT,
     consumers TEXT NOT NULL DEFAULT 'epub',
+    position INTEGER NOT NULL DEFAULT 0,
+    media TEXT,
+    disabled INTEGER NOT NULL DEFAULT 0,
+    rel TEXT,
+    alternate INTEGER NOT NULL DEFAULT 0,
+    base_url TEXT,
+    source_stylesheet TEXT,
+    import_position INTEGER,
+    source_type TEXT,
+    captured_at TEXT,
+    charset TEXT,
     PRIMARY KEY (post_id, ordinal)
 );
 """
@@ -1516,6 +1560,17 @@ CREATE TABLE IF NOT EXISTS pending_post_resources (
     next_retry_at TEXT,
     kind TEXT,
     consumers TEXT NOT NULL DEFAULT 'epub',
+    position INTEGER NOT NULL DEFAULT 0,
+    media TEXT,
+    disabled INTEGER NOT NULL DEFAULT 0,
+    rel TEXT,
+    alternate INTEGER NOT NULL DEFAULT 0,
+    base_url TEXT,
+    source_stylesheet TEXT,
+    import_position INTEGER,
+    source_type TEXT,
+    captured_at TEXT,
+    charset TEXT,
     PRIMARY KEY (post_id, ordinal)
 );
 """
@@ -1553,7 +1608,11 @@ CREATE TABLE IF NOT EXISTS posts (
     pending_captured_at TEXT,
     comments_status TEXT,
     pending_comments_status TEXT,
-    pending_images_captured INTEGER
+    pending_images_captured INTEGER,
+    pending_resources_captured INTEGER,
+    styling_fingerprint TEXT,
+    styling_checked_at TEXT,
+    styling_error TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_posts_url
     ON posts(url) WHERE url IS NOT NULL;
@@ -1611,6 +1670,27 @@ _SCHEMA_V2_POSTS_COLUMNS = (
     # (stylesheets/fonts), so promotion never binds promoted html to
     # the superseded revision's stylesheets.
     ("pending_resources_captured", "INTEGER"),
+    # review13 #30: styling state is fingerprinted independently from
+    # the post HTML. A CSS-only change can then invalidate the EPUB
+    # without pretending the post body changed.
+    ("styling_fingerprint", "TEXT"),
+    ("styling_checked_at", "TEXT"),
+    ("styling_error", "TEXT"),
+)
+# review13 #30: per-usage association metadata added to both the main
+# and pending resource tables (additive, schema_version stays '2').
+_SCHEMA_V2_RESOURCE_COLUMNS = (
+    ("position", "INTEGER NOT NULL DEFAULT 0"),
+    ("media", "TEXT"),
+    ("disabled", "INTEGER NOT NULL DEFAULT 0"),
+    ("rel", "TEXT"),
+    ("alternate", "INTEGER NOT NULL DEFAULT 0"),
+    ("base_url", "TEXT"),
+    ("source_stylesheet", "TEXT"),
+    ("import_position", "INTEGER"),
+    ("source_type", "TEXT"),
+    ("captured_at", "TEXT"),
+    ("charset", "TEXT"),
 )
 _SCHEMA_V2_POST_IMAGES_COLUMNS = (
     ("alt_text", "TEXT"),
@@ -2637,18 +2717,26 @@ class YearEpubStore:
             for r in images)
         resource_sig = ()
         if self._post_resources_table_exists():
+            columns = self._table_columns("post_resources")
+            extra = ""
+            if "position" in columns:
+                extra = (", pr.position, pr.media, pr.disabled, pr.rel,"
+                         " pr.alternate, pr.base_url,"
+                         " pr.source_stylesheet, pr.import_position,"
+                         " pr.source_type, pr.charset")
             rows = conn.execute(
                 "SELECT pr.ordinal, pr.role, pr.status,"
                 " pr.resource_sha256, rs.relative_path, pr.mime_type,"
-                " pr.source_url, pr.final_url"
+                " pr.source_url, pr.final_url" + extra +
                 " FROM post_resources pr"
                 " LEFT JOIN resources rs"
                 " ON rs.sha256 = pr.resource_sha256"
                 " WHERE pr.post_id = ?"
                 " ORDER BY pr.ordinal", (post_id,)).fetchall()
             packaged = []
-            for (ordinal, role, status, sha, rel, mime,
-                    source_url, final_url) in rows:
+            for raw in rows:
+                (ordinal, role, status, sha, rel, mime,
+                 source_url, final_url) = raw[:8]
                 if status != "downloaded":
                     continue
                 member_role = (role if role == _RESOURCE_ROLE_IMAGE
@@ -2656,11 +2744,22 @@ class YearEpubStore:
                 if _epub_resource_member_name(
                         sha, rel, member_role) is None:
                     continue
+                assoc = ()
+                if extra and role == _RESOURCE_ROLE_STYLESHEET:
+                    # Order/media/import metadata is book-visible only
+                    # for stylesheets; an image/font response-order
+                    # change does not alter packaged bytes.
+                    assoc = tuple(raw[8:])
                 packaged.append(
                     (int(ordinal), role, sha, rel, mime,
                      _resource_url_key(source_url),
-                     _resource_url_key(final_url)))
+                     _resource_url_key(final_url), assoc))
             resource_sig = tuple(packaged)
+        # The styling fingerprint is derivable/operational state: the
+        # book-visible signature already pins the actual resource rows,
+        # order, media and import relations. Excluding the fingerprint
+        # keeps a failed/retried capture that changes no packaged bytes
+        # from forcing a rebuild (review12 #25).
         return (row[0], int(row[1] or 0), row[2], row[3], row[4],
                 row[5], image_sig, resource_sig)
 
@@ -2765,7 +2864,12 @@ class YearEpubStore:
             self._conn.execute("BEGIN IMMEDIATE")
             for table, additions in (
                     ("posts", _SCHEMA_V2_POSTS_COLUMNS),
-                    ("post_images", _SCHEMA_V2_POST_IMAGES_COLUMNS)):
+                    ("post_images", _SCHEMA_V2_POST_IMAGES_COLUMNS),
+                    ("post_resources", _SCHEMA_V2_RESOURCE_COLUMNS),
+                    ("pending_post_resources",
+                     _SCHEMA_V2_RESOURCE_COLUMNS)):
+                if not self._table_exists(table):
+                    continue
                 existing = self._table_columns(table)
                 for name, decl in additions:
                     if name not in existing:
@@ -2821,6 +2925,30 @@ class YearEpubStore:
         except sqlite3.Error:
             return None
         return row[0] if row else None
+
+    def record_styling_state(self, post_id, fingerprint,
+                             checked_at=None, error=None) -> bool:
+        """Record styling fingerprint without bumping generation.
+
+        Used to establish the baseline on the first unchanged refresh;
+        operational metadata alone never invalidates a published book.
+        """
+        if self._conn is None:
+            return False
+        cols = self._table_columns("posts")
+        if "styling_fingerprint" not in cols:
+            return False
+        try:
+            with self._conn:
+                cur = self._conn.execute(
+                    "UPDATE posts SET styling_fingerprint = ?,"
+                    " styling_checked_at = ?, styling_error = ?"
+                    " WHERE id = ?",
+                    (fingerprint, checked_at or _utc_now_iso(),
+                     error, post_id))
+        except sqlite3.Error:
+            return False
+        return cur.rowcount > 0
 
     def touch_post_checked(self, post_id, ts) -> bool:
         """Update only posts.last_checked_at; True if a row matched."""
@@ -2878,7 +3006,7 @@ class YearEpubStore:
                 if existing is not None:
                     relative_path = existing["relative_path"]
                     mime = existing["mime_type"]
-            rows.append({
+            row = {
                 "post_id": None,  # filled by the caller
                 "ordinal": int(rec.get("ordinal") or 0),
                 "role": role,
@@ -2895,7 +3023,9 @@ class YearEpubStore:
                 "next_retry_at": rec.get("next_retry_at"),
                 "kind": rec.get("kind"),
                 "consumers": rec.get("consumers") or "epub",
-            })
+            }
+            row.update(_resource_association_fields(rec))
+            rows.append(row)
         return rows
 
     def _insert_pending_resource_rows(self, conn, post_id, rows):
@@ -2927,15 +3057,23 @@ class YearEpubStore:
                 "INSERT INTO pending_post_resources"
                 " (post_id, ordinal, role, source_url, final_url,"
                 " resource_sha256, status, attempt_count, last_error,"
-                " mime_type, size_bytes, next_retry_at, kind, consumers)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " mime_type, size_bytes, next_retry_at, kind, consumers,"
+                " position, media, disabled, rel, alternate, base_url,"
+                " source_stylesheet, import_position, source_type,"
+                " captured_at, charset)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,"
+                " ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (post_id, row["ordinal"], row["role"],
                  row["source_url"], row["final_url"],
                  row["resource_sha256"], row["status"],
                  row["attempts"], row["error"] or None,
                  row["mime_type"], row["size_bytes"],
                  row["next_retry_at"], row["kind"],
-                 row["consumers"]))
+                 row["consumers"], row["position"], row["media"],
+                 row["disabled"], row["rel"], row["alternate"],
+                 row["base_url"], row["source_stylesheet"],
+                 row["import_position"], row["source_type"],
+                 row["captured_at"], row["charset"]))
 
     def _prepare_pending_image_rows(self, images, fingerprint):
         """Normalize pending image records (same shape upsert_post
@@ -3028,7 +3166,10 @@ class YearEpubStore:
 
     def upsert_pending_revision(self, post_id, html, fingerprint,
                                 captured_at, comments_status=None,
-                                images=None, resources=None) -> bool:
+                                images=None, resources=None,
+                                styling_fingerprint=None,
+                                styling_checked_at=None,
+                                styling_error=None) -> bool:
         """Store a pending revision; True if a row matched.
 
         The posts row must already exist (callers upsert the main
@@ -3080,6 +3221,15 @@ class YearEpubStore:
         if "pending_resources_captured" in cols:
             sets.append("pending_resources_captured = ?")
             params.append(resources_captured)
+        if "styling_fingerprint" in cols:
+            sets.append("styling_fingerprint = COALESCE(?,"
+                        " styling_fingerprint)")
+            params.append(styling_fingerprint)
+            sets.append("styling_checked_at = COALESCE(?,"
+                        " styling_checked_at)")
+            params.append(styling_checked_at)
+            sets.append("styling_error = ?")
+            params.append(styling_error)
         params.append(post_id)
         try:
             with self._conn:
@@ -3258,11 +3408,18 @@ class YearEpubStore:
             "INSERT INTO post_resources"
             " (post_id, ordinal, role, source_url, final_url,"
             " resource_sha256, status, attempt_count, last_error,"
-            " mime_type, size_bytes, next_retry_at, kind, consumers)"
+            " mime_type, size_bytes, next_retry_at, kind, consumers,"
+            " position, media, disabled, rel, alternate, base_url,"
+            " source_stylesheet, import_position, source_type,"
+            " captured_at, charset)"
             " SELECT post_id, ordinal, role, source_url, final_url,"
             " resource_sha256, status, COALESCE(attempt_count, 0),"
             " last_error, mime_type, size_bytes, next_retry_at, kind,"
-            " COALESCE(consumers, 'epub')"
+            " COALESCE(consumers, 'epub'),"
+            " COALESCE(position, ordinal), media,"
+            " COALESCE(disabled, 0), rel, COALESCE(alternate, 0),"
+            " base_url, source_stylesheet, import_position,"
+            " source_type, captured_at, charset"
             " FROM pending_post_resources WHERE post_id = ?",
             (post_id,))
         conn.execute(
@@ -3740,6 +3897,7 @@ class YearEpubStore:
                 "next_retry_at": rec.get("next_retry_at"),
                 "consumers": rec.get("consumers") or "epub",
             }
+            row.update(_resource_association_fields(rec))
             if row["status"] == "downloaded" \
                     and rec.get("data") is not None:
                 info = self.store_resource_bytes(
@@ -3776,8 +3934,9 @@ class YearEpubStore:
                                   content_sha256, captured_at,
                                   fingerprint, last_checked_at,
                                   source_status, comment_count,
-                                  comments_status)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                  comments_status, styling_fingerprint,
+                                  styling_checked_at, styling_error)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     url=excluded.url, year=excluded.year,
                     title=excluded.title, date=excluded.date,
@@ -3792,7 +3951,14 @@ class YearEpubStore:
                     comment_count=COALESCE(excluded.comment_count,
                                            posts.comment_count),
                     comments_status=COALESCE(excluded.comments_status,
-                                             posts.comments_status)
+                                             posts.comments_status),
+                    styling_fingerprint=COALESCE(
+                        excluded.styling_fingerprint,
+                        posts.styling_fingerprint),
+                    styling_checked_at=COALESCE(
+                        excluded.styling_checked_at,
+                        posts.styling_checked_at),
+                    styling_error=excluded.styling_error
                 """,
                 (post_id, url or None, year, title, date, html_text,
                  content_sha, _utc_now_iso(),
@@ -3801,7 +3967,10 @@ class YearEpubStore:
                  (comment_count if comment_count is not None
                   else entry.get("comment_count")),
                  (comments_status if comments_status is not None
-                  else entry.get("comments_status"))),
+                  else entry.get("comments_status")),
+                 entry.get("styling_fingerprint"),
+                 entry.get("styling_checked_at"),
+                 entry.get("styling_error")),
             )
             if preserve_images:
                 # Metadata-only re-upsert: existing rows untouched.
@@ -3860,15 +4029,25 @@ class YearEpubStore:
                             (post_id, ordinal, role, source_url,
                              final_url, resource_sha256, status,
                              attempt_count, last_error, mime_type,
-                             size_bytes, next_retry_at, kind, consumers)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                             size_bytes, next_retry_at, kind, consumers,
+                             position, media, disabled, rel, alternate,
+                             base_url, source_stylesheet,
+                             import_position, source_type, captured_at,
+                             charset)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (post_id, row["ordinal"], row["role"],
                          row["source_url"], row["final_url"],
                          row["sha256"], row["status"], row["attempts"],
                          row["error"] or None, row["mime_type"],
                          row["size_bytes"], row["next_retry_at"],
-                         row["kind"], row["consumers"]),
+                         row["kind"], row["consumers"],
+                         row["position"], row["media"],
+                         row["disabled"], row["rel"], row["alternate"],
+                         row["base_url"], row["source_stylesheet"],
+                         row["import_position"], row["source_type"],
+                         row["captured_at"], row["charset"]),
                     )
             # review12 §4: bump only when the book-visible signature
             # actually moved inside this transaction.
@@ -6670,10 +6849,21 @@ def _epub_resource_catalog(store, posts) -> dict:
             declared = res.get("mime_type") or res.get("pool_mime")
             row = {
                 "ordinal": int(res.get("ordinal") or 0),
+                "position": int(res.get("position")
+                                or res.get("ordinal") or 0),
                 "role": role, "sha256": sha,
                 "relative_path": rel,
                 "source_url": res.get("source_url") or "",
                 "final_url": res.get("final_url") or "",
+                "base_url": res.get("base_url") or "",
+                "media": res.get("media") or "",
+                "disabled": 1 if res.get("disabled") else 0,
+                "rel": res.get("rel") or "",
+                "alternate": 1 if res.get("alternate") else 0,
+                "source_stylesheet": res.get("source_stylesheet") or "",
+                "import_position": res.get("import_position"),
+                "source_type": res.get("source_type") or "",
+                "charset": res.get("charset") or "",
                 "status": res.get("status"),
                 "error": res.get("last_error") or "",
                 "packageable": False, "reason": "",
@@ -6692,6 +6882,8 @@ def _epub_resource_catalog(store, posts) -> dict:
             elif row["status"] == "downloaded":
                 row["reason"] = "resource row has no stored media"
             rows.append(row)
+        rows.sort(key=lambda row: (
+            int(row.get("position") or 0), int(row["ordinal"])))
         catalog["post_rows"][post_id] = rows
     return catalog
 
@@ -6935,6 +7127,8 @@ class _PageResourceCollector:
         self.responses = []       # metadata dicts, in page-load order
         self.image_responses = []  # image metadata only, no body reads
         self.document = None      # metadata of the page's HTML response
+        self.stylesheets = []     # document.styleSheets order metadata
+        self.stylesheet_capture_error = None
         self._seen = set()    # ids of already recorded Response objects
 
     def on_response(self, response):
@@ -6993,10 +7187,16 @@ class _PageResourceCollector:
             role = _RESOURCE_ROLE_IMAGE
         else:
             role = _resource_role_for_mime(declared, rtype)
+        charset = ""
+        for part in declared.split(";")[1:]:
+            key, _sep, value = part.partition("=")
+            if key.strip().lower() == "charset":
+                charset = value.strip().strip("\"'")
+                break
         return {"source_url": source_url, "final_url": final_url,
                 "status": getattr(response, "status", None),
-                "mime": declared, "resource_type": rtype,
-                "role": role,
+                "mime": declared, "charset": charset,
+                "resource_type": rtype, "role": role,
                 "content_length": content_length,
                 "redirects": redirects, "response": response}
 
@@ -7029,6 +7229,280 @@ def _css_image_record_stub(source_url, final_url):
             "mime_type": None, "size_bytes": None}
 
 
+_STYLESHEET_ORDER_JS = r"""
+() => {
+  const out = [];
+  const walk = (sheet, parentHref, importPosition, depth) => {
+    if (!sheet || depth > 8) return;
+    const owner = sheet.ownerNode || null;
+    const tag = owner && owner.tagName ? owner.tagName.toUpperCase() : "";
+    const href = sheet.href || "";
+    const text = tag === "STYLE" ? (owner.textContent || "") : "";
+    const rel = owner && owner.getAttribute
+      ? (owner.getAttribute("rel") || "") : "";
+    const title = owner && owner.getAttribute
+      ? (owner.getAttribute("title") || "") : "";
+    const media = sheet.media && sheet.media.mediaText
+      ? sheet.media.mediaText : "";
+    out.push({
+      href: href,
+      text: text,
+      type: parentHref ? "import" : (tag === "STYLE" ? "style" : "link"),
+      media: media,
+      disabled: !!sheet.disabled,
+      rel: rel,
+      title: title,
+      parentHref: parentHref || "",
+      importPosition: importPosition,
+      position: out.length,
+      depth: depth
+    });
+    try {
+      const rules = sheet.cssRules || [];
+      for (let i = 0; i < rules.length; i++) {
+        const rule = rules[i];
+        if (rule.styleSheet) {
+          walk(rule.styleSheet, href || parentHref, i, depth + 1);
+        }
+      }
+    } catch (e) { /* cross-origin CSSOM restriction */ }
+  };
+  const sheets = document.styleSheets || [];
+  for (let i = 0; i < sheets.length; i++) {
+    walk(sheets[i], "", i, 0);
+  }
+  return out;
+}
+"""
+
+
+async def _capture_document_stylesheets(page):
+    """Capture document.styleSheets order/applicability metadata.
+
+    Returns a list of dicts (or None when the page cannot be
+    evaluated). Response bodies are still captured independently by the
+    response collector: cross-origin CSSOM access may throw, but the
+    network response is unaffected. Dynamic stylesheets are represented
+    by the loaded document state, not the original HTML.
+    """
+    evaluate = getattr(page, "evaluate", None)
+    if not callable(evaluate):
+        return None
+    try:
+        data = await evaluate(_STYLESHEET_ORDER_JS)
+    except Exception as e:
+        logger.debug(f"document.styleSheets capture failed: {e}")
+        return None
+    if not isinstance(data, (list, tuple)):
+        return None
+    out = []
+    for index, entry in enumerate(data):
+        if not isinstance(entry, dict):
+            continue
+        try:
+            position = int(entry.get("position", index))
+        except (TypeError, ValueError):
+            position = index
+        try:
+            import_position = int(entry.get("importPosition", 0))
+        except (TypeError, ValueError):
+            import_position = 0
+        out.append({
+            "href": str(entry.get("href") or ""),
+            "text": str(entry.get("text") or ""),
+            "source_type": str(entry.get("type") or "link"),
+            "media": str(entry.get("media") or ""),
+            "disabled": bool(entry.get("disabled")),
+            "rel": str(entry.get("rel") or ""),
+            "title": str(entry.get("title") or ""),
+            "parent_href": str(entry.get("parentHref") or ""),
+            "import_position": import_position,
+            "position": position,
+        })
+    return out
+
+
+def _apply_stylesheet_metadata(records, stylesheets, page_url=""):
+    """Reorder/annotate captured records by document stylesheet order.
+
+    ``stylesheets`` is the ``document.styleSheets`` metadata (or None
+    when unavailable). An inline ``<style>`` body becomes a stylesheet
+    resource association with its own media/position; captured
+    ``@import`` targets are attached to their importing stylesheet so
+    the builder can keep the import instead of appending a second
+    top-level sheet. Without metadata the historical response-order
+    list is returned untouched.
+    """
+    if not stylesheets:
+        return records
+    by_url = {}
+    for record in records:
+        if record.get("role") != _RESOURCE_ROLE_STYLESHEET:
+            continue
+        for value in (record.get("source_url"), record.get("final_url")):
+            key = _resource_url_key(value)
+            if key:
+                by_url.setdefault(key, record)
+    ordered = []
+    placed = set()
+    for index, meta in enumerate(stylesheets):
+        href = meta.get("href") or ""
+        record = by_url.get(_resource_url_key(href)) if href else None
+        if record is None and not href and meta.get("text"):
+            data = str(meta.get("text") or "").encode("utf-8")
+            if not data.strip():
+                continue
+            record = {
+                "ordinal": 0, "role": _RESOURCE_ROLE_STYLESHEET,
+                "source_url": f"inline:{page_url}#{index}",
+                "final_url": "", "status": "downloaded",
+                "error": "", "attempts": 0, "kind": None,
+                "next_retry_at": None, "consumers": "epub",
+                "data": data, "sha256": hashlib.sha256(data).hexdigest(),
+                "relative_path": None, "mime_type": "text/css",
+                "size_bytes": len(data),
+            }
+        if record is None:
+            continue
+        key = id(record)
+        if key in placed:
+            continue
+        placed.add(key)
+        record["position"] = int(meta.get("position") or index)
+        record["media"] = meta.get("media") or ""
+        record["disabled"] = 1 if meta.get("disabled") else 0
+        record["rel"] = meta.get("rel") or ""
+        record["alternate"] = 1 if "alternate" in (
+            record["rel"] or "").lower().split() else 0
+        record["source_type"] = meta.get("source_type") or "link"
+        record["base_url"] = record.get("final_url") \
+            or record.get("source_url") or page_url
+        parent_href = meta.get("parent_href") or ""
+        if parent_href:
+            parent = by_url.get(_resource_url_key(parent_href))
+            if parent is not None and id(parent) not in placed:
+                # The parent is emitted first by document order; this
+                # import relation is kept for packaging/validation.
+                record["source_stylesheet"] = parent.get("source_url") or ""
+            else:
+                record["source_stylesheet"] = parent_href
+            record["import_position"] = int(
+                meta.get("import_position") or 0)
+        ordered.append(record)
+    # Metadata may omit cross-origin imports or resources with no
+    # stylesheet entry. Keep them, in response order, after the
+    # document-ordered stylesheets.
+    for record in records:
+        if id(record) in placed:
+            continue
+        if record.get("role") == _RESOURCE_ROLE_STYLESHEET:
+            record.setdefault("position", int(record.get("ordinal") or 0))
+            record.setdefault("base_url", record.get("final_url")
+                              or record.get("source_url") or page_url)
+        ordered.append(record)
+    # Derive missing @import relations from captured CSS itself. This
+    # covers CSSOM-restricted cross-origin sheets while never fetching.
+    css_by_url = {}
+    for record in ordered:
+        if record.get("role") != _RESOURCE_ROLE_STYLESHEET:
+            continue
+        for value in (record.get("source_url"), record.get("final_url")):
+            key = _resource_url_key(value)
+            if key:
+                css_by_url.setdefault(key, record)
+    for record in ordered:
+        if record.get("role") != _RESOURCE_ROLE_STYLESHEET:
+            continue
+        if record.get("source_stylesheet"):
+            continue
+        if record.get("status") != "downloaded" \
+                or record.get("data") is None:
+            continue
+        base = record.get("base_url") or record.get("final_url") \
+            or record.get("source_url") or ""
+        try:
+            decoded, _encoding = _css_decode_resource_bytes(
+                record["data"], record.get("charset"))
+            refs = _css_discover_references(decoded, base)
+        except Exception:
+            continue
+        import_index = 0
+        for ref in refs:
+            if ref.kind != "import":
+                continue
+            child = css_by_url.get(
+                _resource_url_key(ref.resolved_url))
+            if child is None or child is record:
+                continue
+            child.setdefault("source_stylesheet",
+                             record.get("source_url") or "")
+            child.setdefault("base_url", child.get("final_url")
+                             or child.get("source_url") or base)
+            child.setdefault("import_position", import_index)
+            import_index += 1
+    # Disabled stylesheets stay stored but are not applied by the book.
+    for record in ordered:
+        if record.get("role") == _RESOURCE_ROLE_STYLESHEET:
+            record.setdefault("disabled", 0)
+            record.setdefault("alternate", 0)
+    return ordered
+
+
+def _styling_fingerprint(records, stylesheets=None):
+    """Deterministic fingerprint of the captured styling state.
+
+    Includes stylesheet content/order/media/import structure and every
+    resource association/dependency (role, URLs, base URL, position,
+    import relationship, status and binary content hash). Attempts,
+    errors/backoff and capture timestamps are operational metadata and
+    are excluded unless they change the packaged bytes (status changes
+    which bytes are available and is included).
+    """
+    rows = []
+    for record in records or []:
+        rows.append({
+            "role": record.get("role") or "",
+            "source_url": _resource_url_key(record.get("source_url")),
+            "final_url": _resource_url_key(record.get("final_url")),
+            "base_url": _resource_url_key(record.get("base_url")),
+            "sha256": record.get("sha256")
+            or record.get("resource_sha256") or "",
+            "status": record.get("status") or "",
+            "position": int(record.get("position")
+                            or record.get("ordinal") or 0),
+            "media": record.get("media") or "",
+            "disabled": 1 if record.get("disabled") else 0,
+            "rel": record.get("rel") or "",
+            "alternate": 1 if record.get("alternate") else 0,
+            "source_stylesheet": record.get("source_stylesheet") or "",
+            "import_position": record.get("import_position"),
+            "source_type": record.get("source_type") or "",
+            "charset": record.get("charset") or "",
+            "mime_type": record.get("mime_type") or "",
+            "size_bytes": record.get("size_bytes"),
+        })
+    meta = []
+    for sheet in stylesheets or ():
+        meta.append({
+            "href": _resource_url_key(sheet.get("href")),
+            "type": sheet.get("source_type") or "",
+            "media": sheet.get("media") or "",
+            "disabled": 1 if sheet.get("disabled") else 0,
+            "rel": sheet.get("rel") or "",
+            "alternate": 1 if "alternate" in (
+                sheet.get("rel") or "").lower().split() else 0,
+            "position": int(sheet.get("position") or 0),
+            "parent_href": _resource_url_key(
+                sheet.get("parent_href")),
+            "import_position": int(
+                sheet.get("import_position") or 0),
+        })
+    payload = json.dumps(
+        {"resources": rows, "stylesheets": meta},
+        sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
 async def _drain_css_image_records(collector, records, page_url,
                                    html_text):
     """role='image' records for CSS refs of captured/inline sources.
@@ -7054,10 +7528,12 @@ async def _drain_css_image_records(collector, records, page_url,
         base_url = final_url or source_url
         if not base_url:
             continue
+        css_text, _encoding = _css_decode_resource_bytes(
+            record["data"], record.get("charset"))
         seed = {
             "key": f"css:{record.get('sha256')}:"
                    f"{_resource_url_key(base_url)}",
-            "css_text": bytes(record["data"]).decode("utf-8", "replace"),
+            "css_text": css_text,
             "base_url": base_url,
             "declarations_only": False,
         }
@@ -7229,10 +7705,13 @@ async def _drain_css_image_records(collector, records, page_url,
     return out
 
 
-async def _drain_page_resources(collector, page_url="", html_text=""):
+async def _drain_page_resources(collector, page_url="", html_text="",
+                                stylesheets=None):
     """resource_records for one captured page (the single drain point).
 
-    Reads one body per recorded response, in page-load order, and
+    Reads one body per recorded response. Stylesheet records are
+    reordered by captured document order when ``stylesheets`` metadata
+    is supplied (network completion order is only the fallback), and
     returns records shaped like the post_images records (ordinal /
     source_url / final_url / sha256 / relative_path / status / data /
     error / attempts / mime / size / kind / consumers) so
@@ -7249,8 +7728,10 @@ async def _drain_page_resources(collector, page_url="", html_text=""):
     post_resources table makes every persistence path a no-op, so a
     legacy store simply keeps no resources.
     """
+    if stylesheets is None:
+        stylesheets = getattr(collector, "stylesheets", None)
     records = []
-    seen: set[str] = set()
+    seen_urls = set()
     css_count = 0
     font_count = 0
     total_bytes = 0
@@ -7267,7 +7748,8 @@ async def _drain_page_resources(collector, page_url="", html_text=""):
                   "error": "", "attempts": 0, "kind": None,
                   "next_retry_at": None, "consumers": "epub",
                   "data": None, "sha256": None, "relative_path": None,
-                  "mime_type": None, "size_bytes": None}
+                  "mime_type": None, "size_bytes": None,
+                  "charset": meta.get("charset") or ""}
 
         def _skip(reason):
             record["error"] = str(reason)
@@ -7330,9 +7812,15 @@ async def _drain_page_resources(collector, page_url="", html_text=""):
                   f"(> {MAX_RESOURCE_BYTES_PER_POST} bytes)")
             continue
         sha = hashlib.sha256(data).hexdigest()
-        if sha in seen:
-            continue  # same bytes already captured: no second row
-        seen.add(sha)
+        # Blob dedup happens in resources (PK sha256); associations must
+        # keep every source URL. Only a duplicate *usage* (same final
+        # URL) is skipped here, never identical bytes from another URL.
+        usage_key = ((_resource_url_key(final_url)
+                      or _resource_url_key(source_url)
+                      or f"url:{final_url or source_url}"), sha)
+        if usage_key in seen_urls:
+            continue
+        seen_urls.add(usage_key)
         total_bytes += len(data)
         if is_css:
             css_count += 1
@@ -7342,10 +7830,18 @@ async def _drain_page_resources(collector, page_url="", html_text=""):
                        "sha256": sha, "mime_type": mime,
                        "size_bytes": len(data), "error": ""})
         records.append(record)
+    records = _apply_stylesheet_metadata(
+        records, stylesheets, page_url)
     records.extend(await _drain_css_image_records(
         collector, records, page_url, html_text))
     for index, record in enumerate(records, start=1):
         record["ordinal"] = index
+        if record.get("role") == _RESOURCE_ROLE_STYLESHEET:
+            record.setdefault("position", index)
+            record.setdefault("base_url", record.get("final_url")
+                              or record.get("source_url") or page_url)
+        else:
+            record.setdefault("position", index)
     if page_url and any(r["status"] != "downloaded" for r in records):
         logger.debug(
             f"EPUB resource capture for {page_url}: "
@@ -12881,11 +13377,13 @@ async def archive_post(
         if missing == ["pdfa"] and _file_present(post_pdf_path) \
                 and not refresh_post:
             try:
-                pdfa_result = convert_pdf_to_pdfa(post_pdf_path, pdfa_dir)
+                pdfa_result = await convert_pdf_to_pdfa_async(
+                    post_pdf_path, pdfa_dir)
                 if pdfa_result is not None:
                     _record_manifest(
                         "pdfa", _sha256_file(pdfa_result),
-                        validation=validate_pdfa_level(pdfa_result))
+                        validation=await validate_pdfa_level_async(
+                            pdfa_result))
                     add_unique(checkpoint, "pdfa_done", url)
                     created_this_run.add("pdfa")
             except Exception as e:
@@ -13087,16 +13585,33 @@ async def archive_post(
         # builder can rewrite. Only the EPUB consumer needs captured
         # resources, so a PDF/MD-only run never pays for reading
         # stylesheet/image bodies.
-        resource_records = []
-        if "epub" in missing_set:
+        # review13 #30: resources are captured from the same browser
+        # session whenever EPUB styling is applicable, including a
+        # refresh that found no missing format. A capture exception is
+        # None (unknown), never [] (authoritative empty): a failed
+        # capture must not erase previously stored associations.
+        resource_records = None
+        stylesheet_metadata = None
+        styling_fingerprint_value = None
+        resource_capture_error = None
+        if epub and ("epub" in missing_set or refresh_post):
             try:
+                stylesheet_metadata = await _capture_document_stylesheets(
+                    page)
                 resource_records = await _drain_page_resources(
                     resource_collector, url,
                     html_text=_entry_html_with_comments(
-                        str(entry_div), comments_html))
+                        str(entry_div), comments_html),
+                    stylesheets=stylesheet_metadata)
+                styling_fingerprint_value = _styling_fingerprint(
+                    resource_records, stylesheet_metadata)
             except Exception as e:
-                logger.debug(f"Resource capture skipped for {url}: {e}")
-                resource_records = []
+                resource_capture_error = str(e)
+                logger.warning(
+                    f"Resource capture failed for {url}; keeping "
+                    f"previous styling associations: {e}")
+                resource_records = None
+                styling_fingerprint_value = None
         # Fingerprint parity: images use the embed pipeline's own
         # candidate rules (srcset>src>data-src>data-original), and
         # tags/security come from best-effort markup extraction
@@ -13124,6 +13639,7 @@ async def archive_post(
         if refresh_post:
             pid_epub = epub_entry_id(url, stored_title, epub_date)
             db_fingerprint = None
+            db_styling_fingerprint = None
             try:
                 _identity = post_identity_key(post_info)
                 if epub_db_path(base_dir, int(year)).exists():
@@ -13132,14 +13648,26 @@ async def archive_post(
                         db_fingerprint = _stored_fingerprint_for(
                             checkpoint, _identity, _store,
                             epub_id=pid_epub)
+                        _stored_post = _store.get_post(pid_epub)
+                        if _stored_post is not None:
+                            db_styling_fingerprint = _stored_post.get(
+                                "styling_fingerprint")
                 else:
                     # No yearly DB (PDF/WARC-only): manifest fallback.
                     db_fingerprint = _stored_fingerprint_for(
                         checkpoint, _identity, None)
             except Exception as e:
                 logger.debug(f"Refresh fingerprint lookup failed: {e}")
+            # A legacy/unfingerprinted row is *unknown*, not changed:
+            # the first successful refresh records the baseline without
+            # regenerating every artifact. Later captures compare.
+            styling_changed = (
+                bool(db_styling_fingerprint)
+                and styling_fingerprint_value is not None
+                and db_styling_fingerprint != styling_fingerprint_value)
             if db_fingerprint is not None \
-                    and db_fingerprint == capture_fingerprint:
+                    and db_fingerprint == capture_fingerprint \
+                    and not styling_changed:
                 refresh_status = "unchanged"
                 # Keep the preflight missing set: only genuinely
                 # missing formats are generated below (usually none).
@@ -13148,6 +13676,17 @@ async def archive_post(
                         with YearEpubStore(base_dir, int(year)) as _store:
                             _store.touch_post_checked(
                                 pid_epub, _utc_now_iso())
+                            if styling_fingerprint_value \
+                                    and not db_styling_fingerprint:
+                                _store.record_styling_state(
+                                    pid_epub,
+                                    styling_fingerprint_value,
+                                    error=resource_capture_error)
+                            elif resource_capture_error:
+                                _store.record_styling_state(
+                                    pid_epub,
+                                    db_styling_fingerprint,
+                                    error=resource_capture_error)
                 except Exception as e:
                     logger.debug(f"Could not touch last_checked_at: {e}")
                 if not missing:
@@ -13209,9 +13748,11 @@ async def archive_post(
                 stale_source = refresh_status == "changed" \
                     and not pdf_created_this_run
                 try:
-                    pdfa_result = convert_pdf_to_pdfa(post_pdf_path, pdfa_dir)
+                    pdfa_result = await convert_pdf_to_pdfa_async(
+                        post_pdf_path, pdfa_dir)
                     if pdfa_result is not None:
-                        pdfa_level = validate_pdfa_level(pdfa_result)
+                        pdfa_level = await validate_pdfa_level_async(
+                            pdfa_result)
                         if stale_source:
                             _record_manifest(
                                 "pdfa", _sha256_file(pdfa_result),
@@ -13344,6 +13885,13 @@ async def archive_post(
                         "source_status": "ok",
                         "comment_count": comment_count,
                         "comments_status": comments_status,
+                        "styling_fingerprint":
+                            styling_fingerprint_value,
+                        "styling_checked_at":
+                            (_utc_now_iso()
+                             if styling_fingerprint_value
+                             else None),
+                        "styling_error": resource_capture_error,
                     }
                     # Content goes to the yearly SQLite store
                     # immediately (binary media deduplicated by
@@ -13424,6 +13972,13 @@ async def archive_post(
                         "source_status": "ok",
                         "comment_count": comment_count,
                         "comments_status": comments_status,
+                        "styling_fingerprint":
+                            styling_fingerprint_value,
+                        "styling_checked_at":
+                            (_utc_now_iso()
+                             if styling_fingerprint_value
+                             else None),
+                        "styling_error": resource_capture_error,
                     }, _capture_images, _capture_resources,
                         comments_status=comments_status)
                     # Full success: any pending revision is promoted
@@ -13484,6 +14039,13 @@ async def archive_post(
                             "source_status": "ok",
                             "comment_count": comment_count,
                             "comments_status": comments_status,
+                            "styling_fingerprint":
+                                styling_fingerprint_value,
+                            "styling_checked_at":
+                                (_utc_now_iso()
+                                 if styling_fingerprint_value
+                                 else None),
+                            "styling_error": resource_capture_error,
                         }, _capture_images, _capture_resources,
                             comments_status=comments_status)
                     # H1/8.1: the pending revision carries the SAME
@@ -13496,11 +14058,23 @@ async def archive_post(
                         _utc_now_iso(),
                         comments_status=comments_status,
                         images=_capture_images,
-                        resources=_capture_resources)
+                        resources=_capture_resources,
+                        styling_fingerprint=(
+                            styling_fingerprint_value),
+                        styling_checked_at=(
+                            _utc_now_iso()
+                            if styling_fingerprint_value else None),
+                        styling_error=resource_capture_error)
                 pending_revision = {
                     "html": _combined,
                     "fingerprint": capture_fingerprint,
                     "comments_status": comments_status,
+                    "styling_fingerprint":
+                        styling_fingerprint_value,
+                    "styling_checked_at":
+                        (_utc_now_iso()
+                         if styling_fingerprint_value else None),
+                    "styling_error": resource_capture_error,
                     "captured_at": None}
                 pending_fp = capture_fingerprint
             except Exception as e:
