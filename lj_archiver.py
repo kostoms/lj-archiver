@@ -8247,6 +8247,18 @@ def _epub_scan_member(name, text, member_paths, embedded_stems, *,
                     name, tag, attr_name, value, member_paths, name)
                 if problem is not None:
                     return problem
+                if manifest_paths:
+                    for ref in _css_discover_references(
+                            "x:" + _epub_url_text(value), name,
+                            declarations_only=True):
+                        target = _epub_resolved_member(
+                            ref.value, member_paths, name)
+                        if target is not None \
+                                and target not in manifest_paths:
+                            return (
+                                f"{name}: SVG {attr_name} reference is "
+                                f"not in the EPUB manifest: "
+                                f"{ref.value!r}")
                 continue
             if local_attr not in _EPUB_URL_ATTRIBUTES:
                 continue
