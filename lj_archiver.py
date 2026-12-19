@@ -66,7 +66,7 @@ import zipfile
 from contextlib import contextmanager
 from pathlib import Path
 from typing import NamedTuple, Optional
-from urllib.parse import urljoin, urlparse, urlsplit, urlunsplit
+from urllib.parse import unquote, urljoin, urlparse, urlsplit, urlunsplit
 
 import requests
 import urllib3
@@ -7615,6 +7615,58 @@ async def _drain_page_resources(collector, page_url="", html_text=""):
     return records
 
 
+# Issue #28: one URL/attribute policy shared by the validator and the
+# builder neutralizer. Every URL-bearing attribute is classified with
+# the same primitives, so a value the reader refuses is also a value
+# the writer cannot leave behind.
+_EPUB_URL_ATTRIBUTES = frozenset({
+    "action", "archive", "background", "cite", "classid", "codebase",
+    "data", "dynsrc", "formaction", "href", "icon", "longdesc",
+    "lowsrc", "manifest", "ping", "poster", "profile", "src",
+    "srcset", "usemap", "xlink:href",
+})
+_EPUB_ALWAYS_ACTIVE_URL_ATTRIBUTES = frozenset({
+    "action", "formaction", "manifest", "ping",
+})
+_EPUB_SVG_PRESENTATION_ATTRIBUTES = frozenset({
+    "clip-path", "color-profile", "cursor", "fill", "filter",
+    "marker-end", "marker-mid", "marker-start", "mask", "stroke",
+})
+_EPUB_SMIL_TARGET_TAGS = frozenset({"animate", "set"})
+_EPUB_ACTIVE_LINK_RELS = frozenset({
+    "preload", "prefetch", "preconnect", "dns-prefetch",
+    "modulepreload", "prerender", "import",
+})
+_EPUB_MAX_SRCDOC_DEPTH = 3
+_EPUB_MAX_SCAN_NODES = 200_000
+
+
+def _epub_local_name(name) -> str:
+    """Lowercase local part of an element/attribute name."""
+    return str(name or "").lower().rsplit(":", 1)[-1]
+
+
+def _epub_url_text(value) -> str:
+    """Normalized URL text: list values join, breaks removed, edges cut."""
+    if isinstance(value, (list, tuple)):
+        text = " ".join(str(part) for part in value)
+    else:
+        text = str(value or "")
+    for char in ("\t", "\n", "\r"):
+        text = text.replace(char, "")
+    return text.strip(
+        "".join(chr(code) for code in range(0x21)) + "\x7f")
+
+
+def _epub_url_has_control(value) -> bool:
+    """True when a raw attribute value carries ASCII control characters."""
+    if isinstance(value, (list, tuple)):
+        text = " ".join(str(part) for part in value)
+    else:
+        text = str(value or "")
+    return any(ord(char) < 0x20 or ord(char) == 0x7F for char in text)
+
+
 def _epub_href_is_safe(value) -> bool:
     """Scheme safety of a hyperlink (``a href``).
 
@@ -7624,9 +7676,13 @@ def _epub_href_is_safe(value) -> bool:
     offline book or active. Ordinary external hyperlinks (a documented
     limit, §9) are *not* a failure, unlike a resource reference.
     """
-    text = str(value or "").strip()
+    if _epub_url_has_control(value):
+        return False
+    text = _epub_url_text(value)
     if not text or text.startswith("#"):
         return True
+    if "\\" in text:
+        return False
     try:
         parts = urlsplit(text)
     except ValueError:
@@ -7635,6 +7691,723 @@ def _epub_href_is_safe(value) -> bool:
     if scheme:
         return scheme in _EPUB_A_HREF_SAFE_SCHEMES
     return True
+
+
+def _epub_attribute_policy_problem(name, element, attr, value, *,
+                                   available_stems=None, member_paths=None,
+                                   source_member=None):
+    """First problem with one URL-bearing attribute, or ``None``.
+
+    The element is inspected but never mutated. ``href`` on ``a`` /
+    ``area`` follows hyperlink policy; every other URL attribute is a
+    resource reference. ``srcset`` is checked candidate by candidate,
+    so one unsafe candidate refuses the whole attribute.
+    """
+    attr_name = str(attr or "").lower()
+    local_attr = attr_name.rsplit(":", 1)[-1]
+    display = _epub_url_text(value)
+    element_name = _epub_local_name(getattr(element, "name", ""))
+    if attr_name == "xml:base":
+        return f"{name}: xml:base is not allowed"
+    if local_attr in _EPUB_ALWAYS_ACTIVE_URL_ATTRIBUTES:
+        return f"{name}: active {local_attr} attribute is not allowed"
+    if _epub_url_has_control(value):
+        return (f"{name}: unsafe {attr_name} attribute "
+                f"(control characters): {value!r}")
+    if local_attr == "usemap":
+        if not (display.startswith("#") and len(display) > 1
+                and not any(char.isspace() for char in display)):
+            return f"{name}: unsupported usemap value: {value!r}"
+        return None
+    if local_attr == "href" and element_name in ("a", "area"):
+        if not _epub_href_is_safe(value):
+            return (f"{name}: unsupported href scheme in "
+                    f"<{element_name}>: {value!r}")
+        return None
+    if local_attr not in _EPUB_URL_ATTRIBUTES:
+        return None
+    if local_attr == "srcset":
+        for candidate in _epub_srcset_values(value):
+            cls = _classify_epub_image_ref(
+                candidate, available_stems, member_paths, source_member)
+            if cls not in _EPUB_IMAGE_REF_SAFE_CLASSES:
+                return (f"{name}: unsafe srcset reference ({cls}): "
+                        f"{candidate!r}")
+        return None
+    cls = _classify_epub_image_ref(
+        display, available_stems, member_paths, source_member)
+    if cls in _EPUB_IMAGE_REF_SAFE_CLASSES:
+        return None
+    return (f"{name}: unsafe {attr_name} reference ({cls}): "
+            f"{value!r}")
+
+
+def _epub_css_value_problem(name, element, attr, value,
+                            member_paths=None, source_member=None):
+    """First CSS-policy problem in an SVG presentation attribute."""
+    text = _epub_url_text(value)
+    finding = _css_policy_problem(
+        "x:" + text, mode="declarations", member_paths=member_paths,
+        source_member=source_member,
+        allow_local_members=member_paths is not None,
+        allow_import=False)
+    if finding is None:
+        return None
+    attr_name = _epub_local_name(attr)
+    if finding.code in ("unsafe-reference", "forbidden-import"):
+        cls = finding.ref_class or finding.code
+        return (f"{name}: unsafe css SVG {attr_name} value ({cls}): "
+                f"{value!r}")
+    return (f"{name}: unsafe css SVG {attr_name} value: "
+            f"{finding.detail}")
+
+
+_EPUB_PI_HREF_RE = re.compile(
+    r"""href\s*=\s*(?:"([^"]*)"|'([^']*)')""", re.IGNORECASE)
+
+
+def _epub_pi_problem(name, text, member_paths) -> str | None:
+    """Reject XML stylesheet/model PIs that do not target a member."""
+    lowered = str(text or "").strip().lower()
+    if lowered.startswith("xml-stylesheet"):
+        label = "xml-stylesheet"
+    elif lowered.startswith("xml-model"):
+        label = "xml-model"
+    else:
+        return None
+    match = _EPUB_PI_HREF_RE.search(str(text or ""))
+    href = (match.group(1) or match.group(2)) if match else ""
+    target = _epub_zip_member_for_path(href, member_paths, name)
+    if target is None or (label == "xml-stylesheet"
+                          and not target.lower().endswith(".css")):
+        return (f"{name}: active {label} processing instruction "
+                "is not allowed")
+    return None
+
+
+def _epub_doctype_problem(text) -> bool:
+    """Whether a DOCTYPE can pull external content or define entities.
+
+    Plain HTML5 doctypes and the standard W3C XHTML/HTML DTD external
+    identifiers stay accepted; a SYSTEM identifier, an internal subset
+    or an unknown PUBLIC pair is fail-closed.
+    """
+    raw = str(text or "")
+    lowered = raw.lower()
+    if "[" in raw:
+        return True
+    if "public" not in lowered:
+        return "system" in lowered
+    quoted = re.findall(r'"([^"]*)"|\'([^\']*)\'', raw)
+    ids = [first or second for first, second in quoted]
+    if len(ids) < 2:
+        return True
+    public_id = ids[0].strip().lower()
+    system_id = ids[1].strip().lower()
+    known = public_id.startswith(
+        ("-//w3c//dtd ", "-//w3c//entities "))
+    w3c = system_id.startswith(
+        ("http://www.w3.org/", "https://www.w3.org/"))
+    return not (known and w3c)
+
+
+def _epub_smil_values(tag) -> list:
+    """Values a SMIL animate/set can write to its target attribute."""
+    values = []
+    for attr in list(tag.attrs):
+        local = str(attr).lower().rsplit(":", 1)[-1]
+        if local in ("to", "from", "by"):
+            values.append(tag.get(attr))
+        elif local == "values":
+            raw = _epub_url_text(tag.get(attr))
+            values.extend(part.strip() for part in raw.split(";")
+                          if part.strip())
+    return values
+
+
+def _epub_smil_problem(name, tag, member_paths, embedded_stems,
+                       source_member) -> str | None:
+    """Reject SVG SMIL that retargets a URL, paint or script attribute.
+
+    Benign animation (numeric/geometry targets) stays allowed; only an
+    ``animate``/``set`` writing a URL-bearing, CSS paint or ``on*``
+    attribute is active content the static policy cannot prove safe.
+    """
+    target = ""
+    for attr in list(tag.attrs):
+        local = str(attr).lower().rsplit(":", 1)[-1]
+        if local == "attributename":
+            target = _epub_url_text(tag.get(attr)).lower()
+            break
+    target = target.rsplit(":", 1)[-1]
+    if not target:
+        return None
+    if target.startswith("on"):
+        return (f"{name}: active SMIL event handler retarget "
+                "is not allowed")
+    for value in _epub_smil_values(tag):
+        if target in _EPUB_URL_ATTRIBUTES:
+            problem = _epub_attribute_policy_problem(
+                name, tag, target, value,
+                available_stems=embedded_stems,
+                member_paths=member_paths,
+                source_member=source_member)
+            if problem is not None:
+                return problem
+        elif target in _EPUB_SVG_PRESENTATION_ATTRIBUTES:
+            problem = _epub_css_value_problem(
+                name, tag, target, value, member_paths, source_member)
+            if problem is not None:
+                return problem
+        elif target == "style":
+            problem = _epub_css_reference_problem(
+                name, _epub_url_text(value), member_paths,
+                source_member, "style attribute")
+            if problem is not None:
+                return problem
+    return None
+
+
+def _epub_scan_nested_document(name, text, member_paths, embedded_stems,
+                               depth, budget) -> str | None:
+    """Scan the HTML carried by a ``srcdoc`` attribute recursively."""
+    return _epub_scan_member(
+        f"{name} (srcdoc)", text, member_paths, embedded_stems,
+        depth=depth + 1, budget=budget)
+
+
+def _epub_scan_member(name, text, member_paths, embedded_stems, *,
+                      depth=0, budget=None) -> str | None:
+    """First unsafe construct in one XHTML/HTML/SVG member, or ``None``.
+
+    Parsing failures, nested-document depth, the shared node budget,
+    active elements, active link relations, meta refresh, ``xml:base``
+    and every URL-bearing attribute are checked in fail-closed order.
+    """
+    if depth > _EPUB_MAX_SRCDOC_DEPTH:
+        return f"{name}: nested document depth limit exceeded"
+    if budget is None:
+        budget = [_EPUB_MAX_SCAN_NODES]
+    source = str(text or "").lstrip()
+    if source.startswith("<?xml ") or source.startswith("<?xml?>"):
+        end = source.find("?>")
+        if end != -1:
+            source = source[end + 2:].lstrip()
+    try:
+        soup = BeautifulSoup(source, "html.parser")
+    except Exception:
+        return f"{name}: malformed markup"
+    for node in soup.find_all(string=True):
+        kind = type(node).__name__
+        text = str(node).strip()
+        if kind == "Doctype":
+            if _epub_doctype_problem(text):
+                return (f"{name}: external or internal DOCTYPE "
+                        "is not allowed")
+            continue
+        if kind != "ProcessingInstruction":
+            continue
+        problem = _epub_pi_problem(name, text, member_paths)
+        if problem is not None:
+            return problem
+    for tag in soup.find_all(True):
+        if budget[0] <= 0:
+            return f"{name}: document scan budget exceeded"
+        budget[0] -= 1
+        local = _epub_local_name(tag.name)
+        if local in _EPUB_ACTIVE_TAGS:
+            return (f"{name}: active element <{tag.name}> "
+                    "is not allowed")
+        srcdoc = tag.get("srcdoc")
+        if srcdoc is not None:
+            problem = _epub_scan_nested_document(
+                name, str(srcdoc), member_paths, embedded_stems,
+                depth, budget)
+            if problem is not None:
+                return problem
+            return f"{name}: active srcdoc attribute is not allowed"
+        rel_tokens = set()
+        if local == "meta":
+            equiv = _epub_url_text(tag.get("http-equiv")).lower()
+            if equiv == "refresh":
+                return f"{name}: active meta refresh is not allowed"
+        if local in _EPUB_SMIL_TARGET_TAGS:
+            problem = _epub_smil_problem(
+                name, tag, member_paths, embedded_stems, name)
+            if problem is not None:
+                return problem
+        if local == "link":
+            rel_text = _epub_url_text(tag.get("rel")).lower()
+            rel_tokens = set(rel_text.split())
+            for token in rel_tokens:
+                if token in _EPUB_ACTIVE_LINK_RELS:
+                    return (f"{name}: active link rel '{token}' "
+                            "is not allowed")
+            if "stylesheet" in rel_tokens:
+                href = tag.get("href")
+                if _epub_url_has_control(href):
+                    return (f"{name}: unsafe href attribute "
+                            f"(control characters): {href!r}")
+                cls = _classify_epub_image_ref(
+                    href, embedded_stems, member_paths, name)
+                if cls not in _EPUB_IMAGE_REF_SAFE_CLASSES:
+                    if cls == "relative-unresolved":
+                        return (
+                            f"{name}: unresolved stylesheet reference "
+                            f"({cls}): {href!r}")
+                    return (
+                        f"{name}: unsafe stylesheet reference "
+                        f"({cls}): {href!r}")
+                href_text = _epub_url_text(href)
+                if not urlsplit(href_text).path.lower().endswith(
+                        ".css"):
+                    return (
+                        f"{name}: stylesheet reference is not a .css "
+                        f"member: {href!r}")
+        for attr in list(tag.attrs):
+            attr_name = str(attr)
+            local_attr = attr_name.lower().rsplit(":", 1)[-1]
+            value = tag.get(attr)
+            if attr_name.lower() == "xml:base":
+                return f"{name}: xml:base is not allowed"
+            if attr_name.lower().startswith("on"):
+                return (f"{name}: active event handler {attr_name} "
+                        "is not allowed")
+            if local_attr == "style":
+                style_text = _epub_url_text(value)
+                if style_text:
+                    problem = _epub_css_reference_problem(
+                        name, style_text, member_paths, name,
+                        "style attribute")
+                    if problem is not None:
+                        return problem
+                continue
+            if local_attr in _EPUB_SVG_PRESENTATION_ATTRIBUTES:
+                problem = _epub_css_value_problem(
+                    name, tag, attr_name, value, member_paths, name)
+                if problem is not None:
+                    return problem
+                continue
+            if local_attr not in _EPUB_URL_ATTRIBUTES:
+                continue
+            if (local == "link" and "stylesheet" in rel_tokens
+                    and attr_name.lower() == "href"):
+                continue
+            problem = _epub_attribute_policy_problem(
+                name, tag, attr_name, value,
+                available_stems=embedded_stems,
+                member_paths=member_paths, source_member=name)
+            if problem is not None:
+                return problem
+        if local == "style":
+            problem = _epub_css_reference_problem(
+                name, tag.get_text(), member_paths, name, "<style>")
+            if problem is not None:
+                return problem
+    return None
+
+
+def _epub_parse_xml(text):
+    """Parse container/OPF XML with the pinned HTML parser.
+
+    OPF/container documents are read for local names, attributes and
+    text only, so the parser must not depend on the optional lxml
+    extra: ``html.parser`` is deterministic in every install. A leading
+    XML declaration is dropped first so BeautifulSoup does not emit its
+    XML-parsed-as-HTML warning for every package document.
+    """
+    source = str(text or "").lstrip()
+    if source.startswith("<?xml ") or source.startswith("<?xml?>"):
+        end = source.find("?>")
+        if end != -1:
+            source = source[end + 2:].lstrip()
+    return BeautifulSoup(source, "html.parser")
+
+
+_EPUB_CONTAINER_PATH = "META-INF/container.xml"
+_EPUB_PACKAGE_MEDIA_TYPE = "application/oebps-package+xml"
+_EPUB_PROHIBITED_MANIFEST_PROPERTIES = frozenset({
+    "remote-resources", "scripted",
+})
+_EPUB_MANIFEST_MEDIA_TYPES = frozenset({
+    "application/xhtml+xml", "text/css",
+    "application/x-dtbncx+xml", "application/smil+xml",
+    "application/oebps-package+xml",
+    "application/vnd.ms-opentype",
+    "application/vnd.ms-fontobject",
+})
+_EPUB_MANIFEST_MEDIA_PREFIXES = (
+    "image/", "audio/", "video/", "font/", "application/font-",
+    "application/x-font-", "application/opentype",
+)
+
+
+def _epub_manifest_media_allowed(value) -> bool:
+    text = str(value or "").strip().lower()
+    return (text in _EPUB_MANIFEST_MEDIA_TYPES
+            or text.startswith(_EPUB_MANIFEST_MEDIA_PREFIXES))
+
+
+def _epub_normalize_member_path(path) -> str | None:
+    """Normalized book-relative member path, or ``None`` if unsafe."""
+    text = str(path or "")
+    if not text or "\\" in text:
+        return None
+    if any(ord(char) < 0x20 or ord(char) == 0x7F for char in text):
+        return None
+    if text.startswith("/"):
+        return None
+    segments = []
+    for segment in text.split("/"):
+        if segment in ("", "."):
+            continue
+        if segment == "..":
+            if not segments:
+                return None
+            segments.pop()
+            continue
+        segments.append(segment)
+    if not segments:
+        return None
+    return "/".join(segments)
+
+
+def _epub_zip_member_for_path(value, member_paths,
+                              base_member=None) -> str | None:
+    """Resolve a container/OPF reference to one exact ZIP member."""
+    if _epub_url_has_control(value):
+        return None
+    text = _epub_url_text(value)
+    if not text:
+        return None
+    try:
+        parts = urlsplit(text)
+    except ValueError:
+        return None
+    if parts.scheme or parts.netloc:
+        return None
+    path = parts.path
+    if path.startswith("/") or "\\" in path:
+        return None
+    path = unquote(path)
+    if _epub_url_has_control(path):
+        return None
+    if base_member:
+        source = str(base_member).strip("/")
+        base = source.rsplit("/", 1)[0] if "/" in source else ""
+        path = f"{base}/{path}" if base else path
+    resolved = _epub_normalize_member_path(path)
+    if resolved and resolved in member_paths:
+        return resolved
+    return None
+
+
+def _epub_validate_container(zf, member_paths):
+    """Validate ``META-INF/container.xml``; return (opf member, problem)."""
+    if _EPUB_CONTAINER_PATH not in member_paths:
+        return None, "missing container.xml"
+    try:
+        raw = zf.read(_EPUB_CONTAINER_PATH)
+        text = raw.decode("utf-8")
+    except (OSError, KeyError, UnicodeDecodeError,
+            zipfile.BadZipFile) as e:
+        return None, f"unreadable container.xml: {e}"
+    soup = _epub_parse_xml(text)
+    root = soup.find(True)
+    if root is None or _epub_local_name(root.name) != "container":
+        return None, "container.xml is not a container"
+    rootfiles = [
+        tag for tag in root.find_all(True)
+        if _epub_local_name(tag.name) == "rootfile"
+    ]
+    if not rootfiles:
+        return None, "container.xml has no rootfile"
+    first_problem = None
+    for rootfile in rootfiles:
+        full_path = rootfile.get("full-path")
+        target = _epub_zip_member_for_path(full_path, member_paths)
+        if target is None or not target.lower().endswith(".opf"):
+            first_problem = (
+                "container.xml rootfile is not a packaged .opf: "
+                f"{full_path!r}")
+            continue
+        media_type = rootfile.get("media-type")
+        if media_type is not None and str(media_type).strip().lower() \
+                != _EPUB_PACKAGE_MEDIA_TYPE:
+            first_problem = (
+                "container.xml rootfile has unsupported media-type: "
+                f"{media_type!r}")
+            continue
+        return target, None
+    return None, first_problem or "container.xml has no usable rootfile"
+
+
+def _epub_validate_package(zf, opf_name, member_paths):
+    """Validate the OPF manifest/spine/nav of one book."""
+    try:
+        raw = zf.read(opf_name)
+        text = raw.decode("utf-8")
+    except (OSError, KeyError, UnicodeDecodeError,
+            zipfile.BadZipFile) as e:
+        return f"{opf_name}: unreadable package: {e}"
+    soup = _epub_parse_xml(text)
+    root = soup.find(True)
+    if root is None or _epub_local_name(root.name) != "package":
+        return f"{opf_name}: package root element is missing"
+    version = root.get("version")
+    version_text = str(version).strip() if version is not None else ""
+    if version_text and version_text not in ("2.0", "3.0"):
+        return f"{opf_name}: unsupported package version: {version!r}"
+    manifests = [
+        tag for tag in root.find_all(True)
+        if _epub_local_name(tag.name) == "manifest"
+    ]
+    if not manifests:
+        # A legacy/empty package is accepted by the pinned fixtures.
+        return None
+    if len(manifests) > 1:
+        return f"{opf_name}: package has multiple manifest elements"
+    manifest = manifests[0]
+    items = [
+        tag for tag in manifest.find_all(True)
+        if _epub_local_name(tag.name) == "item"
+    ]
+    if not items:
+        return f"{opf_name}: manifest has no items"
+    entries = {}
+    for item in items:
+        item_id = str(item.get("id") or "").strip()
+        if not item_id:
+            return f"{opf_name}: manifest item is missing id"
+        if item_id in entries:
+            return f"{opf_name}: duplicate manifest id: {item_id!r}"
+        href = item.get("href")
+        if not href:
+            return f"{opf_name}: manifest item is missing href"
+        media_type = str(item.get("media-type") or "").strip().lower()
+        if not media_type:
+            return f"{opf_name}: manifest item is missing media-type"
+        if not _epub_manifest_media_allowed(media_type):
+            return (
+                f"{opf_name}: manifest item has unsupported "
+                f"media-type: {media_type!r}")
+        props = _epub_url_text(item.get("properties")).lower().split()
+        bad = _EPUB_PROHIBITED_MANIFEST_PROPERTIES.intersection(props)
+        if bad:
+            return (
+                f"{opf_name}: manifest item has prohibited "
+                f"properties: {sorted(bad)!r}")
+        target = _epub_zip_member_for_path(
+            href, member_paths, opf_name)
+        if target is None:
+            return f"{opf_name}: unresolved manifest href: {href!r}"
+        entries[item_id] = {
+            "target": target, "media": media_type, "props": props,
+        }
+    spines = [
+        tag for tag in root.find_all(True)
+        if _epub_local_name(tag.name) == "spine"
+    ]
+    if len(spines) != 1:
+        return f"{opf_name}: package must have exactly one spine"
+    spine = spines[0]
+    itemrefs = [
+        tag for tag in spine.find_all(True)
+        if _epub_local_name(tag.name) == "itemref"
+    ]
+    if not itemrefs:
+        return f"{opf_name}: spine has no itemref"
+    toc_target = None
+    toc = spine.get("toc")
+    if toc:
+        toc_id = str(toc).strip()
+        toc_entry = entries.get(toc_id)
+        if toc_entry is None:
+            return (
+                f"{opf_name}: spine toc references missing "
+                f"item: {toc_id!r}")
+        if toc_entry["media"] != "application/x-dtbncx+xml":
+            return (
+                f"{opf_name}: spine toc is not an NCX item: "
+                f"{toc_id!r}")
+        toc_target = toc_entry
+    for itemref in itemrefs:
+        idref = str(itemref.get("idref") or "").strip()
+        if not idref:
+            return f"{opf_name}: spine itemref is missing idref"
+        entry = entries.get(idref)
+        if entry is None:
+            return (
+                f"{opf_name}: spine itemref references missing "
+                f"item: {idref!r}")
+        if entry["media"] != "application/xhtml+xml":
+            return (
+                f"{opf_name}: spine itemref is not an XHTML "
+                f"item: {idref!r}")
+    nav_entries = [
+        entry for entry in entries.values()
+        if "nav" in entry["props"]
+    ]
+    if not nav_entries:
+        nav_entries = [
+            entry for entry in entries.values()
+            if entry["target"].rsplit("/", 1)[-1].lower()
+            in ("nav.xhtml", "nav.html")
+        ]
+    if not nav_entries:
+        if version_text == "2.0" and toc_target is not None:
+            return None
+        return f"{opf_name}: nav item is missing"
+    if any(entry["media"] == "application/xhtml+xml"
+           for entry in nav_entries):
+        return None
+    return f"{opf_name}: nav item is not an XHTML document"
+
+
+def _epub_canonical_image_url(value, available_by_stem) -> str | None:
+    """Canonical ``images/<stored>`` name for a known image stem."""
+    if _epub_url_has_control(value):
+        return None
+    text = _epub_url_text(value)
+    try:
+        parts = urlsplit(text)
+    except ValueError:
+        return None
+    if parts.scheme or parts.netloc:
+        return None
+    path = parts.path
+    while path.startswith("./"):
+        path = path[2:]
+    if not path.startswith("images/"):
+        return None
+    name = path[len("images/"):]
+    if not name or "/" in name:
+        return None
+    stem = name.rsplit(".", 1)[0] if "." in name else name
+    canonical = (available_by_stem or {}).get(stem)
+    if not canonical:
+        return None
+    return f"images/{canonical}"
+
+
+def _epub_neutralize_url_attributes(
+        dom, *, available_by_stem, member_paths, source_member,
+        base_url, url_members) -> bool:
+    """Remove or rewrite every URL attribute the validator refuses.
+
+    Returns ``True`` when the DOM changed, so the caller serializes it.
+    ``a``/``area`` keep only safe hyperlink schemes; other URL
+    attributes either resolve to a packaged resource, are rewritten to
+    the canonical image name, or disappear. SVG paint values are
+    rewritten member-aware and removed when still unsafe.
+    """
+    changed = False
+    for tag in list(dom.find_all(True)):
+        if _epub_local_name(tag.name) in _EPUB_ACTIVE_TAGS:
+            tag.decompose()
+            changed = True
+    for node in list(dom.find_all(string=True)):
+        kind = type(node).__name__
+        text = str(node).strip()
+        active = (kind == "ProcessingInstruction"
+                  and _epub_pi_problem(
+                      source_member, text, member_paths) is not None)
+        if kind == "Doctype":
+            active = _epub_doctype_problem(text)
+        if active:
+            node.extract()
+            changed = True
+    for tag in list(dom.find_all(True)):
+        if _epub_local_name(tag.name) not in _EPUB_SMIL_TARGET_TAGS:
+            continue
+        problem = _epub_smil_problem(
+            source_member, tag, member_paths, available_by_stem,
+            source_member)
+        if problem is not None:
+            tag.decompose()
+            changed = True
+    for tag in dom.find_all(True):
+        element_name = _epub_local_name(tag.name)
+        for attr in list(tag.attrs):
+            attr_name = str(attr)
+            local_attr = attr_name.lower().rsplit(":", 1)[-1]
+            value = tag.get(attr)
+            if attr_name.lower() in ("srcdoc", "xml:base"):
+                del tag.attrs[attr]
+                changed = True
+                continue
+            if attr_name.lower().startswith("on"):
+                del tag.attrs[attr]
+                changed = True
+                continue
+            if local_attr in _EPUB_ALWAYS_ACTIVE_URL_ATTRIBUTES:
+                del tag.attrs[attr]
+                changed = True
+                continue
+            if local_attr == "usemap":
+                usemap = _epub_url_text(value)
+                if not (usemap.startswith("#") and len(usemap) > 1
+                        and not any(
+                            char.isspace() for char in usemap)):
+                    del tag.attrs[attr]
+                    changed = True
+                continue
+            if local_attr in _EPUB_SVG_PRESENTATION_ATTRIBUTES:
+                original = _epub_url_text(value)
+                rewritten = _epub_rewrite_css_refs(
+                    "x:" + original, base_url=base_url,
+                    source_member=source_member,
+                    url_members=url_members, declarations_only=True)
+                if rewritten.startswith("x:"):
+                    rewritten = rewritten[2:]
+                problem = _epub_css_value_problem(
+                    source_member, tag, attr_name, rewritten,
+                    member_paths, source_member)
+                if problem is not None:
+                    del tag.attrs[attr]
+                    changed = True
+                elif rewritten != original:
+                    tag[attr] = rewritten
+                    changed = True
+                continue
+            if local_attr not in _EPUB_URL_ATTRIBUTES:
+                continue
+            if local_attr == "href" and element_name in ("a", "area"):
+                if not _epub_href_is_safe(value):
+                    del tag.attrs[attr]
+                    changed = True
+                continue
+            if _epub_url_has_control(value):
+                del tag.attrs[attr]
+                changed = True
+                continue
+            if local_attr == "srcset":
+                candidates = _epub_srcset_values(value)
+                if any(
+                        _classify_epub_image_ref(
+                            candidate, available_by_stem,
+                            member_paths, source_member)
+                        not in _EPUB_IMAGE_REF_SAFE_CLASSES
+                        for candidate in candidates):
+                    del tag.attrs[attr]
+                    changed = True
+                continue
+            text = _epub_url_text(value)
+            cls = _classify_epub_image_ref(
+                text, available_by_stem, member_paths, source_member)
+            if cls in _EPUB_IMAGE_REF_SAFE_CLASSES:
+                continue
+            canonical = None
+            if cls == "relative-unresolved":
+                canonical = _epub_canonical_image_url(
+                    text, available_by_stem)
+            if canonical is not None:
+                tag[attr] = canonical
+                changed = True
+            else:
+                del tag.attrs[attr]
+                changed = True
+    return changed
 
 
 def _validate_epub_book(path, expected_post_ids=()) -> tuple[bool, str]:
@@ -7684,105 +8457,20 @@ def _validate_epub_book(path, expected_post_ids=()) -> tuple[bool, str]:
                 return False, f"missing chapter for {pid}"
         member_paths = set(names)
         embedded_stems = _epub_embedded_image_stems(names)
-
-        def _scan_references(name, text):
-            """First unsafe reference of one text member, else ``None``.
-
-            ``name`` is both the reported member and the base the
-            member-scoped classifier resolves relative references
-            against, so only real packaged members are accepted.
-            """
-            soup = BeautifulSoup(text, "html.parser")
-            for tag in soup.find_all(True):
-                local = str(tag.name).lower().rsplit(":", 1)[-1]
-                if local in _EPUB_ACTIVE_TAGS:
-                    return (f"{name}: active element <{tag.name}> "
-                            "is not allowed")
-                for attr in tag.attrs:
-                    if str(attr).lower() == "xml:base":
-                        return f"{name}: xml:base is not allowed"
-            for tag in soup.find_all(
-                    ["img", "source", "image", "video", "audio", "track",
-                     "use"]):
-                tag_name = tag.name.lower()
-                if tag_name == "img":
-                    refs = [("src", tag.get("src"))]
-                    refs.extend(
-                        ("srcset", value)
-                        for value in _epub_srcset_values(
-                            tag.get("srcset")))
-                elif tag_name == "source":
-                    refs = [
-                        ("srcset", value)
-                        for value in _epub_srcset_values(
-                            tag.get("srcset"))
-                    ]
-                    refs.append(("src", tag.get("src")))
-                elif tag_name in ("image", "use"):
-                    refs = [("href", tag.get("href")),
-                            ("xlink:href", tag.get("xlink:href"))]
-                else:
-                    refs = [("src", tag.get("src")),
-                            ("poster", tag.get("poster"))]
-                for attr, value in refs:
-                    cls = _classify_epub_image_ref(
-                        value, embedded_stems, member_paths, name)
-                    if cls not in _EPUB_IMAGE_REF_SAFE_CLASSES:
-                        return (
-                            f"{name}: unsafe {attr} reference "
-                            f"({cls}): {value!r}")
-            for tag in soup.find_all(True):
-                style = tag.get("style")
-                if isinstance(style, list):
-                    style = " ".join(style)
-                if style and str(style).strip():
-                    problem = _epub_css_reference_problem(
-                        name, style, member_paths, name,
-                        "style attribute")
-                    if problem is not None:
-                        return problem
-            for tag in soup.find_all(True):
-                if str(tag.name).lower().rsplit(":", 1)[-1] != "style":
-                    continue
-                problem = _epub_css_reference_problem(
-                    name, tag.get_text(), member_paths, name, "<style>")
-                if problem is not None:
-                    return problem
-            for tag in soup.find_all("link"):
-                rel = tag.get("rel")
-                if isinstance(rel, list):
-                    rel = " ".join(rel)
-                if "stylesheet" not in str(rel or "").lower():
-                    continue
-                href = tag.get("href")
-                cls = _classify_epub_image_ref(
-                    href, embedded_stems, member_paths, name)
-                if cls not in _EPUB_IMAGE_REF_SAFE_CLASSES:
-                    return (
-                        f"{name}: unresolved stylesheet reference "
-                        f"({cls}): {href!r}" if cls == "relative-unresolved"
-                        else f"{name}: unsafe stylesheet reference "
-                        f"({cls}): {href!r}")
-                href_text = str(href or "").strip()
-                if not urlsplit(href_text).path.lower().endswith(
-                        ".css"):
-                    return (
-                        f"{name}: stylesheet reference is not a .css "
-                        f"member: {href!r}")
-            for tag in soup.find_all("a"):
-                if not _epub_href_is_safe(tag.get("href")):
-                    return (
-                        f"{name}: unsupported href scheme in <a>: "
-                        f"{tag.get('href')!r}")
-            return None
-
+        opf_name, problem = _epub_validate_container(zf, member_paths)
+        if problem is not None:
+            return False, problem
+        problem = _epub_validate_package(zf, opf_name, member_paths)
+        if problem is not None:
+            return False, problem
         for name in names:
-            if name.lower().endswith((".xhtml", ".html")):
+            if name.lower().endswith((".xhtml", ".html", ".svg")):
                 try:
                     text = zf.read(name).decode("utf-8", "ignore")
                 except (OSError, KeyError, zipfile.BadZipFile) as e:
                     return False, f"unreadable chapter {name}: {e}"
-                problem = _scan_references(name, text)
+                problem = _epub_scan_member(
+                    name, text, member_paths, embedded_stems)
                 if problem is not None:
                     return False, problem
                 continue
@@ -7810,7 +8498,9 @@ _PLACEHOLDER_PNG_B64 = (
 
 _EPUB_ACTIVE_TAGS = frozenset({
     "script", "iframe", "object", "embed", "form",
-    "frame", "frameset", "applet", "base",
+    "frame", "frameset", "applet", "base", "portal",
+    "fencedframe", "bgsound", "param", "handler", "listener",
+    "prefetch",
 })
 
 
@@ -8298,6 +8988,23 @@ def build_year_epub(base_dir, username, year, expected_post_ids) -> dict:
                                 src_tag.attrs.pop("srcset", None)
                                 if _unsafe_ref(src_tag.get("src")):
                                     src_tag.attrs.pop("src", None)
+                            post_html = str(dom)
+                        # Issue #28: one final shared pass removes or
+                        # rewrites every URL attribute the stricter
+                        # validator refuses, including attributes the
+                        # legacy sanitizer never knew about.
+                        neutralize_members = set(
+                            catalog["member_paths"])
+                        neutralize_members.add(
+                            f"EPUB/images/{PLACEHOLDER_IMAGE_NAME}")
+                        if _epub_neutralize_url_attributes(
+                                dom,
+                                available_by_stem=available_by_stem,
+                                member_paths=neutralize_members,
+                                source_member=(
+                                    f"EPUB/{post['id']}.xhtml"),
+                                base_url=post.get("url") or "",
+                                url_members=catalog["url_members"]):
                             post_html = str(dom)
                         # Captured stylesheets are linked in capture
                         # order, so the fragment's own CSS (emitted
