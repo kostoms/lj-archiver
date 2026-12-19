@@ -46,6 +46,11 @@ def test_styling_fingerprint_and_error_do_not_bump_unnecessarily(tmp_path):
                    styling_checked_at="2026-01-03T00:00:00Z"),
             [], [changed])
         assert store.source_generation() == generation + 1
+        store.upsert_post(
+            _entry(styling_fingerprint="fp-c",
+                   styling_checked_at="2026-01-04T00:00:00Z"),
+            [], None)
+        assert store.source_generation() == generation + 2
 
 
 def test_failed_capture_preserves_and_confirmed_empty_clears(tmp_path):

@@ -2755,13 +2755,15 @@ class YearEpubStore:
                      _resource_url_key(source_url),
                      _resource_url_key(final_url), assoc))
             resource_sig = tuple(packaged)
-        # The styling fingerprint is derivable/operational state: the
-        # book-visible signature already pins the actual resource rows,
-        # order, media and import relations. Excluding the fingerprint
-        # keeps a failed/retried capture that changes no packaged bytes
-        # from forcing a rebuild (review12 #25).
+        styling = ""
+        post_columns = self._table_columns("posts")
+        if "styling_fingerprint" in post_columns:
+            srow = conn.execute(
+                "SELECT styling_fingerprint FROM posts WHERE id = ?",
+                (post_id,)).fetchone()
+            styling = (srow[0] if srow and srow[0] else "")
         return (row[0], int(row[1] or 0), row[2], row[3], row[4],
-                row[5], image_sig, resource_sig)
+                row[5], image_sig, resource_sig, styling)
 
     def _bump_if_visible_changed(self, conn, post_id, before) -> None:
         """+1 on ``source_generation`` only when the book moved.
