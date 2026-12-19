@@ -566,11 +566,15 @@ def test_capture_preserves_load_order():
     assert [r["ordinal"] for r in records] == [1, 2, 3]
 
 
-def test_capture_dedups_identical_bodies():
+def test_capture_keeps_identical_bodies_from_different_urls():
+    # review13 #30: blob dedup is physical; usage associations remain
+    # per source URL so each base resolves its own dependencies.
     records, _collector, _page = _drain(
         _css(), _css(url="https://cdn.example.com/other.css"))
-    assert len(records) == 1
-    assert records[0]["source_url"] == CSS_URL
+    assert len(records) == 2
+    assert [r["source_url"] for r in records] == [
+        CSS_URL, "https://cdn.example.com/other.css"]
+    assert records[0]["sha256"] == records[1]["sha256"]
 
 
 def test_capture_rejects_unsupported_url_schemes_and_hosts():
