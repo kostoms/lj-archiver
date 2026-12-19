@@ -5644,6 +5644,13 @@ def _css_set_token_value(node, value, quote=None):
         return
     if isinstance(node, FunctionBlock) and node.lower_name == "url":
         _value, token, token_quote = _css_function_url_value(node)
+        if token is node:
+            # Complex/invalid url() arguments: replace the whole
+            # argument list with one properly escaped string token.
+            representation = '"' + serialize_string_value(text) + '"'
+            node.arguments = [
+                StringToken(0, 0, text, representation)]
+            return
         _css_set_token_value(token, text, token_quote or quote)
         return
     if hasattr(node, "value"):
