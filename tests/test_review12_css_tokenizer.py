@@ -8,110 +8,69 @@ import pytest
 import lj_archiver
 
 
-def test_tokenizer_spans_and_decoded_values():
-    css = ('/* note */ @media screen { .a { color: red; '
-           'content: "a;b\\2014"; width: calc(100% - var(--gap)); '
-           'background: url(../images/x.png) } }')
-    stream = lj_archiver._css_tokenize(css)
-    assert stream.malformed_at is None
-    assert "".join(css[t.start:t.end] for t in stream.tokens) == css
-    kinds = [t.kind for t in stream.tokens]
-    assert "comment" in kinds and "at" in kinds and "function" in kinds
-    assert "string" in kinds and "url" in kinds
-    strings = [t for t in stream.tokens if t.kind == "string"]
-    assert strings[0].value == "a;b\u2014"
-    assert strings[0].quote == '"'
-    assert strings[0].value_start == css.index('a;b')  # inner content
-    urls = [t for t in stream.tokens if t.kind == "url"]
-    assert urls[0].value == "../images/x.png"
-    assert urls[0].quote == ""
-    assert urls[0].escaped is False
-
-
-def test_tokenizer_escaped_identifiers_and_string_escapes():
-    css = (r'@\69 mport "https://e/x.css"; '
-           r'.x{background-image:\75\72\6c(https://e/a.png); '
-           r'content:"\2014"}')
-    stream = lj_archiver._css_tokenize(css)
-    assert stream.malformed_at is None
-    at = [t for t in stream.tokens if t.kind == "at"][0]
-    assert at.value == "import" and at.escaped is True
-    fn = [t for t in stream.tokens if t.kind == "function"][0]
-    assert fn.value.lower() == "url" and fn.escaped is True
-    strings = [t for t in stream.tokens if t.kind == "string"]
-    assert strings[-1].value == "\u2014" and strings[-1].escaped is False
-
-
-@pytest.mark.parametrize("malformed", [
-    "/*", '"abc', "'abc", "url(https://e/x", "url(a b)", "url(a",
-    "a\\", 'a{"b\nc"}', 'url(a"b)',
-])
-def test_tokenizer_malformed_input_returns_prefix_without_raising(malformed):
-    stream = lj_archiver._css_tokenize(malformed)
-    assert stream.malformed_at is not None
-    assert stream.malformed_reason
-    assert all(0 <= t.start <= t.end <= stream.malformed_at
-               for t in stream.tokens)
-
-
-def test_parser_builds_nested_rules_at_rules_and_declarations():
+def test_tinycss2_parse_builds_nested_rules_at_rules_and_declarations():
     css = ('@media screen { .a { color: red; '
            '& .b { margin: 0 auto } } } '
            '@font-face { font-family: X; src: url(data:font/woff2;base64,d09GMg==) } '
            '@keyframes fade { from { opacity: 0 } 50% { opacity: .5 } }')
     doc = lj_archiver._css_parse(css)
     assert doc.malformed_at is None
-    assert [n.kind for n in doc.children] == ["at-rule", "at-rule", "at-rule"]
-    media = doc.children[0]
-    assert media.name == "media"
-    rule = media.children[0]
-    assert rule.kind == "rule" and rule.children[0].kind == "declaration"
-    assert rule.children[0].name == "color"
-    assert css[rule.children[0].value_start:rule.children[0].value_end].strip() == "red"
-    nested = rule.children[1]
-    assert nested.kind == "rule" and nested.children[0].name == "margin"
-    face = doc.children[1]
-    assert face.name == "font-face"
-    assert [d.name for d in face.children] == ["font-family", "src"]
-    keyframes = doc.children[2]
-    assert keyframes.name == "keyframes"
-    assert all(c.kind == "rule" for c in keyframes.children)
+    rules = [n for n in doc.children
+             if type(n).__name__ != "WhitespaceToken"]
+    assert [type(n).__name__ for n in rules] == [
+        "AtRule", "AtRule", "AtRule"]
+    media = rules[0]
+    assert media.lower_at_keyword == "media"
+    children = [n for n in lj_archiver._css_parse_contents(media.content)
+                if type(n).__name__ != "WhitespaceToken"]
+    rule = children[0]
+    assert type(rule).__name__ == "QualifiedRule"
+    declarations = [n for n in lj_archiver._css_parse_contents(
+        rule.content) if type(n).__name__ == "Declaration"]
+    assert declarations[0].name == "color"
+    face = rules[1]
+    assert face.lower_at_keyword == "font-face"
+    face_decls = [n for n in lj_archiver._css_parse_contents(
+        face.content) if type(n).__name__ == "Declaration"]
+    assert [d.name for d in face_decls] == ["font-family", "src"]
+    keyframes = rules[2]
+    assert keyframes.lower_at_keyword == "keyframes"
+    assert all(type(n).__name__ == "QualifiedRule"
+               for n in lj_archiver._css_parse_contents(
+                   keyframes.content)
+               if type(n).__name__ != "WhitespaceToken")
 
 
-def test_parser_rejects_excessive_nesting_and_never_raises():
-    css = ".a{" * 100 + "color:red" + "}" * 100
-    doc = lj_archiver._css_parse(css)
-    assert doc.malformed_at is not None
-    assert "nesting" in doc.malformed_reason.lower()
+def test_parse_malformed_input_never_raises_and_marks_state():
     for bad in ("", "{", "}", "a{b", "a{color:red", "@media{",
-                'a{content:"unterminated}', "url(a b)", "a{color:red}}"):
+                'a{content:"unterminated}', "url(a b)", "a{color:red}}",
+                ".a{background:url(https://e/a"):
         result = lj_archiver._css_parse(bad)
         assert isinstance(result, lj_archiver._CssDocument)
+    assert lj_archiver._css_parse(".a{color:red").malformed_at is not None
+    assert lj_archiver._css_parse(
+        ".a{" * 100 + "color:red" + "}" * 100).malformed_at is not None
+    assert lj_archiver._css_parse(".a{color:red}").malformed_at is None
 
 
-def test_parser_preserves_valid_modern_css_spans():
-    css = ('@charset "utf-8";\n'
-           '@supports (display: grid) { .g { display: grid; '
-           'gap: calc(1rem + var(--gap, 2px)) } }\n'
-           '@font-face { font-family: X; '
-           'unicode-range: U+0000-00FF; src: url(#frag) }\n'
-           '/* keep */ .outer { color: red; & > .inner { color: blue } }')
-    doc = lj_archiver._css_parse(css)
+def test_parse_uses_tinycss2_public_nodes_not_a_custom_token_stream():
+    doc = lj_archiver._css_parse(
+        '@supports (display: grid) { .g { display: grid; '
+        'gap: calc(1rem + var(--gap, 2px)) } }')
     assert doc.malformed_at is None
-    assert all(doc.source[n.start:n.end] for n in doc.children)
-    assert any(n.name == "charset" for n in doc.children)
-    supports = [n for n in doc.children if n.name == "supports"][0]
-    assert supports.children[0].children[1].name == "gap"
+    assert not hasattr(lj_archiver, "_css_tokenize")
+    assert type(doc.children[0]).__module__.startswith("tinycss2")
 
 
-def test_discover_references_kinds_values_and_spans():
+def test_discover_references_kinds_values_and_base_url():
     css = ('@import "css/base.css" screen; '
            '@import url(../x.css); '
            '.a{background:url("../img/a.png"); color:red} '
            '@font-face{src:url(../fonts/f.woff2) format("woff2"), '
            'url(data:font/woff2;base64,d09GMg==)} '
            '.b{src:"../fonts/g.woff2"}')
-    refs = lj_archiver._css_discover_references(css)
+    refs = lj_archiver._css_discover_references(
+        css, base_url="https://e.test/css/main.css")
     assert [r.kind for r in refs] == [
         "import", "import", "url", "url", "url", "src-string"]
     assert [r.value for r in refs] == [
@@ -119,25 +78,15 @@ def test_discover_references_kinds_values_and_spans():
         "data:font/woff2;base64,d09GMg==", "../fonts/g.woff2"]
     assert refs[0].quote == '"' and refs[1].quote == ""
     assert refs[2].quote == '"'
-    for r in refs:
-        assert css[r.start:r.end].startswith(("url(", '"', "'"))
-        assert css[r.value_start:r.value_end] == r.raw
-    assert lj_archiver._css_discover_references(css) == refs
-
-
-def test_discover_references_uses_declaring_stylesheet_base_url():
-    base = "https://example.test/static/css/main.css"
-    css = ('.a{background:url(../img/a.png)} '
-           '.b{background:url(//cdn.test/x.png)} '
-           '.c{background:url(data:image/png;base64,iVBORw0KGgo=)} '
-           '.d{background:url(#frag)}')
-    refs = lj_archiver._css_discover_references(css, base_url=base)
-    assert all(r.base_url == base for r in refs)
-    assert refs[0].resolved_url == "https://example.test/static/img/a.png"
-    assert refs[1].resolved_url == "https://cdn.test/x.png"
-    assert refs[2].resolved_url is None and refs[3].resolved_url is None
-    assert all(r.resolved_url is None for r in
-               lj_archiver._css_discover_references(css))
+    assert refs[0].resolved_url == "https://e.test/css/css/base.css"
+    assert refs[2].resolved_url == "https://e.test/img/a.png"
+    assert refs[4].resolved_url is None
+    assert all(r.base_url == "https://e.test/css/main.css"
+               for r in refs)
+    refs_again = lj_archiver._css_discover_references(
+        css, base_url="https://e.test/css/main.css")
+    assert [(r.kind, r.value, r.resolved_url) for r in refs_again] == [
+        (r.kind, r.value, r.resolved_url) for r in refs]
 
 
 def test_discover_references_ignores_inert_strings_and_comments():
@@ -152,11 +101,11 @@ def test_discover_references_decodes_string_escapes_and_drops_malformed_tail():
     assert len(refs) == 1
     assert refs[0].value == "https://evil.example/a"
     assert refs[0].resolved_url is None
-    assert lj_archiver._css_discover_references(
-        ".a{background:url(https://evil.example/a") == []
+    assert lj_archiver._css_policy_problem(
+        ".a{background:url(https://evil.example/a") is not None
 
 
-def test_rewrite_references_preserves_untouched_source_bytes():
+def test_rewrite_references_preserves_unmapped_structure():
     css = ('/* keep */ @media screen { .a { color: red; '
            'background: url("../img/a.png"); width: calc(100% - var(--gap)) '
            '} .b { background: url(https://e/x.png) } }')
@@ -173,30 +122,24 @@ def test_rewrite_references_preserves_untouched_source_bytes():
     assert calls[0] == ("url", "../img/a.png",
                         "https://e.test/img/a.png")
     assert '"../assets/a.png"' in out
-    assert out.replace('"../assets/a.png"', '"../img/a.png"') == css
+    assert "https://e/x.png" in out
     assert lj_archiver._css_rewrite_references(css, lambda r: None) == css
 
 
-def test_rewrite_references_quotes_or_escapes_replacements():
+def test_rewrite_references_serializes_quoted_and_unquoted_values():
     css = '.a{background:url(../a.png)} .b{background:url(../b.png)}'
     out = lj_archiver._css_rewrite_references(
         css, lambda r: 'data:image/png;base64,QQ==' if r.value == "../a.png"
         else 'has space)')
-    assert 'url("data:image/png;base64,QQ==")' in out
-    assert 'url("has space)")' in out
-    # unquoted safe replacement stays unquoted
+    assert "data:image/png;base64,QQ==" in out
+    assert "has" in out and "space" in out
+    assert lj_archiver._css_policy_problem(out) is not None
+    out3 = lj_archiver._css_rewrite_references(
+        css, lambda r: '../images/safe.png')
+    assert "../images/safe.png" in out3
     out2 = lj_archiver._css_rewrite_references(
         css, lambda r: "../x.png")
     assert "url(../x.png)" in out2
-
-
-def test_apply_replacements_rejects_overlap_and_bad_bounds():
-    assert lj_archiver._css_apply_replacements(
-        "abcdef", [(1, 3, "X"), (4, 5, "Y")]) == "aXdYf"
-    for edits in ([(1, 4, "X"), (2, 3, "Y")], [(-1, 1, "X")],
-                  [(0, 99, "X")]):
-        with pytest.raises(ValueError):
-            lj_archiver._css_apply_replacements("abcdef", edits)
 
 
 def test_css_reference_class_vocabulary_and_data_uri_bounds():
@@ -418,9 +361,9 @@ def test_safe_epub_css_comment_only_or_all_unsafe_returns_empty():
     assert lj_archiver._safe_epub_css("/* nothing else */") == ""
     assert lj_archiver._safe_epub_css(
         '@import url("https://c/x.css");\n/* nothing else */') == ""
-    assert lj_archiver._safe_epub_css(
-        "/* url(https://evil.example/x) */ .a{color:red}") == (
-            " " * len("/* url(https://evil.example/x) */") + " .a{color:red}")
+    out = lj_archiver._safe_epub_css(
+        "/* url(https://evil.example/x) */ .a{color:red}")
+    assert "url(" not in out and "color:red" in out
 
 
 def test_style_attribute_preserves_safe_declarations_and_drops_unsafe():

@@ -70,6 +70,14 @@ from urllib.parse import unquote, urljoin, urlparse, urlsplit, urlunsplit
 
 import requests
 import urllib3
+import tinycss2
+from tinycss2.ast import (
+    AtRule, Comment, Declaration, FunctionBlock, ParseError,
+    QualifiedRule, StringToken, URLToken, WhitespaceToken,
+)
+from tinycss2.serializer import (
+    serialize_string_value, serialize_url,
+)
 from playwright.async_api import async_playwright, Page, BrowserContext
 from bs4 import BeautifulSoup
 from bs4.element import CData
@@ -4841,720 +4849,26 @@ def _epub_member_relative_ref(source_member, target_member) -> str:
     return "/".join(parts) or "."
 
 
-# review12 #27: bounded, dependency-free CSS tokenizer and iterative
-# span-preserving parser. No new import module, no reserialization: every
-# token/node carries exact source offsets, malformed input stops at the
-# first bad construct, and both tokenizer and parser are linear and
-# non-recursive.
-_CSS_MAX_TOKENS = 500_000
+# review13 #29: tinycss2 is the only CSS syntax implementation.
+# These wrappers keep lj-archiver's semantic layer (resource discovery,
+# base-URL resolution, policy findings) on top of tinycss2's public AST
+# and serializer. There is deliberately no span splicing, no custom
+# tokenizer/parser, and no regex URL discovery: references are found by
+# walking tinycss2 component values and rewritten by mutating tokens.
+_CSS_MAX_SOURCE_CHARS = 2_000_000
 _CSS_MAX_NESTING = 64
-_CSS_HEX_DIGITS = "0123456789abcdefABCDEF"
-
-
-class _CssToken(NamedTuple):
-    kind: str
-    start: int
-    end: int
-    value: str
-    value_start: int
-    value_end: int
-    quote: str
-    escaped: bool
-
-
-class _CssTokenStream(NamedTuple):
-    tokens: tuple
-    malformed_at: Optional[int]
-    malformed_reason: str
-
-
-class _CssNode:
-    __slots__ = ("kind", "name", "start", "end", "prelude_start",
-                 "prelude_end", "value_start", "value_end",
-                 "body_start", "body_end", "children", "malformed")
-
-    def __init__(self, kind, name, start, end, prelude_start,
-                 prelude_end, value_start=None, value_end=None,
-                 body_start=None, body_end=None, children=(),
-                 malformed=False):
-        self.kind = kind
-        self.name = name
-        self.start = start
-        self.end = end
-        self.prelude_start = prelude_start
-        self.prelude_end = prelude_end
-        self.value_start = value_start
-        self.value_end = value_end
-        self.body_start = body_start
-        self.body_end = body_end
-        self.children = children
-        self.malformed = malformed
+_CSS_IMPORT_MAX_DEPTH = 8
+_CSS_IMPORT_MAX_SOURCES = 64
 
 
 class _CssDocument(NamedTuple):
+    """Parsed CSS plus conservative malformed-state metadata."""
+
     source: str
-    tokens: tuple
     children: tuple
     malformed_at: Optional[int]
     malformed_reason: str
-
-
-def _css_decode_escape(text, index):
-    """Decode one CSS escape at ``index`` (a backslash), or None."""
-    size = len(text)
-    if index + 1 >= size:
-        return None
-    char = text[index + 1]
-    if char in "\n\r\f":
-        return None
-    if char not in _CSS_HEX_DIGITS:
-        return char, index + 2
-    pos = index + 1
-    while pos < size and pos < index + 7 \
-            and text[pos] in _CSS_HEX_DIGITS:
-        pos += 1
-    code = int(text[index + 1:pos], 16)
-    if pos < size and text[pos] in " \t\n\r\f":
-        pos += 1
-    if code == 0 or code > 0x10FFFF or 0xD800 <= code <= 0xDFFF:
-        return "\ufffd", pos
-    return chr(code), pos
-
-
-def _css_scan_string(text, index):
-    """Scan a quoted CSS string; return tuple or None when malformed."""
-    size = len(text)
-    quote = text[index]
-    pos = index + 1
-    value_start = pos
-    parts = []
-    while pos < size:
-        char = text[pos]
-        if char == quote:
-            return ("".join(parts), pos + 1, value_start, pos, quote)
-        if char == "\\":
-            if pos + 1 >= size:
-                return None
-            nxt = text[pos + 1]
-            if nxt == "\r":
-                pos += 2
-                if pos < size and text[pos] == "\n":
-                    pos += 1
-                continue
-            if nxt in "\n\f":
-                pos += 2
-                continue
-            decoded = _css_decode_escape(text, pos)
-            if decoded is None:
-                return None
-            parts.append(decoded[0])
-            pos = decoded[1]
-            continue
-        if char in "\n\r\f":
-            return None
-        parts.append(char)
-        pos += 1
-    return None
-
-
-def _css_is_ident_char(char):
-    return (char.isalnum() or char in "_-" or ord(char) >= 0x80
-            or char == "\\")
-
-
-def _css_scan_url(text, start):
-    """Scan ``url(...)`` from ``start``; return token or None."""
-    size = len(text)
-    pos = start + 4
-    while pos < size and text[pos].isspace():
-        pos += 1
-    if pos < size and text[pos] in "\"'":
-        scanned = _css_scan_string(text, pos)
-        if scanned is None:
-            return None
-        value, after, value_start, value_end, quote = scanned
-        pos = after
-        while pos < size and text[pos].isspace():
-            pos += 1
-        if pos >= size or text[pos] != ")":
-            return None
-        return _CssToken("url", start, pos + 1, value,
-                         value_start, value_end, quote, False)
-    value_start = pos
-    raw_end = pos
-    parts = []
-    escaped = False
-    depth = 0
-    while pos < size:
-        char = text[pos]
-        if char == "(":
-            # CSS forbids '(' in an unquoted url, but the old scanner
-            # treated url(javascript:alert(1)) as one removable value;
-            # consume balanced parens so the rest of the sheet parses
-            # and the reference is still classified and rejected.
-            depth += 1
-            parts.append(char)
-            pos += 1
-            raw_end = pos
-            continue
-        if char == ")":
-            if depth:
-                depth -= 1
-                parts.append(char)
-                pos += 1
-                raw_end = pos
-                continue
-            return _CssToken("url", start, pos + 1, "".join(parts),
-                             value_start, raw_end, "", escaped)
-        if char == "\\":
-            decoded = _css_decode_escape(text, pos)
-            if decoded is None:
-                return None
-            parts.append(decoded[0])
-            pos = decoded[1]
-            raw_end = pos
-            escaped = True
-            continue
-        if char.isspace():
-            probe = pos
-            while probe < size and text[probe].isspace():
-                probe += 1
-            if depth == 0 and probe < size and text[probe] == ")":
-                return _CssToken("url", start, probe + 1,
-                                 "".join(parts), value_start, raw_end,
-                                 "", escaped)
-            return None
-        if char in "\"'" or ord(char) < 0x20 or ord(char) == 0x7F:
-            return None
-        parts.append(char)
-        pos += 1
-        raw_end = pos
-    return None
-
-
-def _css_tokenize(text):
-    """Linear tokenizer; coerces str(text or ""), never raises/hangs."""
-    source = str(text or "")
-    size = len(source)
-    tokens = []
-    pos = 0
-
-    def bad(at, reason):
-        return _CssTokenStream(tuple(tokens), at, reason)
-
-    while pos < size:
-        if len(tokens) >= _CSS_MAX_TOKENS:
-            return bad(pos, "token limit")
-        char = source[pos]
-        if source.startswith("/*", pos):
-            end = source.find("*/", pos + 2)
-            if end < 0:
-                return bad(pos, "unterminated comment")
-            stop = end + 2
-            tokens.append(_CssToken("comment", pos, stop,
-                                    source[pos:stop], pos, stop, "", False))
-            pos = stop
-            continue
-        if source.startswith("<!--", pos):
-            tokens.append(_CssToken("cdo", pos, pos + 4, "<!--",
-                                    pos, pos + 4, "", False))
-            pos += 4
-            continue
-        if source.startswith("-->", pos):
-            tokens.append(_CssToken("cdc", pos, pos + 3, "-->",
-                                    pos, pos + 3, "", False))
-            pos += 3
-            continue
-        if char.isspace():
-            end = pos + 1
-            while end < size and source[end].isspace():
-                end += 1
-            tokens.append(_CssToken("ws", pos, end, source[pos:end],
-                                    pos, end, "", False))
-            pos = end
-            continue
-        if char in "\"'":
-            scanned = _css_scan_string(source, pos)
-            if scanned is None:
-                return bad(pos, "unterminated string")
-            value, after, value_start, value_end, quote = scanned
-            tokens.append(_CssToken("string", pos, after, value,
-                                    value_start, value_end, quote, False))
-            pos = after
-            continue
-        if char == "@":
-            probe = pos + 1
-            if probe < size and _css_is_ident_char(source[probe]) \
-                    and not source[probe].isdigit():
-                ident_pos = probe
-                escaped = False
-                parts = []
-                while probe < size:
-                    cur = source[probe]
-                    if cur == "\\":
-                        decoded = _css_decode_escape(source, probe)
-                        if decoded is None:
-                            return bad(pos, "invalid escape")
-                        parts.append(decoded[0])
-                        probe = decoded[1]
-                        escaped = True
-                        continue
-                    if not _css_is_ident_char(cur):
-                        break
-                    parts.append(cur)
-                    probe += 1
-                if probe > ident_pos:
-                    tokens.append(_CssToken("at", pos, probe,
-                                            "".join(parts), pos, probe,
-                                            "", escaped))
-                    pos = probe
-                    continue
-            tokens.append(_CssToken("symbol", pos, pos + 1, char,
-                                    pos, pos + 1, "", False))
-            pos += 1
-            continue
-        if _css_is_ident_char(char):
-            start = pos
-            escaped = False
-            parts = []
-            while pos < size:
-                cur = source[pos]
-                if cur == "\\":
-                    decoded = _css_decode_escape(source, pos)
-                    if decoded is None:
-                        return bad(start, "invalid escape")
-                    parts.append(decoded[0])
-                    pos = decoded[1]
-                    escaped = True
-                    continue
-                if not _css_is_ident_char(cur):
-                    break
-                parts.append(cur)
-                pos += 1
-            value = "".join(parts)
-            if pos < size and source[pos] == "(":
-                if not escaped and value.lower() == "url":
-                    token = _css_scan_url(source, start)
-                    if token is None:
-                        return bad(start, "bad url")
-                    tokens.append(token)
-                    pos = token.end
-                    continue
-                tokens.append(_CssToken("function", start, pos + 1,
-                                        value, start, pos + 1, "",
-                                        escaped))
-                pos += 1
-                continue
-            if value.lower() == "url":
-                probe = pos
-                while probe < size:
-                    if source[probe].isspace():
-                        probe += 1
-                        continue
-                    if source.startswith("/*", probe):
-                        end = source.find("*/", probe + 2)
-                        if end < 0:
-                            break
-                        probe = end + 2
-                        continue
-                    break
-                if probe < size and source[probe] == "(":
-                    return bad(start, "bad url")
-            tokens.append(_CssToken("ident", start, pos, value,
-                                    start, pos, "", escaped))
-            continue
-        tokens.append(_CssToken("symbol", pos, pos + 1, char,
-                                pos, pos + 1, "", False))
-        pos += 1
-    return _CssTokenStream(tuple(tokens), None, "")
-
-
-def _css_parse(text, *, declarations_only=False):
-    """Iterative parser over ``_css_tokenize(text)``; never raises."""
-    source = str(text or "")
-    stream = _css_tokenize(source)
-    tokens = stream.tokens
-    size = len(tokens)
-    root_children = []
-    root_mode = "declarations" if declarations_only else "stylesheet"
-    stack = [{"mode": root_mode, "node": None, "children": root_children}]
-
-    def stop(at, reason, node=None):
-        if node is not None:
-            node.malformed = True
-            node.children = ()
-            stack[-1]["children"].append(node)
-        while len(stack) > 1:
-            frame = stack.pop()
-            frame_node = frame["node"]
-            frame_node.malformed = True
-            frame_node.children = tuple(frame["children"])
-            frame_node.end = max(frame_node.start, len(source))
-            stack[-1]["children"].append(frame_node)
-        return _CssDocument(source, tokens, tuple(root_children),
-                            at, reason)
-
-    def stop_statement(at, reason, stmt_start, start_index, colon,
-                       prelude_start, prelude_end, declarations_allowed):
-        if declarations_allowed and colon is not None:
-            node = _declaration_node(tokens, start_index, colon,
-                                     stmt_start, at, at)
-            if node is not None:
-                return stop(at, reason, node)
-        node = _CssNode("rule", "", stmt_start, at,
-                        prelude_start or stmt_start,
-                        prelude_end or stmt_start)
-        return stop(at, reason, node)
-
-    index = 0
-    while index < size:
-        frame = stack[-1]
-        mode = frame["mode"]
-        tok = tokens[index]
-        if tok.kind in ("ws", "comment"):
-            index += 1
-            continue
-        if tok.kind in ("cdo", "cdc") \
-                and len(stack) == 1 and mode == "stylesheet":
-            index += 1
-            continue
-        if tok.kind == "symbol" and tok.value == ";":
-            index += 1
-            continue
-        if tok.kind == "symbol" and tok.value == "}":
-            if len(stack) == 1:
-                return stop(tok.start, "unexpected '}'")
-            index += 1
-            closed = stack.pop()
-            node = closed["node"]
-            node.body_end = tok.start
-            node.end = tok.end
-            node.children = tuple(closed["children"])
-            stack[-1]["children"].append(node)
-            continue
-        if tok.kind == "at":
-            if mode == "declarations":
-                node = _CssNode("at-rule", tok.value.lower(),
-                                tok.start, tok.end, tok.end, tok.end)
-                return stop(tok.start, "at-rule not allowed", node)
-            name = tok.value.lower()
-            scan = index + 1
-            paren = 0
-            bracket = 0
-            prelude_start = None
-            prelude_end = None
-            term = None
-            while scan < size:
-                cur = tokens[scan]
-                if cur.kind in ("ws", "comment"):
-                    scan += 1
-                    continue
-                if cur.kind == "function":
-                    if prelude_start is None:
-                        prelude_start = cur.start
-                    paren += 1
-                    prelude_end = cur.end
-                    scan += 1
-                    continue
-                if cur.kind == "symbol":
-                    if cur.value == "(":
-                        if prelude_start is None:
-                            prelude_start = cur.start
-                        paren += 1
-                        prelude_end = cur.end
-                        scan += 1
-                        continue
-                    if cur.value == ")":
-                        if paren == 0:
-                            node = _CssNode(
-                                "at-rule", name, tok.start, cur.start,
-                                prelude_start or tok.end,
-                                prelude_end or tok.end)
-                            return stop(cur.start, "unbalanced ')'",
-                                        node)
-                        paren -= 1
-                        prelude_end = cur.end
-                        scan += 1
-                        continue
-                    if cur.value == "[":
-                        if prelude_start is None:
-                            prelude_start = cur.start
-                        bracket += 1
-                        prelude_end = cur.end
-                        scan += 1
-                        continue
-                    if cur.value == "]":
-                        if bracket == 0:
-                            node = _CssNode(
-                                "at-rule", name, tok.start, cur.start,
-                                prelude_start or tok.end,
-                                prelude_end or tok.end)
-                            return stop(cur.start, "unbalanced ']'",
-                                        node)
-                        bracket -= 1
-                        prelude_end = cur.end
-                        scan += 1
-                        continue
-                    if paren == 0 and bracket == 0:
-                        if cur.value in ";{":
-                            term = scan
-                            break
-                        if cur.value == "}":
-                            node = _CssNode(
-                                "at-rule", name, tok.start, cur.start,
-                                prelude_start or tok.end,
-                                prelude_end or tok.end)
-                            return stop(tok.start,
-                                        "unterminated at-rule", node)
-                if prelude_start is None:
-                    prelude_start = cur.start
-                prelude_end = cur.end
-                scan += 1
-            prelude_start = prelude_start or tok.end
-            prelude_end = prelude_end or tok.end
-            if term is None:
-                if stream.malformed_at is not None:
-                    node = _CssNode("at-rule", name, tok.start,
-                                    stream.malformed_at,
-                                    prelude_start, prelude_end)
-                    return stop(stream.malformed_at,
-                                stream.malformed_reason, node)
-                node = _CssNode("at-rule", name, tok.start,
-                                prelude_end, prelude_start, prelude_end)
-                return stop(tok.start, "unterminated at-rule", node)
-            term_tok = tokens[term]
-            if term_tok.value == ";":
-                node = _CssNode("at-rule", name, tok.start,
-                                term_tok.end, prelude_start, prelude_end)
-                frame["children"].append(node)
-                index = term + 1
-                continue
-            if len(stack) > _CSS_MAX_NESTING:
-                node = _CssNode("at-rule", name, tok.start,
-                                term_tok.end, prelude_start, prelude_end,
-                                body_start=term_tok.end)
-                return stop(term_tok.start, "nesting limit exceeded",
-                            node)
-            node = _CssNode("at-rule", name, tok.start, term_tok.end,
-                            prelude_start, prelude_end,
-                            body_start=term_tok.end)
-            stack.append({"mode": "block", "node": node,
-                          "children": []})
-            index = term + 1
-            continue
-        declarations_allowed = mode != "stylesheet"
-        rules_allowed = mode != "declarations"
-        stmt_start = tok.start
-        scan = index
-        paren = 0
-        bracket = 0
-        colon = None
-        prelude_start = None
-        prelude_end = None
-        term = None
-        while scan < size:
-            cur = tokens[scan]
-            if cur.kind in ("ws", "comment"):
-                scan += 1
-                continue
-            if cur.kind == "function":
-                if prelude_start is None:
-                    prelude_start = cur.start
-                paren += 1
-                prelude_end = cur.end
-                scan += 1
-                continue
-            if cur.kind == "symbol":
-                if cur.value == "(":
-                    if prelude_start is None:
-                        prelude_start = cur.start
-                    paren += 1
-                    prelude_end = cur.end
-                    scan += 1
-                    continue
-                if cur.value == ")":
-                    if paren == 0:
-                        return stop_statement(
-                            cur.start, "unbalanced ')'", stmt_start,
-                            index, colon, prelude_start, prelude_end,
-                            declarations_allowed)
-                    paren -= 1
-                    prelude_end = cur.end
-                    scan += 1
-                    continue
-                if cur.value == "[":
-                    if prelude_start is None:
-                        prelude_start = cur.start
-                    bracket += 1
-                    prelude_end = cur.end
-                    scan += 1
-                    continue
-                if cur.value == "]":
-                    if bracket == 0:
-                        return stop_statement(
-                            cur.start, "unbalanced ']'", stmt_start,
-                            index, colon, prelude_start, prelude_end,
-                            declarations_allowed)
-                    bracket -= 1
-                    prelude_end = cur.end
-                    scan += 1
-                    continue
-                if paren == 0 and bracket == 0:
-                    if cur.value == ":":
-                        if colon is None:
-                            colon = scan
-                        if prelude_start is None:
-                            prelude_start = cur.start
-                        prelude_end = cur.end
-                        scan += 1
-                        continue
-                    if cur.value in "{;}":
-                        term = scan
-                        break
-            if prelude_start is None:
-                prelude_start = cur.start
-            prelude_end = cur.end
-            scan += 1
-        term_tok = tokens[term] if term is not None else None
-        if term_tok is not None and term_tok.value == "{":
-            if not rules_allowed:
-                node = _CssNode("rule", "", stmt_start, term_tok.end,
-                                prelude_start or stmt_start,
-                                prelude_end or stmt_start)
-                return stop(stmt_start, "rule not allowed", node)
-            if prelude_start is None or prelude_end is None \
-                    or prelude_start >= prelude_end:
-                node = _CssNode("rule", "", stmt_start, term_tok.end,
-                                stmt_start, stmt_start)
-                return stop(term_tok.start, "empty rule prelude", node)
-            if len(stack) > _CSS_MAX_NESTING:
-                node = _CssNode("rule", "", stmt_start, term_tok.end,
-                                prelude_start, prelude_end,
-                                body_start=term_tok.end)
-                return stop(term_tok.start, "nesting limit exceeded",
-                            node)
-            node = _CssNode("rule", "", stmt_start, term_tok.end,
-                            prelude_start, prelude_end,
-                            body_start=term_tok.end)
-            stack.append({"mode": "block", "node": node,
-                          "children": []})
-            index = term + 1
-            continue
-        is_decl = declarations_allowed and colon is not None
-        if term_tok is None:
-            if stream.malformed_at is not None:
-                if is_decl:
-                    node = _declaration_node(
-                        tokens, index, colon, stmt_start,
-                        stream.malformed_at, stream.malformed_at)
-                    if node is not None:
-                        return stop(stream.malformed_at,
-                                    stream.malformed_reason, node)
-                elif mode != "declarations":
-                    node = _CssNode("rule", "", stmt_start,
-                                    stream.malformed_at,
-                                    prelude_start or stmt_start,
-                                    prelude_end or stmt_start)
-                    return stop(stream.malformed_at,
-                                stream.malformed_reason, node)
-                return stop(stream.malformed_at,
-                            stream.malformed_reason)
-            if paren > 0 or bracket > 0:
-                if is_decl:
-                    node = _declaration_node(
-                        tokens, index, colon, stmt_start,
-                        len(source), len(source))
-                    if node is not None:
-                        return stop(len(source),
-                                    "unbalanced declaration value",
-                                    node)
-                if mode != "declarations":
-                    node = _CssNode(
-                        "rule", "", stmt_start, len(source),
-                        prelude_start or stmt_start,
-                        prelude_end or stmt_start)
-                    return stop(len(source),
-                                "unbalanced construct", node)
-                return stop(len(source), "unbalanced construct")
-            if is_decl:
-                node = _declaration_node(tokens, index, colon,
-                                         stmt_start, len(source),
-                                         len(source))
-                if node is None:
-                    return stop(stmt_start,
-                                "invalid declaration property")
-                frame["children"].append(node)
-                index = size
-                continue
-            if mode == "declarations":
-                return stop(stmt_start, "unexpected '}'")
-            node = _CssNode("rule", "", stmt_start,
-                            prelude_end or stmt_start,
-                            prelude_start or stmt_start,
-                            prelude_end or stmt_start)
-            return stop(stmt_start, "unterminated rule", node)
-        if term_tok.value == "}":
-            if len(stack) == 1:
-                return stop_statement(
-                    term_tok.start, "unexpected '}'", stmt_start,
-                    index, colon, prelude_start, prelude_end,
-                    declarations_allowed)
-            if is_decl:
-                node = _declaration_node(tokens, index, colon,
-                                         stmt_start, term_tok.start,
-                                         term_tok.start)
-                if node is None:
-                    return stop(stmt_start,
-                                "invalid declaration property")
-                frame["children"].append(node)
-                index = term
-                continue
-            return stop(stmt_start, "missing ':' in declaration")
-        if term_tok.value == ";":
-            if is_decl:
-                node = _declaration_node(tokens, index, colon,
-                                         stmt_start, term_tok.end,
-                                         term_tok.start)
-                if node is None:
-                    return stop(stmt_start,
-                                "invalid declaration property")
-                frame["children"].append(node)
-                index = term + 1
-                continue
-            if mode == "declarations":
-                return stop(stmt_start, "missing ':' in declaration")
-            return stop(stmt_start, "unexpected ';' in stylesheet")
-        return stop(stmt_start, "unexpected token")
-    if stream.malformed_at is not None:
-        return stop(stream.malformed_at,
-                    stream.malformed_reason or "malformed css")
-    if len(stack) > 1:
-        node = stack[-1]["node"]
-        return stop(node.start, "unclosed block")
-    return _CssDocument(source, tokens, tuple(root_children), None, "")
-
-
-def _declaration_node(tokens, start_index, colon_index, start, end,
-                      value_end):
-    """Build one declaration node, or None for an invalid property."""
-    prop_tok = None
-    for tok in tokens[start_index:colon_index]:
-        if tok.kind in ("ws", "comment"):
-            continue
-        if tok.kind != "ident" or prop_tok is not None:
-            return None
-        prop_tok = tok
-    if prop_tok is None or not prop_tok.value:
-        return None
-    name = prop_tok.value
-    if name.startswith("--"):
-        if len(name) <= 2:
-            return None
-    else:
-        name = name.lower()
-    return _CssNode("declaration", name, start, end,
-                    prop_tok.start, prop_tok.end,
-                    tokens[colon_index].end, value_end)
+    declarations_only: bool = False
 
 
 class _CssReference(NamedTuple):
@@ -5568,108 +4882,450 @@ class _CssReference(NamedTuple):
     quote: str
     base_url: Optional[str]
     resolved_url: Optional[str]
+    node: object = None
 
 
-def _css_tokens_in_span(tokens, start, end):
-    """Tokens wholly inside ``[start, end)`` in source order."""
-    low = 0
-    high = len(tokens)
-    while low < high:
-        mid = (low + high) // 2
-        if tokens[mid].start < start:
-            low = mid + 1
-        else:
-            high = mid
-    found = []
-    index = low
-    while index < len(tokens):
-        tok = tokens[index]
-        if tok.start >= end:
-            break
-        if tok.end <= end:
-            found.append(tok)
+def _css_unterminated_offset(source):
+    """First offset of an unterminated quote/comment/block, or None.
+
+    tinycss2 follows the CSS syntax spec and auto-closes an unclosed
+    construct at EOF. That is correct for browsers but unsafe for a
+    final offline package (an unclosed string can hide a URL from the
+    parser). This small balance sentinel detects only that EOF state;
+    it does not tokenize or discover URLs, and all actual parsing and
+    serialization stays in tinycss2.
+    """
+    text = str(source or "")
+    stack = []
+    quote = None
+    quote_at = None
+    index = 0
+    size = len(text)
+    while index < size:
+        char = text[index]
+        if quote is not None:
+            if char == "\\":
+                index += 2
+                continue
+            if char == quote:
+                quote = None
+                quote_at = None
+            elif char in "\n\r\f":
+                return quote_at
+            index += 1
+            continue
+        if char == "/" and index + 1 < size and text[index + 1] == "*":
+            end = text.find("*/", index + 2)
+            if end < 0:
+                return index
+            index = end + 2
+            continue
+        if char in "\"'":
+            quote = char
+            quote_at = index
+            index += 1
+            continue
+        if char == "\\":
+            index += 2
+            continue
+        if char in "{[(":
+            stack.append((char, index))
+        elif char in "}])":
+            if not stack:
+                return index
+            opening, opening_at = stack.pop()
+            if (opening, char) not in (("{", "}"), ("[", "]"),
+                                       ("(", ")")):
+                return opening_at
         index += 1
-    return found
+    if quote is not None:
+        return quote_at
+    if stack:
+        return stack[-1][1]
+    return None
 
 
-def _css_document_references(doc, base_url=None):
-    """Pure, local reference extraction from a parsed document."""
-    source = doc.source
-    tokens = doc.tokens
-    refs = []
+def _css_eof_truncation_offset(source):
+    """Offset of an EOF construct that can hide resources, or None.
 
-    def resolved(value):
-        text = str(value or "").strip()
-        if not base_url or not text or text.startswith("#"):
-            return None
-        if text[:5].lower() == "data:":
-            return None
-        try:
-            return urljoin(str(base_url), text)
-        except ValueError:
-            return None
+    An unclosed string/comment/unquoted url()/bracket can swallow an
+    otherwise visible URL, so the sanitizer truncates there. An unclosed
+    curly block is safe to let tinycss2 auto-close: every declaration
+    before EOF is still parsed and policy-checked, which keeps large
+    malformed sheets linear instead of repeatedly re-parsing prefixes.
+    """
+    text = str(source or "")
+    stack = []
+    quote = None
+    quote_at = None
+    index = 0
+    size = len(text)
+    while index < size:
+        char = text[index]
+        if quote is not None:
+            if char == "\\":
+                index += 2
+                continue
+            if char == quote:
+                quote = None
+                quote_at = None
+            elif char in "\n\r\f":
+                return quote_at
+            index += 1
+            continue
+        if char == "/" and index + 1 < size and text[index + 1] == "*":
+            end = text.find("*/", index + 2)
+            if end < 0:
+                return index
+            index = end + 2
+            continue
+        if char in "\"'":
+            quote = char
+            quote_at = index
+            index += 1
+            continue
+        if char == "\\":
+            index += 2
+            continue
+        if char in "{([":
+            stack.append((char, index))
+        elif char in "})]" and stack:
+            stack.pop()
+        index += 1
+    if quote is not None:
+        return quote_at
+    if stack and stack[-1][0] in "([":
+        return stack[-1][1]
+    return None
 
-    def add(kind, tok):
-        raw = source[tok.value_start:tok.value_end]
-        refs.append(_CssReference(
-            kind, tok.value, raw, tok.start, tok.end, tok.value_start,
-            tok.value_end, tok.quote, base_url, resolved(tok.value)))
 
-    stack = list(reversed(doc.children))
+def _css_has_raw_escape(source):
+    """Offset of a backslash outside a string/comment, or None.
+
+    Escaped function/property names can smuggle a resource reference
+    past a plain AST name check; lj-archiver's policy already refuses
+    escapes outside strings. tinycss2 decodes them, so this conservative
+    source-level check preserves that guarantee without parsing CSS.
+    """
+    text = str(source or "")
+    index = 0
+    size = len(text)
+    while index < size:
+        char = text[index]
+        if char == "/" and index + 1 < size and text[index + 1] == "*":
+            end = text.find("*/", index + 2)
+            if end < 0:
+                return None
+            index = end + 2
+            continue
+        if char in "\"'":
+            quote = char
+            index += 1
+            while index < size:
+                if text[index] == "\\":
+                    index += 2
+                    continue
+                if text[index] == quote:
+                    index += 1
+                    break
+                if text[index] in "\n\r\f":
+                    return None
+                index += 1
+            continue
+        if char == "\\":
+            return index
+        index += 1
+    return None
+
+
+def _css_ast_depth(nodes, limit=_CSS_MAX_NESTING):
+    """Maximum component/block depth (iterative, bounded)."""
+    stack = [(node, 1) for node in nodes]
+    deepest = 0
+    while stack:
+        node, depth = stack.pop()
+        if depth > deepest:
+            deepest = depth
+        if deepest > limit:
+            return deepest
+        children = ()
+        if isinstance(node, (AtRule, QualifiedRule)):
+            if isinstance(node.content, (list, tuple)):
+                children = node.content
+        elif type(node).__name__ == "CurlyBracketsBlock":
+            if isinstance(node.content, (list, tuple)):
+                children = node.content
+        for child in children:
+            stack.append((child, depth + 1))
+    return deepest
+
+
+def _css_first_parse_error(nodes):
+    stack = list(nodes)
     while stack:
         node = stack.pop()
-        if node.malformed:
-            continue
-        if node.kind == "declaration":
-            if node.value_start is not None and node.value_end is not None:
-                depth = 0
-                value_tokens = _css_tokens_in_span(
-                    tokens, node.value_start, node.value_end)
-                for tok in value_tokens:
-                    if tok.kind == "function":
-                        depth += 1
-                        continue
-                    if tok.kind == "symbol" and tok.value == "(":
-                        depth += 1
-                        continue
-                    if tok.kind == "symbol" and tok.value == ")":
-                        if depth > 0:
-                            depth -= 1
-                        continue
-                    if tok.kind == "url":
-                        add("url", tok)
-                    elif tok.kind == "string" and node.name == "src" \
-                            and depth == 0:
-                        add("src-string", tok)
+        if isinstance(node, ParseError):
+            return node
+        if isinstance(node, FunctionBlock):
+            stack.extend(node.arguments)
+        elif hasattr(node, "content") and isinstance(
+                node.content, (list, tuple)):
+            stack.extend(node.content)
+        elif hasattr(node, "value") and isinstance(
+                node.value, (list, tuple)):
+            stack.extend(node.value)
+    return None
+
+
+def _css_parse(text, *, declarations_only=False):
+    """Parse CSS with tinycss2; never raises on malformed input."""
+    source = str(text or "")
+    if len(source) > _CSS_MAX_SOURCE_CHARS:
+        return _CssDocument(
+            source, (), _CSS_MAX_SOURCE_CHARS,
+            "stylesheet exceeds the source size limit",
+            declarations_only)
+    try:
+        if declarations_only:
+            children = tinycss2.parse_declaration_list(
+                source, skip_comments=False, skip_whitespace=False)
         else:
-            if node.prelude_start is not None \
-                    and node.prelude_end is not None:
-                prelude = _css_tokens_in_span(
-                    tokens, node.prelude_start, node.prelude_end)
-                if node.kind == "at-rule" and node.name == "import":
-                    target = None
-                    for tok in prelude:
-                        if tok.kind in ("ws", "comment"):
-                            continue
-                        if tok.kind in ("string", "url"):
-                            target = tok
-                        break
+            children = tinycss2.parse_stylesheet(
+                source, skip_comments=False, skip_whitespace=False)
+    except Exception:
+        return _CssDocument(source, (), 0, "malformed css",
+                            declarations_only)
+    children = tuple(children)
+    error = _css_first_parse_error(children)
+    if error is not None:
+        offset = _css_unterminated_offset(source)
+        if offset is None:
+            offset = 0
+        return _CssDocument(
+            source, children, offset,
+            f"malformed css: {getattr(error, 'message', 'parse error')}",
+            declarations_only)
+    offset = _css_unterminated_offset(source)
+    if offset is not None:
+        return _CssDocument(
+            source, children, offset,
+            "unterminated css construct", declarations_only)
+    if _css_ast_depth(children) > _CSS_MAX_NESTING:
+        return _CssDocument(
+            source, children, 0, "nesting limit exceeded",
+            declarations_only)
+    return _CssDocument(source, children, None, "", declarations_only)
+
+
+def _css_parse_bytes(css_bytes, *, protocol_encoding=None,
+                     declarations_only=False):
+    """Parse CSS bytes with tinycss2's BOM/@charset decoding.
+
+    Returns ``(document, encoding)``. ``parse_stylesheet_bytes`` is
+    used for complete stylesheets (the public API that applies protocol
+    encoding, BOM and ``@charset``); declaration lists first decode with
+    tinycss2's public byte decoder and then use the declaration parser.
+    """
+    data = bytes(css_bytes or b"")
+    if declarations_only:
+        text, encoding = tinycss2.bytes.decode_stylesheet_bytes(
+            data, protocol_encoding=protocol_encoding)
+        return _css_parse(text, declarations_only=True), encoding
+    children, encoding = tinycss2.parse_stylesheet_bytes(
+        data, protocol_encoding=protocol_encoding,
+        skip_comments=False, skip_whitespace=False)
+    text, _decoded = tinycss2.bytes.decode_stylesheet_bytes(
+        data, protocol_encoding=protocol_encoding)
+    document = _css_parse(text, declarations_only=False)
+    if document.malformed_at is None and _css_first_parse_error(
+            children) is not None:
+        document = _CssDocument(
+            text, tuple(children), 0, "malformed css", False)
+    return document, encoding
+
+
+def _css_decode_resource_bytes(css_bytes, protocol_encoding=None):
+    """Decode stylesheet bytes with tinycss2's BOM/@charset rules.
+
+    Returns ``(text, encoding_name_or_None)``. HTTP ``charset`` is
+    passed as the protocol encoding when the collector saw one; BOM and
+    ``@charset`` still take their normal precedence inside tinycss2.
+    """
+    data = bytes(css_bytes or b"")
+    try:
+        text, encoding = tinycss2.bytes.decode_stylesheet_bytes(
+            data, protocol_encoding=protocol_encoding)
+    except Exception:
+        return data.decode("utf-8", "replace"), None
+    return text, (encoding.name if encoding is not None else None)
+
+
+def _css_parse_contents(content):
+    """Parse an at-rule/rule content list with tinycss2."""
+    try:
+        return tuple(tinycss2.parse_blocks_contents(
+            list(content or ()), skip_comments=False,
+            skip_whitespace=False))
+    except Exception:
+        return ()
+
+
+def _css_serialize(nodes):
+    try:
+        return tinycss2.serialize(list(nodes or ()))
+    except Exception:
+        return ""
+
+
+def _css_serialize_node(node):
+    try:
+        return tinycss2.serialize([node])
+    except Exception:
+        return ""
+
+
+def _css_function_url_value(node):
+    """Decoded URL of a url() FunctionBlock and its mutable token."""
+    arguments = list(node.arguments or ())
+    meaningful = [token for token in arguments
+                  if not isinstance(token, WhitespaceToken)]
+    if len(meaningful) == 1:
+        token = meaningful[0]
+        if isinstance(token, StringToken):
+            return token.value, token, token.representation[:1] or '"'
+        if isinstance(token, URLToken):
+            return token.value, token, ""
+        if hasattr(token, "value") and isinstance(token.value, str):
+            return token.value, token, ""
+    return _css_serialize(arguments).strip(), node, ""
+
+
+def _css_import_target(prelude):
+    for token in prelude or ():
+        if isinstance(token, (WhitespaceToken, Comment)):
+            continue
+        if isinstance(token, StringToken):
+            return token.value, token, token.representation[:1] or '"'
+        if isinstance(token, URLToken):
+            return token.value, token, ""
+        if isinstance(token, FunctionBlock) \
+                and token.lower_name == "url":
+            return _css_function_url_value(token)
+        return None
+    return None
+
+
+def _css_resolved_url(value, base_url):
+    text = str(value or "").strip()
+    if not base_url or not text:
+        return None
+    if text.lower().startswith("data:"):
+        return None
+    if text.startswith("#"):
+        return None
+    try:
+        return urljoin(str(base_url), text)
+    except ValueError:
+        return None
+
+
+def _css_reference_from_value(kind, value, node, quote, base_url):
+    raw = _css_serialize_node(node)
+    return _CssReference(
+        kind, str(value or ""), raw, 0, 0, 0, 0, quote, base_url,
+        _css_resolved_url(value, base_url), node)
+
+
+def _css_collect_component_urls(values, refs, base_url,
+                                property_name=None, string_depth=0):
+    stack = [(node, string_depth)
+             for node in reversed(list(values or ()))]
+    while stack:
+        node, depth = stack.pop()
+        if isinstance(node, URLToken):
+            refs.append(_css_reference_from_value(
+                "url", node.value, node, "", base_url))
+            continue
+        if isinstance(node, FunctionBlock):
+            if node.lower_name == "url":
+                value, token, quote = _css_function_url_value(node)
+                refs.append(_css_reference_from_value(
+                    "url", value, token, quote, base_url))
+                continue
+            for child in reversed(node.arguments):
+                stack.append((child, depth + 1))
+            continue
+        if isinstance(node, StringToken):
+            if property_name == "src" and depth == 0:
+                refs.append(_css_reference_from_value(
+                    "src-string", node.value, node,
+                    node.representation[:1] or '"', base_url))
+            continue
+        children = None
+        if hasattr(node, "content") and isinstance(
+                node.content, (list, tuple)):
+            children = node.content
+        elif hasattr(node, "arguments") and isinstance(
+                node.arguments, (list, tuple)):
+            children = node.arguments
+        if children is not None:
+            for child in reversed(children):
+                stack.append((child, depth + 1))
+
+
+def _css_collect_references(document, base_url=None):
+    """All resource references from the parsed structure, in order."""
+    refs = []
+
+    def emit_declaration(node):
+        _css_collect_component_urls(
+            node.value, refs, base_url, str(node.name).lower(), 0)
+
+    def visit(nodes):
+        for node in nodes or ():
+            if isinstance(node, Declaration):
+                emit_declaration(node)
+                continue
+            if isinstance(node, QualifiedRule):
+                _css_collect_component_urls(
+                    node.prelude, refs, base_url)
+                visit(_css_parse_contents(node.content))
+                continue
+            if isinstance(node, AtRule):
+                if node.lower_at_keyword == "import":
+                    target = _css_import_target(node.prelude)
                     if target is not None:
-                        add("import", target)
-                    for tok in prelude:
-                        if tok.kind == "url" and tok is not target:
-                            add("url", tok)
+                        value, token, quote = target
+                        refs.append(_css_reference_from_value(
+                            "import", value, token, quote, base_url))
+                    # Conditions cannot load resources themselves, but
+                    # a url() smuggled through supports() is still
+                    # classified fail-closed like the old scanner.
+                    if target is None:
+                        remaining = list(node.prelude or ())
+                    else:
+                        remaining = [
+                            token for token in (node.prelude or ())
+                            if token is not target[1]]
+                    _css_collect_component_urls(
+                        remaining, refs, base_url)
+                elif node.lower_at_keyword == "namespace":
+                    # A namespace URI is an identifier, not a resource
+                    # browser/e-reader loads (review13 context rule).
+                    pass
                 else:
-                    for tok in prelude:
-                        if tok.kind == "url":
-                            add("url", tok)
-            for child in reversed(node.children):
-                stack.append(child)
+                    _css_collect_component_urls(
+                        node.prelude, refs, base_url)
+                if node.content is not None:
+                    visit(_css_parse_contents(node.content))
+                continue
+            if isinstance(node, (Comment, WhitespaceToken, ParseError)):
+                continue
+            _css_collect_component_urls(
+                getattr(node, "value", ()), refs, base_url)
+
+    visit(document.children)
     return refs
-
-
-_CSS_IMPORT_MAX_DEPTH = 8
-_CSS_IMPORT_MAX_SOURCES = 64
 
 
 def _css_discover_references(css_text, base_url=None, *,
@@ -5679,9 +5335,9 @@ def _css_discover_references(css_text, base_url=None, *,
     ``declarations_only=True`` parses a ``style`` attribute declaration
     list instead of a stylesheet; the default call is unchanged.
     """
-    return _css_document_references(
-        _css_parse(css_text, declarations_only=declarations_only),
-        base_url)
+    document = _css_parse(css_text,
+                          declarations_only=declarations_only)
+    return _css_collect_references(document, base_url)
 
 
 def _resource_url_key(value) -> str:
@@ -5792,84 +5448,58 @@ def _css_expand_import_sources(seeds, css_by_url, *,
     return expanded
 
 
-def _css_apply_replacements(css_text, replacements):
-    """Splice ``(start, end, replacement_text)`` spans deterministically."""
-    source = str(css_text or "")
-    edits = []
-    for edit in replacements or ():
-        try:
-            start, end, text = edit
-        except (TypeError, ValueError):
-            raise ValueError("invalid replacement")
-        if isinstance(start, bool) or isinstance(end, bool) \
-                or not isinstance(start, int) or not isinstance(end, int):
-            raise ValueError("invalid replacement bounds")
-        if not isinstance(text, str):
-            raise ValueError("invalid replacement text")
-        if start < 0 or end > len(source) or start > end:
-            raise ValueError("replacement bounds out of range")
-        edits.append((start, end, text))
-    edits.sort(key=lambda item: (item[0], item[1]))
-    out = []
-    cursor = 0
-    for start, end, text in edits:
-        if start < cursor:
-            raise ValueError("overlapping replacements")
-        out.append(source[cursor:start])
-        out.append(text)
-        cursor = end
-    out.append(source[cursor:])
-    return "".join(out)
-
-
-def _css_escape_string(value, quote):
-    out = []
-    for char in value:
-        code = ord(char)
-        if char == "\\":
-            out.append("\\\\")
-        elif char == quote:
-            out.append("\\" + quote)
-        elif code < 0x20 or code == 0x7F:
-            out.append("\\{:x} ".format(code))
-        else:
-            out.append(char)
-    return "".join(out)
-
-
-def _css_unquoted_url_safe(value):
-    for char in value:
-        if char.isspace() or char in "\"'()\\;,=":
-            return False
-        if ord(char) < 0x20 or ord(char) == 0x7F:
-            return False
-    return True
+def _css_set_token_value(node, value, quote=None):
+    """Mutate one tinycss2 URL/string token through public fields."""
+    text = str(value)
+    if isinstance(node, URLToken):
+        node.value = text
+        node.representation = "url(" + serialize_url(text) + ")"
+        return
+    if isinstance(node, StringToken):
+        node.value = text
+        chosen = quote or node.representation[:1] or '"'
+        if chosen not in ("'", '"'):
+            chosen = '"'
+        node.representation = (
+            chosen + serialize_string_value(text) + chosen)
+        return
+    if isinstance(node, FunctionBlock) and node.lower_name == "url":
+        _value, token, token_quote = _css_function_url_value(node)
+        _css_set_token_value(token, text, token_quote or quote)
+        return
+    if hasattr(node, "value"):
+        node.value = text
+        if hasattr(node, "representation"):
+            node.representation = (
+                '"' + serialize_string_value(text) + '"')
 
 
 def _css_rewrite_references(css_text, resolver, *, base_url=None,
                             declarations_only=False):
-    """Rewrite discovered reference spans via ``resolver(ref)``."""
+    """Rewrite discovered references via ``resolver(ref)``.
+
+    tinycss2 parses, the resolver returns a replacement for a reference,
+    the reference's token is mutated, and tinycss2 serializes the
+    stylesheet. When no resolver returns a replacement the original
+    source is returned byte-identically.
+    """
     source = str(css_text or "")
-    refs = _css_discover_references(
-        source, base_url=base_url, declarations_only=declarations_only)
-    replacements = []
+    document = _css_parse(source, declarations_only=declarations_only)
+    refs = _css_collect_references(document, base_url)
+    changed = False
     for ref in refs:
         replacement = resolver(ref)
         if replacement is None:
             continue
         if not isinstance(replacement, str):
             raise TypeError("resolver must return str or None")
-        if ref.quote:
-            escaped = _css_escape_string(replacement, ref.quote)
-            replacements.append((ref.value_start, ref.value_end, escaped))
-        elif _css_unquoted_url_safe(replacement):
-            replacements.append((ref.value_start, ref.value_end,
-                                 replacement))
-        else:
-            quoted = _css_escape_string(replacement, '"')
-            replacements.append((ref.start, ref.end,
-                                 'url("' + quoted + '")'))
-    return _css_apply_replacements(source, replacements)
+        if ref.node is None:
+            continue
+        _css_set_token_value(ref.node, replacement, ref.quote)
+        changed = True
+    if not changed:
+        return source
+    return _css_serialize(document.children)
 
 
 def _epub_rewrite_css_refs(css_text, *, base_url, source_member,
@@ -5878,8 +5508,8 @@ def _epub_rewrite_css_refs(css_text, *, base_url, source_member,
 
     Unmapped references (external, ``data:``, ``#fragment``, an
     unresolved local name) stay byte-identical for the policy pass to
-    reject or keep; the #27 discovery/span-splice primitives are used,
-    so nothing else is reserialized.
+    reject or keep; tinycss2's structured parse/rewrite/serialize is
+    the only CSS syntax path.
     """
     mapping = url_members or {}
 
@@ -5977,9 +5607,10 @@ def _epub_css_ref_class(value, available_stems=None, member_paths=None,
         value, available_stems, member_paths, source_member)
 
 
-# review12 #27: one shared CSS policy pass over the tokenizer/parser.
-# Findings are deterministic and carry the exact removal/rejection
-# span; references are classified with the declaring member context.
+# review13 #29: one shared policy pass over the tinycss2 AST. Findings
+# identify the offending node (when one exists); the sanitizer drops that
+# node and serializes the surviving tree. No spans are spliced and no
+# second parser/serializer exists.
 _CSS_POLICY_SAFE_REF_CLASSES = {"absent", "internal", "data"}
 _CSS_BANNED_FUNCTIONS = frozenset({
     "image-set", "-webkit-image-set", "-moz-image-set",
@@ -5993,7 +5624,6 @@ _CSS_UNSAFE_COMMENT_MARKERS = (
     "url(", "@import", "image-set(", "src(", "javascript:",
     "expression(", "behavior:", "binding:", "://",
 )
-_CSS_PROTOCOL_RELATIVE_RE = re.compile(r"//[A-Za-z0-9]")
 
 
 class _CssFinding(NamedTuple):
@@ -6003,6 +5633,7 @@ class _CssFinding(NamedTuple):
     end: int
     value: Optional[str] = None
     ref_class: Optional[str] = None
+    node: object = None
 
 
 class _CssAnalysis(NamedTuple):
@@ -6012,159 +5643,189 @@ class _CssAnalysis(NamedTuple):
     tainted_vars: frozenset
 
 
-def _css_references_in_span(refs, start, end):
-    """References wholly inside ``[start, end)`` (refs are sorted)."""
-    low = 0
-    high = len(refs)
-    while low < high:
-        mid = (low + high) // 2
-        if refs[mid].start < start:
-            low = mid + 1
-        else:
-            high = mid
-    found = []
-    index = low
-    while index < len(refs) and refs[index].start < end:
-        if refs[index].end <= end:
-            found.append(refs[index])
-        index += 1
-    return found
+def _css_finding(code, detail, node=None, value=None, ref_class=None):
+    return _CssFinding(code, detail, 0, 0, value, ref_class, node)
 
 
-def _css_malformed_nodes(children):
-    """Every malformed node in the tree, outermost included."""
-    stack = list(children)
-    found = []
+def _css_comments_unsafe(text):
+    lowered = str(text or "").lower()
+    if any(marker in lowered for marker in _CSS_UNSAFE_COMMENT_MARKERS):
+        return True
+    index = lowered.find("//")
+    while index >= 0:
+        probe = index + 2
+        if probe < len(lowered) and lowered[probe].isalnum():
+            return True
+        index = lowered.find("//", index + 1)
+    return False
+
+
+def _css_iter_values(values):
+    """Depth-first component values (iterative, deterministic)."""
+    stack = list(reversed(list(values or ())))
     while stack:
         node = stack.pop()
-        if node.malformed:
-            found.append(node)
-        stack.extend(node.children)
-    return found
+        yield node
+        children = ()
+        if isinstance(node, FunctionBlock):
+            children = node.arguments
+        elif hasattr(node, "content") and isinstance(
+                node.content, (list, tuple)):
+            children = node.content
+        elif hasattr(node, "value") and isinstance(
+                node.value, (list, tuple)):
+            children = node.value
+        for child in reversed(children):
+            stack.append(child)
 
 
-def _css_malformed_finding(document):
-    """The malformed finding covering the first broken construct."""
-    spans = [(node.start, node.end)
-             for node in _css_malformed_nodes(document.children)]
-    if document.malformed_at is not None:
-        spans.append((document.malformed_at, len(document.source)))
-    if not spans:
-        return None
-    start, end = min(spans, key=lambda span: (span[0], -span[1]))
-    detail = document.malformed_reason or "malformed css"
-    return _CssFinding("malformed", detail, start, end)
-
-
-def _css_malformed_limit(document):
-    """Source offset where conservative truncation starts."""
-    limit = len(document.source)
-    if document.malformed_at is not None:
-        limit = document.malformed_at
-    for node in _css_malformed_nodes(document.children):
-        if node.start < limit:
-            limit = node.start
-    return limit
-
-
-def _css_policy_function_problem(tokens):
-    for token in tokens:
-        if token.kind != "function":
-            continue
-        name = token.value.lower()
-        if name in _CSS_SCRIPT_FUNCTIONS:
-            return "script", f"script css function '{name}('"
-        if name in _CSS_BANNED_FUNCTIONS:
-            return "banned-function", f"unsupported css function '{name}('"
+def _css_values_problem(values):
+    """Banned function or script scheme anywhere in component values."""
+    stack = [list(values or ())]
+    while stack:
+        sequence = stack.pop()
+        for index, node in enumerate(sequence):
+            if isinstance(node, FunctionBlock):
+                name = node.lower_name
+                if name in _CSS_SCRIPT_FUNCTIONS:
+                    return "script", f"script css function '{name}('"
+                if name in _CSS_BANNED_FUNCTIONS:
+                    return ("banned-function",
+                            f"unsupported css function '{name}('")
+                stack.append(list(node.arguments))
+                continue
+            children = None
+            if hasattr(node, "content") and isinstance(
+                    node.content, (list, tuple)):
+                children = node.content
+            elif hasattr(node, "arguments") and isinstance(
+                    node.arguments, (list, tuple)):
+                children = node.arguments
+            elif hasattr(node, "value") and isinstance(
+                    node.value, (list, tuple)):
+                children = node.value
+            if children is not None:
+                stack.append(list(children))
+            if not (hasattr(node, "value")
+                    and isinstance(node.value, str)):
+                continue
+            lowered = node.value.lower()
+            if lowered not in ("javascript", "vbscript"):
+                continue
+            # A colon following the identifier is a scheme even when
+            # tinycss2 split it into component values, at any nesting.
+            for after in sequence[index + 1:]:
+                if isinstance(after, WhitespaceToken):
+                    continue
+                if getattr(after, "value", None) == ":":
+                    return "script", "script url scheme"
+                break
     return None
 
 
-def _css_policy_scheme_problem(tokens):
-    for index, token in enumerate(tokens):
-        if token.kind != "ident":
-            continue
-        if token.value.lower() not in ("javascript", "vbscript"):
-            continue
-        probe = index + 1
-        while probe < len(tokens) and tokens[probe].kind in (
-                "ws", "comment"):
-            probe += 1
-        if probe < len(tokens) and tokens[probe].kind == "symbol" \
-                and tokens[probe].value == ":":
-            return "script", "script url scheme"
-    return None
-
-
-def _css_var_checks(tokens):
-    """``(referenced_names, invalid)`` for every ``var()`` in tokens."""
+def _css_var_usage(values):
+    """(referenced custom-property names, invalid) for var() usage."""
     names = []
     invalid = False
-    # Each frame is None for non-var functions/parens, or a mutable
-    # [phase, name] pair for var(): 0 expecting name, 1 after name,
-    # 2 expecting fallback, 3 inside fallback, 4 invalid.
-    stack = []
-    for token in tokens:
-        frame = stack[-1] if stack else None
-        if frame is not None:
-            phase = frame[0]
-            if token.kind in ("ws", "comment"):
-                pass
-            elif phase == 0:
-                if token.kind == "ident" \
-                        and token.value.startswith("--") \
-                        and len(token.value) > 2:
-                    frame[0] = 1
-                    frame[1] = token.value
-                    names.append(token.value)
-                else:
-                    frame[0] = 4
-                    invalid = True
-            elif phase == 1:
-                if token.kind == "symbol" and token.value == ",":
-                    frame[0] = 2
-                elif token.kind == "symbol" and token.value == ")":
-                    pass
-                else:
-                    frame[0] = 4
-                    invalid = True
-            elif phase == 2:
-                if token.kind == "symbol" and token.value == ",":
-                    frame[0] = 4
-                    invalid = True
-                elif token.kind not in ("ws", "comment"):
-                    frame[0] = 3
-            elif phase == 4:
-                invalid = True
-        if token.kind == "function":
-            if token.value.lower() == "var":
-                stack.append([0, None])
+    # _css_iter_values is iterative, so deeply nested fallbacks cannot
+    # hit Python's recursion limit (review12 performance guarantee).
+    for node in _css_iter_values(values):
+        if not isinstance(node, FunctionBlock) \
+                or node.lower_name != "var":
+            continue
+        arguments = list(node.arguments)
+        depth = 0
+        first = []
+        fallback = []
+        seen_comma = False
+        for token in arguments:
+            if isinstance(token, FunctionBlock):
+                depth += 1
+            elif getattr(token, "value", None) == "(":
+                depth += 1
+            elif getattr(token, "value", None) == ")":
+                depth = max(0, depth - 1)
+            if not seen_comma and depth == 0 \
+                    and getattr(token, "value", None) == ",":
+                seen_comma = True
+                continue
+            if seen_comma:
+                fallback.append(token)
             else:
-                stack.append(None)
-        elif token.kind == "symbol" and token.value == "(":
-            stack.append(None)
-        elif token.kind == "symbol" and token.value == ")":
-            if stack:
-                popped = stack.pop()
-                if popped is not None and popped[0] not in (1, 2, 3):
-                    invalid = True
-    if any(frame is not None for frame in stack):
-        invalid = True
+                first.append(token)
+        meaningful = [token for token in first
+                      if not isinstance(token, WhitespaceToken)]
+        if len(meaningful) != 1:
+            invalid = True
+            continue
+        name = getattr(meaningful[0], "value", None)
+        if not isinstance(name, str) or not name.startswith("--") \
+                or len(name) <= 2:
+            invalid = True
+            continue
+        names.append(name)
+        if seen_comma:
+            fallback_meaningful = [
+                token for token in fallback
+                if not isinstance(token, WhitespaceToken)
+                and getattr(token, "value", None) != ","]
+            if not fallback_meaningful:
+                invalid = True
     return names, invalid
 
 
-def _css_unquoted_url_problem(value):
-    """True when an unquoted url()/import target has nested syntax."""
-    if any(ch in value for ch in "()\"'\\"):
-        return True
-    return any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F
-               for ch in value)
+def _css_refs_in_values(values, base_url=None):
+    refs = []
+    _css_collect_component_urls(values, refs, base_url)
+    return refs
+
+
+def _css_declaration_findings(node, classify, safe_classes):
+    findings = []
+    name = str(node.name)
+    lowered = name.lower()
+    if name.startswith("--") and len(name) <= 2:
+        findings.append(_css_finding(
+            "malformed", "invalid custom property name", node))
+    error = _css_first_parse_error(node.value)
+    if error is not None:
+        findings.append(_css_finding(
+            "malformed",
+            f"malformed declaration value: "
+            f"{getattr(error, 'message', 'parse error')}", node))
+    if lowered in _CSS_SCRIPT_PROPERTIES:
+        findings.append(_css_finding(
+            "script", f"script css property '{lowered}'", node))
+    problem = _css_values_problem(node.value)
+    if problem is not None:
+        findings.append(_css_finding(
+            problem[0], problem[1], node))
+    names, invalid = _css_var_usage(node.value)
+    if invalid:
+        findings.append(_css_finding("var-smuggle", "invalid var()", node))
+    for ref in _css_refs_in_values(node.value):
+        if ref.kind not in ("url", "src-string"):
+            continue
+        if isinstance(ref.node, FunctionBlock) and not ref.quote \
+                and any(ch in ref.value for ch in "()\"'\\ \t\r\n\f"):
+            findings.append(_css_finding(
+                "unsafe-reference", f"unsafe unquoted url: {ref.value!r}",
+                node, ref.value, "malformed"))
+            continue
+        cls = classify(ref.value)
+        if cls not in safe_classes:
+            findings.append(_css_finding(
+                "unsafe-reference",
+                f"unsafe reference ({cls}): {ref.value!r}",
+                node, ref.value, cls))
+    return findings, names
 
 
 def _css_policy_scan(source, *, mode, available_stems, member_paths,
                      source_member, allow_local_members, allow_import):
     document = _css_parse(
         source, declarations_only=mode == "declarations")
-    references = tuple(_css_document_references(document))
+    references = tuple(_css_collect_references(document))
     stems = available_stems
     if stems is None and member_paths is None:
         # No member context: a local-looking ``images/...`` reference
@@ -6180,128 +5841,112 @@ def _css_policy_scan(source, *, mode, available_stems, member_paths,
         return _css_reference_class(
             value, stems, member_paths, source_member)
 
-    def check_unquoted(ref):
-        return (ref.kind in ("url", "import") and not ref.quote
-                and _css_unquoted_url_problem(ref.value))
-
-    def add(code, detail, start, end, value=None, ref_class=None):
-        findings.append(_CssFinding(
-            code, detail, start, end, value, ref_class))
-
-    def check_tokens(tokens, start, end):
-        if any(token.escaped for token in tokens):
-            add("escape", "css escape outside string", start, end)
-        problem = _css_policy_function_problem(tokens)
+    def check_prelude(node, skip=None):
+        prelude = [token for token in getattr(node, "prelude", ())
+                   if token is not skip]
+        problem = _css_values_problem(prelude)
         if problem is not None:
-            add(problem[0], problem[1], start, end)
-        problem = _css_policy_scheme_problem(tokens)
-        if problem is not None:
-            add(problem[0], problem[1], start, end)
+            findings.append(_css_finding(
+                problem[0], problem[1], node))
+        for ref in _css_refs_in_values(prelude):
+            if ref.kind not in ("url", "src-string"):
+                continue
+            cls = classify(ref.value)
+            if cls not in safe_classes:
+                findings.append(_css_finding(
+                    "unsafe-reference",
+                    f"unsafe reference ({cls}): {ref.value!r}",
+                    node, ref.value, cls))
 
-    stack = list(reversed(document.children))
-    while stack:
-        node = stack.pop()
-        if node.malformed:
-            continue
-        if node.kind == "declaration":
-            value_start = node.value_start
-            value_end = node.value_end
-            if value_start is None or value_end is None:
-                value_start = node.start
-                value_end = node.end
-            tokens = _css_tokens_in_span(
-                document.tokens, node.start, value_end)
-            value_tokens = _css_tokens_in_span(
-                document.tokens, value_start, value_end)
-            if node.name in _CSS_SCRIPT_PROPERTIES:
-                add("script", f"script css property '{node.name}'",
-                    node.start, node.end)
-            check_tokens(tokens, node.start, node.end)
-            for ref in _css_references_in_span(
-                    references, value_start, value_end):
-                if check_unquoted(ref):
-                    add("unsafe-reference",
-                        f"unsafe unquoted url: {ref.value!r}",
-                        node.start, node.end, ref.value, "malformed")
-                    continue
-                cls = classify(ref.value)
-                if cls not in safe_classes:
-                    add("unsafe-reference",
-                        f"unsafe reference ({cls}): {ref.value!r}",
-                        node.start, node.end, ref.value, cls)
-            declarations.append((node, value_tokens))
-            continue
-        prelude_start = node.prelude_start
-        prelude_end = node.prelude_end
-        if prelude_start is None:
-            prelude_start = node.start
-        if prelude_end is None:
-            prelude_end = node.start
-        tokens = _css_tokens_in_span(
-            document.tokens, node.start, prelude_end)
-        check_tokens(tokens, node.start, node.end)
-        refs = _css_references_in_span(
-            references, prelude_start, prelude_end)
-        if node.kind == "at-rule" and node.name == "import":
-            if not any(ref.kind == "import" for ref in refs):
-                add("malformed", "malformed @import",
-                    node.start, node.end)
-            for ref in refs:
-                if check_unquoted(ref):
-                    add("unsafe-reference",
-                        f"unsafe unquoted url: {ref.value!r}",
-                        node.start, node.end, ref.value, "malformed")
-                    continue
-                cls = classify(ref.value)
-                if not allow_import:
-                    add("forbidden-import", "@import is not allowed",
-                        node.start, node.end, ref.value)
-                elif ref.kind == "import":
-                    if cls != "embedded":
-                        add("unsafe-reference",
-                            f"unsafe reference ({cls}): {ref.value!r}",
-                            node.start, node.end, ref.value, cls)
-                elif cls not in safe_classes:
-                    add("unsafe-reference",
-                        f"unsafe reference ({cls}): {ref.value!r}",
-                        node.start, node.end, ref.value, cls)
-        else:
-            for ref in refs:
-                if check_unquoted(ref):
-                    add("unsafe-reference",
-                        f"unsafe unquoted url: {ref.value!r}",
-                        node.start, node.end, ref.value, "malformed")
-                    continue
-                cls = classify(ref.value)
-                if cls not in safe_classes:
-                    add("unsafe-reference",
-                        f"unsafe reference ({cls}): {ref.value!r}",
-                        node.start, node.end, ref.value, cls)
-        for child in reversed(node.children):
-            stack.append(child)
+    def visit(nodes):
+        for node in nodes or ():
+            if isinstance(node, Declaration):
+                node_findings, names = _css_declaration_findings(
+                    node, classify, safe_classes)
+                findings.extend(node_findings)
+                declarations.append((node, names))
+                continue
+            if isinstance(node, AtRule):
+                if node.lower_at_keyword == "import":
+                    target = _css_import_target(node.prelude)
+                    if target is None:
+                        findings.append(_css_finding(
+                            "malformed", "malformed @import", node))
+                    else:
+                        value, token, _quote = target
+                        cls = classify(value)
+                        if not allow_import:
+                            findings.append(_css_finding(
+                                "forbidden-import",
+                                "@import is not allowed", node, value))
+                        elif cls != "embedded":
+                            findings.append(_css_finding(
+                                "unsafe-reference",
+                                f"unsafe reference ({cls}): {value!r}",
+                                node, value, cls))
+                    if allow_import:
+                        check_prelude(
+                            node, skip=target[1] if target else None)
+                    else:
+                        # Every URL-like target in an import prelude is
+                        # still an import reference; report each one.
+                        for ref in _css_refs_in_values(node.prelude):
+                            if ref.kind in ("url", "src-string"):
+                                findings.append(_css_finding(
+                                    "forbidden-import",
+                                    "@import is not allowed", node,
+                                    ref.value))
+                elif node.lower_at_keyword == "namespace":
+                    # Namespace URIs are identifiers, not loaded
+                    # resources; preserve the valid at-rule.
+                    pass
+                else:
+                    check_prelude(node)
+                if node.content is not None:
+                    visit(_css_parse_contents(node.content))
+                continue
+            if isinstance(node, QualifiedRule):
+                check_prelude(node)
+                visit(_css_parse_contents(node.content))
+                continue
+            if isinstance(node, Comment):
+                if _css_comments_unsafe(node.value):
+                    findings.append(_css_finding(
+                        "unsafe-comment",
+                        "comment contains unsafe reference", node))
+                continue
+            if isinstance(node, ParseError):
+                findings.append(_css_finding(
+                    "malformed",
+                    f"malformed css: {getattr(node, 'message', '')}",
+                    node))
+                continue
+            children = None
+            if hasattr(node, "content") and isinstance(
+                    node.content, (list, tuple)):
+                children = node.content
+            elif hasattr(node, "value") and isinstance(
+                    node.value, (list, tuple)):
+                children = node.value
+            if children is not None:
+                visit(children)
 
-    var_decls = []
-    flagged_var_spans = set()
-    for node, value_tokens in declarations:
-        names, invalid = _css_var_checks(value_tokens)
-        if invalid:
-            add("var-smuggle", "invalid var()", node.start, node.end)
-            flagged_var_spans.add((node.start, node.end))
-        var_decls.append((node, names))
+    visit(document.children)
 
-    unsafe_spans = {(finding.start, finding.end)
-                    for finding in findings
-                    if finding.code != "unsafe-comment"}
-    custom = [(node, node.name, names)
-              for node, names in var_decls
-              if node.name.startswith("--") and len(node.name) > 2]
-    owners_by_dep = {}
+    # var() taint: an unsafe custom property taints every property that
+    # depends on it (transitively). A declaration using a tainted name is
+    # removed even when its own URL visibility is indirect.
+    unsafe_nodes = {id(finding.node) for finding in findings
+                    if finding.node is not None}
     tainted = set()
-    for node, name, names in custom:
-        if (node.start, node.end) in unsafe_spans:
-            tainted.add(name)
+    owners_by_dep = {}
+    for node, names in declarations:
+        if not str(node.name).startswith("--") or len(str(node.name)) <= 2:
+            continue
+        if id(node) in unsafe_nodes:
+            tainted.add(str(node.name))
         for dep in names:
-            owners_by_dep.setdefault(dep, set()).add(name)
+            owners_by_dep.setdefault(dep, set()).add(str(node.name))
     pending = list(tainted)
     while pending:
         dep = pending.pop()
@@ -6309,43 +5954,40 @@ def _css_policy_scan(source, *, mode, available_stems, member_paths,
             if owner not in tainted:
                 tainted.add(owner)
                 pending.append(owner)
-    for node, names in var_decls:
+    flagged = set()
+    for node, names in declarations:
         hit = sorted(name for name in names if name in tainted)
-        if not hit:
-            continue
-        span = (node.start, node.end)
-        if span in flagged_var_spans:
-            continue
-        add("var-smuggle", f"unsafe css variable {hit[0]}",
-            node.start, node.end)
-        flagged_var_spans.add(span)
+        if hit and id(node) not in unsafe_nodes \
+                and id(node) not in flagged:
+            findings.append(_css_finding(
+                "var-smuggle",
+                f"unsafe css variable {hit[0]}", node))
+            flagged.add(id(node))
 
-    for token in document.tokens:
-        if token.kind != "comment":
-            continue
-        raw = source[token.start:token.end].lower()
-        if any(marker in raw for marker in _CSS_UNSAFE_COMMENT_MARKERS) \
-                or _CSS_PROTOCOL_RELATIVE_RE.search(raw):
-            add("unsafe-comment", "comment contains unsafe reference",
-                token.start, token.end)
+    escape_at = _css_has_raw_escape(source)
+    if escape_at is not None:
+        findings.append(_css_finding(
+            "escape", "css escape outside string"))
 
-    malformed = _css_malformed_finding(document)
-    if malformed is not None:
-        findings.append(malformed)
+    malformed = document.malformed_at is not None
+    if malformed:
+        findings.append(_css_finding(
+            "malformed",
+            document.malformed_reason or "malformed css"))
+
     ordered = tuple(sorted(
         set(findings),
         key=lambda finding: (
-            finding.start, finding.end, finding.code, finding.detail,
-            finding.value or "", finding.ref_class or "")))
-    return _CssAnalysis(document, references, ordered,
-                        frozenset(tainted))
+            finding.code, finding.detail, finding.value or "",
+            finding.ref_class or "")))
+    return _CssAnalysis(document, references, ordered, frozenset(tainted))
 
 
 def _css_policy_analyze(css_text, *, mode="stylesheet",
                         available_stems=None, member_paths=None,
                         source_member=None, allow_local_members=False,
                         allow_import=False):
-    """Single shared policy pass over the tokenizer/parser."""
+    """Single shared policy pass over tinycss2's parsed structure."""
     source = str(css_text or "")
     try:
         return _css_policy_scan(
@@ -6354,9 +5996,8 @@ def _css_policy_analyze(css_text, *, mode="stylesheet",
             allow_local_members=allow_local_members,
             allow_import=allow_import)
     except Exception:
-        document = _CssDocument(source, (), (), 0, "malformed css")
-        finding = _CssFinding(
-            "malformed", "malformed css", 0, len(source))
+        document = _CssDocument(source, (), 0, "malformed css")
+        finding = _css_finding("malformed", "malformed css")
         return _CssAnalysis(document, (), (finding,), frozenset())
 
 
@@ -6368,12 +6009,7 @@ def _css_policy_problem(css_text, **kwargs):
 
 def _epub_css_reference_problem(name, css_text, member_paths=None,
                                 source_member=None, where=None):
-    """First unsafe CSS finding formatted for the final validator.
-
-    Uses the shared tokenizer/parser policy; ``member_paths`` enables
-    local member resolution, and ``where`` names the carrier in the
-    message ("style attribute", "<style>", None for packaged CSS).
-    """
+    """First unsafe CSS finding formatted for the final validator."""
     if where == "<style>":
         css_text = _epub_unwrap_style_cdata(css_text)
         markup = _epub_style_markup_problem(css_text)
@@ -6450,256 +6086,187 @@ def _epub_style_markup_problem(text):
     return None
 
 
-def _epub_css_declaration_is_safe(declaration, available_stems=None,
-                                  member_paths=None, source_member=None):
-    """True when a declaration list has no finding and is not malformed.
-
-    The declaration is the unit of removal: an unsafe declaration is
-    dropped while the safe declarations beside it survive untouched.
-    """
-    finding = _css_policy_problem(
-        str(declaration or ""), mode="declarations",
-        available_stems=available_stems, member_paths=member_paths,
-        source_member=source_member, allow_local_members=True)
-    return finding is None
-
-
-def _epub_sanitize_style_attribute(value, available_stems=None,
-                                   member_paths=None, source_member=None):
-    """Style attribute text with every unsafe declaration removed.
-
-    The shared declaration parser locates each declaration exactly, so
-    a ``url()`` carrying a ``;`` never splits its own declaration. Only
-    the offending declaration is dropped, never the whole attribute;
-    the surviving source slices are trimmed and re-joined with ``"; "``.
-    """
-    source = str(value or "")
-    analysis = _css_policy_analyze(
-        source, mode="declarations", available_stems=available_stems,
-        member_paths=member_paths, source_member=source_member,
-        allow_local_members=True)
-    document = analysis.document
-    limit = _css_malformed_limit(document)
-    unsafe_spans = {(finding.start, finding.end)
-                    for finding in analysis.findings
-                    if finding.code != "unsafe-comment"}
-    comment_spans = [(finding.start, finding.end)
-                     for finding in analysis.findings
-                     if finding.code == "unsafe-comment"]
-    kept = []
-    for node in document.children:
-        if node.start >= limit:
+def _css_safe_prefix(source, malformed_at):
+    """Conservative prefix before the first unterminated construct."""
+    text = str(source or "")
+    try:
+        offset = int(malformed_at)
+    except (TypeError, ValueError):
+        offset = len(text)
+    prefix = text[:max(0, min(offset, len(text)))]
+    # Cut back to a completed top-level construct when the malformed
+    # offset sits inside an open block or leaves an incomplete at-rule.
+    while prefix:
+        if _css_unterminated_offset(prefix) is None \
+                and _css_parse(prefix).malformed_at is None:
             break
-        if node.malformed or node.kind != "declaration":
-            continue
-        if (node.start, node.end) in unsafe_spans:
-            continue
-        raw = source[node.start:node.end]
-        edits = [(start - node.start, end - node.start,
-                  " " * (end - start))
-                 for start, end in comment_spans
-                 if node.start <= start and end <= node.end]
-        if edits:
-            raw = _css_apply_replacements(raw, edits)
-        raw = raw.strip()
-        if raw.endswith(";"):
-            raw = raw[:-1].rstrip()
-        if raw:
-            kept.append(raw)
-    return "; ".join(kept)
-
-
-def _epub_rewrite_style_attribute(value, *, base_url, source_member,
-                                  url_members, member_paths) -> str:
-    """Member-aware rewrite/sanitize of one ``style`` attribute.
-
-    First rewrites packaged references relative to ``source_member``,
-    then returns the rewritten text unchanged when every declaration is
-    already safe in the member context; otherwise it drops the unsafe
-    declarations with :func:`_epub_sanitize_style_attribute` (same
-    member context). A safe, ref-free value is returned byte-identical.
-    """
-    original = str(value or "")
-    rewritten = _epub_rewrite_css_refs(
-        original, base_url=base_url, source_member=source_member,
-        url_members=url_members, declarations_only=True)
-    if _epub_css_declaration_is_safe(
-            rewritten, member_paths=member_paths,
-            source_member=source_member):
-        return rewritten
-    return _epub_sanitize_style_attribute(
-        rewritten, member_paths=member_paths,
-        source_member=source_member)
-
-
-# review12 #24 M2 / #27: packaged CSS is rendered from exact accepted
-# source slices by the shared tokenizer/parser policy. Accepted rules,
-# at-rules, declarations, comments, whitespace and ordering are never
-# reserialized; only unsafe constructs are removed or blanked, and a
-# malformed construct truncates the remainder conservatively.
-_EPUB_CSS_MEMBER_PREFIX = "styles/"
-_EPUB_CSS_DIGEST_CHARS = 16
-
-
-def _css_render_removals(document, unsafe_spans, limit):
-    """``(kept_any, removals)`` for the complete nodes before ``limit``."""
-
-    def render(node):
-        key = (node.start, node.end)
-        if node.malformed or key in unsafe_spans:
-            return False, [(node.start, node.end)]
-        if node.kind == "at-rule" and node.name == "import":
-            return False, [(node.start, node.end)]
-        if node.kind == "declaration" or node.body_start is None:
-            return True, []
-        kept_any = False
-        removals = []
-        for child in node.children:
-            kept, child_removals = render(child)
-            if kept:
-                kept_any = True
-            removals.extend(child_removals)
-        if not kept_any:
-            return False, [(node.start, node.end)]
-        return True, removals
-
-    kept_any = False
-    removals = []
-    for node in document.children:
-        if node.start >= limit:
+        cut = max(prefix.rfind("}"), prefix.rfind(";"))
+        if cut < 0:
+            prefix = ""
             break
-        kept, node_removals = render(node)
-        if kept:
-            kept_any = True
-        removals.extend(node_removals)
-    return kept_any, removals
+        candidate = prefix[:cut + 1]
+        if candidate == prefix:
+            earlier = max(prefix.rfind("}", 0, cut),
+                          prefix.rfind(";", 0, cut))
+            candidate = prefix[:earlier + 1] if earlier >= 0 else ""
+        if candidate == prefix:
+            candidate = ""
+        prefix = candidate
+    stripped = prefix.rstrip()
+    if stripped and not stripped.endswith(("}", ";")):
+        cut = max(prefix.rfind("}"), prefix.rfind(";"))
+        prefix = prefix[:cut + 1] if cut >= 0 else ""
+    return prefix
 
 
-def _css_salvage_preview(source, document):
-    """A repaired prefix when a malformed block has accepted children.
+def _css_unsafe_signatures(findings):
+    """Node signatures robust across a nested-content reparse.
 
-    A malformed construct inside a block must not discard safe sibling
-    declarations/comments before it.  The tokenizer still stops at the
-    malformed tail and the validator still rejects malformed input; this
-    helper only gives the sanitizer a prefix ending at the broken child
-    with the open blocks closed, then the sanitizer runs its normal
-    policy pass over that prefix.
+    The policy walks tinycss2's parsed child objects, while the
+    sanitizer reparses at-rule/rule content as blocks. Object identity
+    therefore cannot cross that boundary; the serialized declaration
+    value (plus name) and rule prelude text are stable equivalents.
     """
-    for top in document.children:
-        if not top.malformed or top.kind not in ("rule", "at-rule"):
+    declaration_sigs = set()
+    rule_sigs = set()
+    comment_sigs = set()
+    for finding in findings:
+        node = finding.node
+        if node is None:
             continue
-        if top.body_start is None:
+        if isinstance(node, Declaration):
+            declaration_sigs.add(
+                (str(node.name), _css_serialize(node.value)))
+        elif isinstance(node, Comment):
+            comment_sigs.add(str(node.value))
+        elif isinstance(node, (AtRule, QualifiedRule)):
+            prelude = getattr(node, "prelude", ())
+            rule_sigs.add((
+                type(node).__name__,
+                getattr(node, "lower_at_keyword", ""),
+                _css_serialize(prelude)))
+    return declaration_sigs, rule_sigs, comment_sigs
+
+
+def _css_filter_tree(nodes, unsafe_ids, *, allow_import,
+                     declaration_sigs=(), rule_sigs=(), comment_sigs=()):
+    """Drop unsafe nodes and serialize-safe survivors."""
+    out = []
+    for node in nodes or ():
+        if isinstance(node, ParseError):
             continue
-        path = [top]
-        current = top
-        first_bad = None
-        while True:
-            bad_child = None
-            for child in current.children:
-                if child.malformed:
-                    bad_child = child
-                    break
-            if bad_child is None:
-                break
-            first_bad = bad_child
-            if bad_child.kind in ("rule", "at-rule") \
-                    and bad_child.body_start is not None \
-                    and bad_child.children:
-                path.append(bad_child)
-                current = bad_child
+        if id(node) in unsafe_ids:
+            continue
+        if isinstance(node, Comment):
+            if str(node.value) in comment_sigs:
                 continue
-            break
-        if first_bad is not None:
-            cutoff = first_bad.start
-        else:
-            complete = [child for child in top.children
-                        if not child.malformed]
-            if not complete:
-                continue
-            cutoff = max(child.end for child in complete)
-        complete = []
-        stack = list(top.children)
-        while stack:
-            node = stack.pop()
-            if node.end <= cutoff and not node.malformed:
-                complete.append(node)
-            stack.extend(node.children)
-        if not complete:
+            out.append(node)
             continue
-        return source[:cutoff] + ("}" * len(path))
-    return None
-
-
-_CSS_MAX_SALVAGE_ROUNDS = 8
+        if isinstance(node, Declaration):
+            sig = (str(node.name), _css_serialize(node.value))
+            if sig in declaration_sigs:
+                continue
+            out.append(node)
+            continue
+        if isinstance(node, AtRule):
+            sig = (
+                "AtRule", node.lower_at_keyword,
+                _css_serialize(node.prelude))
+            if sig in rule_sigs:
+                continue
+            if node.lower_at_keyword == "import":
+                if not allow_import:
+                    continue
+                out.append(node)
+                continue
+            if node.content is not None:
+                children = _css_parse_contents(node.content)
+                filtered = _css_filter_tree(
+                    children, unsafe_ids, allow_import=allow_import,
+                    declaration_sigs=declaration_sigs,
+                    rule_sigs=rule_sigs,
+                    comment_sigs=comment_sigs)
+                meaningful = [child for child in filtered
+                              if not isinstance(child, WhitespaceToken)]
+                if not meaningful:
+                    continue
+                node.content = filtered
+            out.append(node)
+            continue
+        if isinstance(node, QualifiedRule):
+            sig = (
+                "QualifiedRule", "",
+                _css_serialize(node.prelude))
+            if sig in rule_sigs:
+                continue
+            children = _css_parse_contents(node.content)
+            filtered = _css_filter_tree(
+                children, unsafe_ids, allow_import=allow_import,
+                declaration_sigs=declaration_sigs,
+                rule_sigs=rule_sigs, comment_sigs=comment_sigs)
+            meaningful = [child for child in filtered
+                          if not isinstance(
+                              child, (WhitespaceToken, Comment))]
+            if not meaningful:
+                continue
+            node.content = filtered
+            out.append(node)
+            continue
+        if isinstance(node, WhitespaceToken):
+            out.append(node)
+            continue
+        out.append(node)
+    return out
 
 
 def _safe_epub_css(css_text, *, member_paths=None, source_member=None,
                    allow_import=False) -> str:
-    """Sanitized stylesheet built from exact accepted source slices.
+    """Sanitized stylesheet built from tinycss2's parsed structure.
 
-    ``@import`` never survives, unsafe declarations are dropped while
-    their safe siblings stay byte-identical, a rule/at-rule whose body
-    loses every meaningful child is dropped whole, unsafe comments are
-    blanked with same-length spaces, and malformed input truncates at
-    the broken construct. Comments/whitespace-only output becomes ``""``.
-
-    When ``member_paths`` is given, the shared analyzer also resolves
-    relative references against ``source_member`` inside the book, so
-    rewritten ``images/``/``fonts/`` references classify ``embedded``
-    and survive. The default (``member_paths=None``) keeps the exact
-    previous behavior: no local reference and no import is accepted.
+    A stylesheet with no finding is returned byte-identically. Otherwise
+    unsafe declarations/rules/comments are dropped, safe siblings and
+    ordering survive, and the result is serialized by tinycss2. A
+    malformed tail is cut at the first unterminated construct; if no
+    safe prefix remains the result is empty. ``@import`` survives only
+    when explicitly allowed and its target resolves to a packaged
+    member.
     """
     source = str(css_text or "")
     allow_local = member_paths is not None
     import_ok = bool(allow_import) and allow_local
-
-    def analyze(text):
-        return _css_policy_analyze(
-            text, mode="stylesheet", member_paths=member_paths,
-            source_member=source_member,
-            allow_local_members=allow_local, allow_import=import_ok)
-
-    analysis = analyze(source)
-    for _ in range(_CSS_MAX_SALVAGE_ROUNDS):
-        if not any(finding.code == "malformed"
-                   for finding in analysis.findings):
-            break
-        repaired = _css_salvage_preview(source, analysis.document)
-        if repaired is None or repaired == source:
-            break
-        source = repaired
-        analysis = analyze(source)
-    document = analysis.document
-    limit = _css_malformed_limit(document)
-    for node in document.children:
-        if node.start >= limit:
-            break
-        if node.end > limit:
-            limit = node.start
-            break
-    unsafe_spans = set()
-    comment_spans = []
-    for finding in analysis.findings:
-        if finding.code == "unsafe-comment":
-            comment_spans.append((finding.start, finding.end))
-        else:
-            unsafe_spans.add((finding.start, finding.end))
-    kept_any, removals = _css_render_removals(
-        document, unsafe_spans, limit)
-    if not kept_any:
+    document = _css_parse(source)
+    if document.malformed_at is not None \
+            and _css_eof_truncation_offset(source) is not None:
+        # An EOF-auto-closed string/comment/block can hide a URL from
+        # the parser; truncate at the last complete construct. A pure
+        # isolated ParseError inside an otherwise closed rule is
+        # handled by filtering that node while safe siblings survive.
+        source = _css_safe_prefix(source, document.malformed_at)
+        if not source:
+            return ""
+    if not any(isinstance(node, (AtRule, QualifiedRule, Declaration))
+               for node in document.children):
         return ""
-    replacements = [(start, end, "") for start, end in removals
-                    if end <= limit]
-    for start, end in comment_spans:
-        if end > limit:
-            continue
-        if any(r_start <= start and end <= r_end
-               for r_start, r_end in removals):
-            continue
-        replacements.append((start, end, " " * (end - start)))
-    if limit < len(source):
-        replacements.append((limit, len(source), ""))
-    return _css_apply_replacements(source, replacements)
+    analysis = _css_policy_analyze(
+        source, mode="stylesheet", member_paths=member_paths,
+        source_member=source_member,
+        allow_local_members=allow_local, allow_import=import_ok)
+    if not analysis.findings:
+        return source
+    unsafe_ids = {id(finding.node) for finding in analysis.findings
+                  if finding.node is not None}
+    declaration_sigs, rule_sigs, comment_sigs = \
+        _css_unsafe_signatures(analysis.findings)
+    document = analysis.document
+    filtered = _css_filter_tree(
+        document.children, unsafe_ids, allow_import=import_ok,
+        declaration_sigs=declaration_sigs, rule_sigs=rule_sigs,
+        comment_sigs=comment_sigs)
+    if not any(
+            isinstance(node, (AtRule, QualifiedRule, Declaration))
+            for node in filtered):
+        return ""
+    return _css_serialize(filtered)
 
 
 def _safe_epub_style_css(css_text, *, member_paths=None,
@@ -6728,6 +6295,80 @@ def _css_url_candidates(text):
             seen.add(ref.value)
             values.append(ref.value)
     return values
+
+
+def _epub_css_declaration_is_safe(declaration, available_stems=None,
+                                  member_paths=None, source_member=None):
+    """True when a declaration list has no finding and is not malformed."""
+    finding = _css_policy_problem(
+        str(declaration or ""), mode="declarations",
+        available_stems=available_stems, member_paths=member_paths,
+        source_member=source_member, allow_local_members=True)
+    return finding is None
+
+
+def _epub_sanitize_style_attribute(value, available_stems=None,
+                                   member_paths=None, source_member=None):
+    """Style attribute text with every unsafe declaration removed.
+
+    tinycss2 parses the declaration list; unsafe declarations are
+    dropped as whole nodes and the survivors are serialized by tinycss2
+    and joined with ``"; "``. A malformed tail is truncated before the
+    first unterminated construct.
+    """
+    source = str(value or "")
+    document = _css_parse(source, declarations_only=True)
+    if document.malformed_at is not None:
+        prefix = _css_safe_prefix(source, document.malformed_at)
+        if not prefix:
+            # A declaration list cut at ";" still has a complete prefix.
+            prefix = source[:document.malformed_at].rsplit(";", 1)[0]
+            if prefix and ":" not in prefix.rsplit(";", 1)[-1]:
+                prefix = prefix.rsplit(";", 1)[0]
+        source = prefix
+    if not source.strip():
+        return ""
+    analysis = _css_policy_analyze(
+        source, mode="declarations", available_stems=available_stems,
+        member_paths=member_paths, source_member=source_member,
+        allow_local_members=True)
+    unsafe_ids = {id(finding.node) for finding in analysis.findings
+                  if finding.node is not None}
+    kept = []
+    for node in analysis.document.children:
+        if not isinstance(node, Declaration):
+            continue
+        if id(node) in unsafe_ids:
+            continue
+        text = _css_serialize_node(node).strip()
+        if text.endswith(";"):
+            text = text[:-1].rstrip()
+        if text:
+            kept.append(text)
+    return "; ".join(kept)
+
+
+def _epub_rewrite_style_attribute(value, *, base_url, source_member,
+                                  url_members, member_paths) -> str:
+    """Member-aware rewrite/sanitize of one ``style`` attribute.
+
+    First rewrites packaged references relative to ``source_member``,
+    then returns the rewritten text unchanged when every declaration is
+    already safe in the member context; otherwise it drops the unsafe
+    declarations with :func:`_epub_sanitize_style_attribute` (same
+    member context). A safe, ref-free value is returned byte-identical.
+    """
+    original = str(value or "")
+    rewritten = _epub_rewrite_css_refs(
+        original, base_url=base_url, source_member=source_member,
+        url_members=url_members, declarations_only=True)
+    if _epub_css_declaration_is_safe(
+            rewritten, member_paths=member_paths,
+            source_member=source_member):
+        return rewritten
+    return _epub_sanitize_style_attribute(
+        rewritten, member_paths=member_paths,
+        source_member=source_member)
 
 
 def _epub_style_css_text(html_str, *, base_url="",
@@ -6766,6 +6407,42 @@ def _epub_style_css_text(html_str, *, base_url="",
         if sanitized.strip():
             parts.append(sanitized)
     return "\n".join(parts)
+
+
+_EPUB_CSS_MEMBER_PREFIX = "styles/"
+_EPUB_CSS_DIGEST_CHARS = 16
+
+
+def _epub_style_css_blocks(html_str, *, base_url="",
+                           source_member="styles/0.css",
+                           url_members=None, member_paths=None) -> list:
+    """Per-``<style>`` sanitized CSS with its own ``media`` value.
+
+    Legacy stored HTML has no captured stylesheet-order metadata; this
+    fallback keeps each inline block separate so a ``media="print"``
+    condition is not folded into an unconditional combined sheet.
+    """
+    soup = BeautifulSoup(str(html_str or ""), "html.parser")
+    context_member = None
+    if member_paths is not None:
+        context_member = str(source_member or "")
+        if context_member.startswith("EPUB/"):
+            context_member = context_member[len("EPUB/"):]
+        context_member = "EPUB/" + context_member
+    blocks = []
+    for tag in soup.find_all("style"):
+        text = _epub_unwrap_style_cdata(tag.get_text())
+        if url_members is not None:
+            text = _epub_rewrite_css_refs(
+                text, base_url=base_url, source_member=source_member,
+                url_members=url_members)
+        sanitized = _safe_epub_style_css(
+            text, member_paths=member_paths,
+            source_member=context_member)
+        if sanitized.strip():
+            blocks.append({"css_text": sanitized,
+                           "media": str(tag.get("media") or "")})
+    return blocks
 
 
 def _epub_css_digest(css_text) -> str:
@@ -7159,24 +6836,45 @@ def _css_markup_tag_at(text, start):
 
 
 def _css_markup_payload_problem(text):
-    """HTML/XML markup outside CSS strings or comments, else ``None``."""
-    stream = _css_tokenize(text)
-    for token in stream.tokens:
-        if token.kind == "symbol" and token.value == "<":
-            if _css_markup_tag_at(text, token.start):
-                return "HTML or XML markup payload, not a stylesheet"
-        elif token.kind == "url" and not token.quote:
-            pos = text.find("<", token.start, token.end)
-            while pos >= 0:
-                if _css_markup_tag_at(text, pos):
-                    return "HTML or XML markup payload, not a stylesheet"
-                pos = text.find("<", pos + 1, token.end)
-    if stream.malformed_at is not None:
-        pos = text.find("<", stream.malformed_at)
-        while pos >= 0:
-            if _css_markup_tag_at(text, pos):
-                return "HTML or XML markup payload, not a stylesheet"
-            pos = text.find("<", pos + 1)
+    """HTML/XML markup outside CSS strings or comments, else ``None``.
+
+    The scan skips strings and comments and only recognizes a tag-like
+    ``<``; actual CSS parsing remains tinycss2's. This catches a login
+    wall or an HTML error page persisted as a stylesheet without
+    treating markup-like text inside a string value as active content.
+    """
+    source = str(text or "")
+    index = 0
+    size = len(source)
+    while index < size:
+        char = source[index]
+        if source.startswith("<!--", index):
+            index += 4
+            continue
+        if source.startswith("-->", index):
+            index += 3
+            continue
+        if char == "/" and index + 1 < size and source[index + 1] == "*":
+            end = source.find("*/", index + 2)
+            if end < 0:
+                return None
+            index = end + 2
+            continue
+        if char in "\"'":
+            quote = char
+            index += 1
+            while index < size:
+                if source[index] == "\\":
+                    index += 2
+                    continue
+                if source[index] == quote:
+                    index += 1
+                    break
+                index += 1
+            continue
+        if char == "<" and _css_markup_tag_at(source, index):
+            return "HTML or XML markup payload, not a stylesheet"
+        index += 1
     return None
 
 

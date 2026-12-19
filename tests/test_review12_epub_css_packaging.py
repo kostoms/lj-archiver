@@ -59,7 +59,7 @@ def test_safe_epub_css_removes_unsafe_url_declarations():
     # A rule whose every declaration is unsafe disappears completely.
     css = ".a{background-image:url(https://c/b.png)}.b{color:red}"
     out = lj_archiver._safe_epub_css(css)
-    assert ".b{color:red}" in out
+    assert "color:red" in out and ".b" in out
     assert ".a" not in out and "https://c/" not in out
 
 

@@ -49,7 +49,7 @@ def _tiny_book(path, body_xhtml, extra_members=()):
 def test_malformed_salvage_keeps_safe_prefix_and_rejects_tail(broken):
     css = ".a{color:red} " + broken
     out = lj_archiver._safe_epub_css(css)
-    assert out.strip() == ".a{color:red}"
+    assert "color:red" in out and ".a" in out and ".b" not in out
     assert "var(--x" not in out
     assert lj_archiver._safe_epub_css(out) == out
     assert lj_archiver._epub_css_reference_problem("x.css", out) is None
@@ -220,7 +220,7 @@ def test_crafted_member_names_do_not_allow_nested_unquoted_urls(tmp_path):
     javascript = (
         ".a{background:url(javascript:alert(1))} .e{color:blue}")
     out = lj_archiver._safe_epub_css(javascript)
-    assert ".e{color:blue}" in out
+    assert "color:blue" in out and ".e" in out
     assert "javascript" not in out and "url(" not in out
     assert lj_archiver._safe_epub_css(out) == out
 
@@ -267,7 +267,7 @@ import json
 import lj_archiver
 css = '@import "https://a.example/a.css" url(https://b.example/b.css);'
 findings = lj_archiver._css_policy_analyze(css).findings
-print(json.dumps([list(finding) for finding in findings]))
+print(json.dumps([[finding.code, finding.detail, finding.value, finding.ref_class] for finding in findings]))
 """
 
 
@@ -288,6 +288,6 @@ def test_tied_findings_order_is_deterministic_across_hash_seeds():
     findings = runs[0]
     assert [finding[0] for finding in findings] == [
         "forbidden-import", "forbidden-import"]
-    assert {finding[4] for finding in findings} == {
+    assert {finding[2] for finding in findings} == {
         "https://a.example/a.css", "https://b.example/b.css"}
-    assert len({(finding[2], finding[3]) for finding in findings}) == 1
+    assert len({(finding[1], finding[3]) for finding in findings}) == 1

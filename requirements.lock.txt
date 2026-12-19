@@ -49,12 +49,16 @@ soupsieve==2.10 ; python_full_version >= '3.10' and python_full_version < '3.11.
     # via beautifulsoup4
 soupsieve==4.1.5 ; python_full_version >= '3.11.5'
     # via beautifulsoup4
+tinycss2==1.4.0
+    # via -r requirements.txt
 tqdm==4.70.1
     # via -r requirements.txt
 typing-extensions==4.16.0
     # via
     #   beautifulsoup4
     #   pyee
+webencodings==0.6.1
+    # via tinycss2
 urllib3==2.6.3 ; python_full_version < '3.10'
     # via
     #   -r requirements.txt

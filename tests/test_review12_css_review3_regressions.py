@@ -72,7 +72,7 @@ def test_style_context_rejects_xml_transparent_payloads(css, tmp_path):
 def test_style_context_keeps_safe_outer_cdata_and_plain_css(tmp_path):
     wrapped = "<![CDATA[ .a{color:red} ]]>"
     out = lj_archiver._safe_epub_style_css(wrapped)
-    assert ".a{color:red}" in out
+    assert "color:red" in out and ".a" in out
     assert "<![CDATA[" not in out and "]]>" not in out
     assert _style_problem(wrapped) is None
     assert _style_problem(".a{color:red}") is None
@@ -95,7 +95,7 @@ def test_style_context_keeps_safe_outer_cdata_and_plain_css(tmp_path):
 def test_unexpected_top_level_brace_keeps_safe_rule(payload, needle):
     css = f".a{{color:red}} background:{payload}}}"
     out = lj_archiver._safe_epub_css(css)
-    assert ".a{color:red}" in out
+    assert "color:red" in out and ".a" in out
     assert needle not in out.lower()
     assert "url(" not in out.lower()
     assert lj_archiver._safe_epub_css(out) == out

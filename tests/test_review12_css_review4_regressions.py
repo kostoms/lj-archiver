@@ -217,7 +217,9 @@ def test_cdo_css_sanitizes_and_validates():
 
 def test_validator_rejects_stylesheet_link_to_non_css_member(tmp_path):
     book = tmp_path / "non-css.epub"
-    body = ('<link rel="stylesheet" href="styles/a.xhtml"/>')
+    body = ('<html><head>'
+            '<link rel="stylesheet" href="styles/a.xhtml"/>'
+            '</head><body></body></html>')
     _tiny_book(book, body, [("EPUB/styles/a.xhtml", ".a{color:red}")])
     ok, reason = lj_archiver._validate_epub_book(book)
     assert not ok
