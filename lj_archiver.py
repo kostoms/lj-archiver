@@ -137,20 +137,25 @@ def setup_logging(base_dir: Path, verbose: bool = False,
     logger.handlers.clear()
 
     if not read_only:
-        # File handler - all messages
-        fh = _LazyFileHandler(
-            log_dir / f"archiver_{time.strftime('%Y%m%d_%H%M%S')}.log",
-            encoding="utf-8")
+        # Per-process, collision-safe log name: the PID separates
+        # concurrent processes and the UUID separates handlers started
+        # within the same second (review13 #32). File handlers stay
+        # lazy, so read-only/lazy guarantees are unchanged.
+        stamp = time.strftime('%Y%m%d_%H%M%S')
+        log_name = (f"archiver_{stamp}_{os.getpid()}_"
+                    f"{uuid.uuid4().hex[:8]}.log")
+        fh = _LazyFileHandler(log_dir / log_name, encoding="utf-8")
         fh.setLevel(logging.DEBUG)
         fh.setFormatter(logging.Formatter(
-            '%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+            '%(asctime)s - %(process)d - %(name)s - '
+            '%(levelname)s - %(message)s'
         ))
 
         # Error file handler
         eh = _LazyFileHandler(log_dir / "errors.log", encoding="utf-8")
         eh.setLevel(logging.ERROR)
         eh.setFormatter(logging.Formatter(
-            '%(asctime)s - %(levelname)s - %(message)s\n'
+            '%(asctime)s - %(process)d - %(levelname)s - %(message)s\n'
             '%(pathname)s:%(lineno)d\n'
         ))
 
@@ -160,7 +165,8 @@ def setup_logging(base_dir: Path, verbose: bool = False,
     # Console handler (tqdm-safe, stderr)
     ch = TqdmLoggingHandler()
     ch.setLevel(logging.INFO if not verbose else logging.DEBUG)
-    ch.setFormatter(logging.Formatter('%(levelname)s: %(message)s'))
+    ch.setFormatter(logging.Formatter(
+        '%(levelname)s [%(process)d]: %(message)s'))
 
     logger.addHandler(ch)
 
@@ -196,6 +202,19 @@ def _env_float(name, default):
 DEFAULT_BASE_DIR = Path(os.getenv("LJ_ARCHIVE_DIR", "archive"))
 DEFAULT_START_YEAR = _env_int("LJ_START_YEAR", 2000)
 DEFAULT_END_YEAR = _env_int("LJ_END_YEAR", 2100)
+
+# review13 #32: the reclaim pass waits for a neighbouring live owner
+# instead of recording a false failure. The first pass stays
+# non-blocking (parallel workers keep their own posts), and a direct
+# acquire_post_claim() call keeps its historical immediate "busy"
+# return; only callers that opt into wait_seconds (or the async
+# helper) poll. Polls are clamped to the required 2-5 second range.
+LJ_CLAIM_WAIT_SECONDS = max(
+    0, _env_int("LJ_CLAIM_WAIT_SECONDS", 900))
+LJ_CLAIM_POLL_SECONDS = min(
+    5.0, max(2.0, _env_float("LJ_CLAIM_POLL_SECONDS", 3.0)))
+LJ_TOMBSTONE_MAX_PER_SECTION = max(
+    1, _env_int("LJ_TOMBSTONE_MAX_PER_SECTION", 2000))
 
 DEFAULT_PAGE_TIMEOUT = _env_float("LJ_PAGE_TIMEOUT", 30)
 DEFAULT_PAGE_PAUSE = _env_float("LJ_PAGE_PAUSE", 1.5)
@@ -1197,6 +1216,17 @@ def validate_pdfa_file(path) -> bool:
     return validate_pdfa_level(path) is not None
 
 
+async def validate_pdfa_level_async(path):
+    """Awaitable :func:`validate_pdfa_level` off the event loop.
+
+    Ghostscript/veraPDF can take minutes; running them inline freezes
+    every concurrent Playwright task (review13 #32). The synchronous
+    function stays the single implementation and keeps its timeout and
+    error mapping; ``to_thread`` only moves the wait to a worker.
+    """
+    return await asyncio.to_thread(validate_pdfa_level, path)
+
+
 def _find_pdfa_def_ps() -> Optional[Path]:
     """Best-effort PDFA_def.ps (Ghostscript OutputIntent definition).
 
@@ -1289,6 +1319,19 @@ def convert_pdf_to_pdfa(pdf_path: Path, pdfa_dir: Path) -> Optional[Path]:
         return None
     logger.info(f"Converted to PDF/A: {pdfa_path.name}")
     return pdfa_path
+
+
+async def convert_pdf_to_pdfa_async(pdf_path, pdfa_dir):
+    """Awaitable :func:`convert_pdf_to_pdfa` off the event loop.
+
+    The synchronous converter owns Ghostscript argv, timeout and
+    atomic replacement; this wrapper only prevents the 300 s default
+    conversion (and its embedded veraPDF pass) from blocking Playwright
+    tasks in the same process (review13 #32).
+    """
+    return await asyncio.to_thread(
+        convert_pdf_to_pdfa, pdf_path, pdfa_dir)
+
 
 def _utc_now_iso() -> str:
     """Current UTC time as an ISO-8601 `...Z` string (WARC-Date capture time).
@@ -9677,6 +9720,46 @@ def _normalize_tombstones(cp) -> dict:
     return out
 
 
+def _tombstone_entry_ts(cp, section, key):
+    """Timestamp of the entry a tombstone is about to clear."""
+    if not isinstance(cp, dict):
+        return ""
+    if section == "pending":
+        rec = (cp.get("pending_revisions") or {}).get(str(key))
+        return _ts_or_empty(rec.get("captured_at")) \
+            if isinstance(rec, dict) else ""
+    if section == "failures":
+        pid, separator, fmt = str(key).partition("|")
+        if not separator:
+            return ""
+        rec = (cp.get("post_failures") or {}).get(pid)
+        formats = rec.get("formats") if isinstance(rec, dict) else None
+        entry = formats.get(fmt) if isinstance(formats, dict) else None
+        return _ts_or_empty(entry.get("last_try")) \
+            if isinstance(entry, dict) else ""
+    if section == "failed":
+        for entry in cp.get("failed") or []:
+            entry_key = _entry_url_key(entry) \
+                if "_entry_url_key" in globals() else None
+            if entry_key and entry_key[1] == str(key):
+                if isinstance(entry, dict):
+                    return _ts_or_empty(entry.get("last_try")) \
+                        or _ts_or_empty(entry.get("ts"))
+                return ""
+    return ""
+
+
+def _next_second_iso(value):
+    try:
+        parsed = datetime.datetime.strptime(
+            str(value), "%Y-%m-%dT%H:%M:%SZ").replace(
+                tzinfo=datetime.timezone.utc)
+    except (TypeError, ValueError):
+        return _utc_now_iso()
+    return (parsed + datetime.timedelta(seconds=1)).strftime(
+        "%Y-%m-%dT%H:%M:%SZ")
+
+
 def _record_tombstone(cp, section, key) -> None:  # persist clear at now
     if not isinstance(cp, dict) or section not in _TOMBSTONE_SECTIONS: return
     root = cp.setdefault("tombstones", {})
@@ -9685,7 +9768,15 @@ def _record_tombstone(cp, section, key) -> None:  # persist clear at now
     values = root.setdefault(section, {})
     if not isinstance(values, dict):
         values = root[section] = {}
-    values[str(key)] = _utc_now_iso()
+    now = _utc_now_iso()
+    entry_ts = _tombstone_entry_ts(cp, section, key)
+    if entry_ts and now <= entry_ts:
+        # A local clear recorded in the same second as the entry needs
+        # to be strictly newer to survive the merge. Manual/peer
+        # tombstones with equal timestamps still lose ties (the
+        # review13 #32 tie rule lives in _tombstone_drops).
+        now = _next_second_iso(entry_ts)
+    values[str(key)] = now
 
 
 def _discard_tombstone(cp, section, key) -> None:  # re-recorded; never creates key
@@ -9828,8 +9919,8 @@ def _cleanup_legacy_claim_files(base_dir) -> None:
         pass
 
 
-def acquire_post_claim(base_dir, identity, pid=None) -> str:
-    """Flock-claim identity: 'acquired' | 'busy'; OSError propagates."""
+def _acquire_post_claim_once(base_dir, identity, pid=None) -> str:
+    """One non-blocking flock attempt; OSError propagates."""
     _ensure_claim_registry_owner()
     path = _claim_path(base_dir, identity)
     if path in _OWN_CLAIMS:
@@ -9854,6 +9945,114 @@ def acquire_post_claim(base_dir, identity, pid=None) -> str:
         _claims_logger().debug(f"claim diagnostic write failed: {e}")
     _OWN_CLAIMS[path] = fh
     return "acquired"
+
+
+def _claim_poll_seconds(value=None) -> float:
+    """Clamp a claim poll interval to the required 2-5 second band."""
+    if value is None:
+        value = LJ_CLAIM_POLL_SECONDS
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        value = 3.0
+    return min(5.0, max(2.0, value))
+
+
+def _claim_owner_pid(base_dir, identity):
+    """PID recorded in a claim file, or None when unknown/dead."""
+    try:
+        raw = _claim_path(base_dir, identity).read_text(
+            encoding="utf-8").strip()
+        data = json.loads(raw) if raw else {}
+        pid = int(data.get("pid") or 0)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+    if pid <= 0:
+        return None
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return None
+    except PermissionError:
+        return pid
+    except OSError:
+        return None
+    return pid
+
+
+def acquire_post_claim(base_dir, identity, pid=None,
+                       wait_seconds=0, poll_seconds=None) -> str:
+    """Flock-claim identity: 'acquired' | 'busy'; OSError propagates.
+
+    ``wait_seconds`` defaults to 0 so existing callers keep the
+    immediate skip contract. A caller that opts in (the reclaim pass,
+    review13 #32) polls a neighbouring live owner until it releases or
+    the timeout expires; only then is 'busy' returned. Waiting never
+    records a failure by itself.
+    """
+    if wait_seconds is None:
+        wait_seconds = LJ_CLAIM_WAIT_SECONDS
+    try:
+        wait_seconds = max(0.0, float(wait_seconds))
+    except (TypeError, ValueError):
+        wait_seconds = 0.0
+    poll = _claim_poll_seconds(poll_seconds)
+    deadline = time.monotonic() + wait_seconds
+    while True:
+        result = _acquire_post_claim_once(base_dir, identity, pid)
+        if result != "busy":
+            return result
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return "busy"
+        # Only wait for a neighbouring *live* owner with a recorded
+        # PID. A mock/unknown owner (no diagnostic) keeps the immediate
+        # historical "busy" contract, and a dead PID is one honest
+        # failure after a single retry, never a full timeout.
+        owner = _claim_owner_pid(base_dir, identity)
+        if owner is None:
+            # Unknown/dead owner: honest immediate failure, never a
+            # full timeout and never a duplicate archive attempt.
+            return "busy"
+        _claims_logger().debug(
+            f"Waiting for post claim {identity} owned by {owner} "
+            f"({remaining:.0f}s left)")
+        time.sleep(min(poll, remaining))
+
+
+async def acquire_post_claim_async(base_dir, identity, pid=None,
+                                   wait_seconds=None,
+                                   poll_seconds=None) -> str:
+    """Async claim poll used by the reclaim pass.
+
+    Sleeps with ``asyncio.sleep`` so Playwright tasks stay responsive
+    while a neighbouring archive process finishes its post. The
+    synchronous attempt (and its fork-safe registry handling) is
+    delegated to :func:`acquire_post_claim`.
+    """
+    if wait_seconds is None:
+        wait_seconds = LJ_CLAIM_WAIT_SECONDS
+    try:
+        wait_seconds = max(0.0, float(wait_seconds))
+    except (TypeError, ValueError):
+        wait_seconds = 0.0
+    poll = _claim_poll_seconds(poll_seconds)
+    deadline = time.monotonic() + wait_seconds
+    while True:
+        result = acquire_post_claim(
+            base_dir, identity, pid, wait_seconds=0)
+        if result != "busy":
+            return result
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return "busy"
+        owner = _claim_owner_pid(base_dir, identity)
+        if owner is None:
+            return "busy"
+        _claims_logger().debug(
+            f"Waiting for post claim {identity} owned by {owner} "
+            f"({remaining:.0f}s left)")
+        await asyncio.sleep(min(poll, remaining))
 
 
 def _release_claim_path(path) -> None:
@@ -10212,7 +10411,47 @@ def _merge_artifacts_for_post(disk_per, memory_per):
 
 
 def _tombstone_drops(tomb_ts, entry_ts) -> bool:
-    return tomb_ts is not None and not entry_ts > tomb_ts  # missing ts = oldest
+    """True only when a tombstone is strictly newer than the entry.
+
+    A tie is deliberately kept: at second resolution a tombstone and a
+    neighbouring process's write can share the same timestamp, and the
+    review13 #32 requirement is that a tombstone never silently erases
+    that write. Missing timestamps are the oldest possible value, so a
+    tombstone still clears legacy entries without a timestamp.
+    """
+    if not isinstance(tomb_ts, str) or not tomb_ts:
+        return False
+    if not isinstance(entry_ts, str):
+        entry_ts = ""
+    return tomb_ts > entry_ts
+
+
+def _prune_tombstones(tombstones, max_per_section=None) -> dict:
+    """Bound each tombstone section to its newest N entries.
+
+    Keeps the checkpoint small without age-expiring a marker whose
+    stale peers might still be online. Ordering is deterministic
+    ``(timestamp, key)`` descending, so concurrent writers converge on
+    the same retained set. Unknown sections are preserved.
+    """
+    if not isinstance(tombstones, dict):
+        return tombstones
+    cap = LJ_TOMBSTONE_MAX_PER_SECTION if max_per_section is None \
+        else max(1, int(max_per_section))
+    pruned = {}
+    for section, values in tombstones.items():
+        if not isinstance(values, dict):
+            pruned[section] = values
+            continue
+        if len(values) <= cap:
+            pruned[section] = dict(values)
+            continue
+        ranked = sorted(
+            ((str(key), ts) for key, ts in values.items()),
+            key=lambda item: (str(item[1]), item[0]),
+            reverse=True)
+        pruned[section] = dict(sorted(ranked[:cap]))
+    return pruned
 
 
 def _filter_tombstoned_failed(entries, tomb_failed):
@@ -10305,7 +10544,8 @@ def merge_checkpoints(disk: dict, memory: dict) -> dict:
             _filter_tombstoned_pending(d["pending_revisions"], tomb["pending"]),
             _filter_tombstoned_pending(m["pending_revisions"], tomb["pending"]),
             lambda a, b: _later_record(a, b, "captured_at")),
-        "tombstones": tomb,  # persisted union, never pruned
+        # Persisted union, bounded by the deterministic newest-N rule.
+        "tombstones": _prune_tombstones(tomb),
     }
     for source in (disk_cp, memory_cp):
         for key, value in source.items():
@@ -10360,6 +10600,8 @@ def _save_checkpoint_locked(base_dir: Path, checkpoint: dict) -> None:
     """
     path = base_dir / CHECKPOINT_FILE
     merged = merge_checkpoints(_read_raw_checkpoint(path), checkpoint)
+    merged["tombstones"] = _prune_tombstones(
+        merged.get("tombstones") or {})
     # Private in-memory keys (starting with "_") never persist.
     to_save = {
         k: v for k, v in merged.items() if not k.startswith("_")
@@ -13947,14 +14189,15 @@ async def _attempt_local_pdf(browser, base_dir, checkpoint, post_info,
         fingerprint = (full_row or {}).get("fingerprint")
         identity = post_identity_key(post_info)
         if fmt == "pdfa" and _pdf_file_present(pdf_path):
-            converted = convert_pdf_to_pdfa(pdf_path, paths["pdfa_dir"])
+            converted = await convert_pdf_to_pdfa_async(
+                pdf_path, paths["pdfa_dir"])
             if converted is not None \
                     and _pdf_file_present(Path(converted)):
                 record_artifact(
                     checkpoint, identity, "pdfa",
                     _sha256_file(converted), fingerprint,
                     _utc_now_iso(),
-                    validation=validate_pdfa_level(converted))
+                    validation=await validate_pdfa_level_async(converted))
                 return True
             return False
 
@@ -13972,13 +14215,14 @@ async def _attempt_local_pdf(browser, base_dir, checkpoint, post_info,
                         fingerprint, _utc_now_iso())
         if fmt == "pdf":
             return True
-        converted = convert_pdf_to_pdfa(pdf_path, paths["pdfa_dir"])
+        converted = await convert_pdf_to_pdfa_async(
+            pdf_path, paths["pdfa_dir"])
         if converted is not None \
                 and _pdf_file_present(Path(converted)):
             record_artifact(
                 checkpoint, identity, "pdfa",
                 _sha256_file(converted), fingerprint, _utc_now_iso(),
-                validation=validate_pdfa_level(converted))
+                validation=await validate_pdfa_level_async(converted))
             return True
         return False
     finally:
@@ -15290,8 +15534,12 @@ async def run(args):
                 if not args.read_only:
                     claim_identity = post_identity_key(post_info)
                     try:
-                        claim = acquire_post_claim(
-                            base_dir, claim_identity)
+                        if is_reclaim:
+                            claim = await acquire_post_claim_async(
+                                base_dir, claim_identity)
+                        else:
+                            claim = acquire_post_claim(
+                                base_dir, claim_identity)
                     except OSError as e:
                         claim_url = str(post_info.get("url") or "")
                         logger.error(
