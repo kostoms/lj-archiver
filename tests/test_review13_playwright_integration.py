@@ -8,12 +8,15 @@ skipped only when Chromium cannot be launched in this environment.
 
 import asyncio
 import http.server
+import os
 import socketserver
 import threading
 import time
 import zipfile
 
 import pytest
+
+pytest.importorskip("playwright.async_api")
 
 import lj_archiver
 
@@ -22,21 +25,33 @@ FONT = b"wOF2-playwright-font"
 PAGE_URL = "http://127.0.0.1:{port}/page.html"
 
 
-def _skip_without_chromium():
+def _browser_probe():
+    from playwright.async_api import async_playwright
+
+    async def probe():
+        async with async_playwright() as pw:
+            browser = await pw.chromium.launch(headless=True)
+            await browser.close()
+
+    asyncio.run(probe())
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _require_chromium():
+    """Probe Chromium once per module, never during collection.
+
+    A missing browser skips this dedicated integration; an explicit
+    opt-in (LJ_REQUIRE_BROWSER=1) fails loudly instead so CI cannot
+    report a silent pass.
+    """
     try:
-        from playwright.async_api import async_playwright
-
-        async def probe():
-            async with async_playwright() as pw:
-                browser = await pw.chromium.launch(headless=True)
-                await browser.close()
-
-        asyncio.run(probe())
-    except Exception as e:  # pragma: no cover - environment dependent
-        pytest.skip(f"Chromium unavailable: {e}")
-
-
-_skip_without_chromium()
+        _browser_probe()
+    except Exception as exc:  # pragma: no cover - environment dependent
+        reason = f"Chromium unavailable: {exc}"
+        if os.getenv("LJ_REQUIRE_BROWSER", "").lower() in (
+                "1", "true", "yes"):
+            pytest.fail(reason)
+        pytest.skip(reason)
 
 
 class _Handler(http.server.BaseHTTPRequestHandler):
