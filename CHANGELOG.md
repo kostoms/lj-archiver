@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added (review14 R14-7 — SVG image resources)
+- SVG is recognised via its exact XML namespace root with a hardened `lxml` parser (DTD/entity/XInclude/network disabled), accepted as an image resource and sanitized at EPUB packaging with an allowlist (no script/event/foreignObject/SMIL/external refs; fragment paint and bounded raster data hrefs remain). Raw archive/Markdown SVG bytes are unchanged; CSS-only and post-image SVG paths share `_epub_book_image_member`; fail-closed unpackageable SVG uses the placeholder. Added `lxml>=5.0` directly, `MAX_SVG_BYTES=2 MiB`, `MAX_SVG_NODES=20,000`, `MAX_SVG_DEPTH=64`, and security/limit/build tests.
+
 ### Fixed (review14 R14-6 — inert CSS at-rule hygiene)
 - `_safe_epub_css` normalises top-level `@charset` (dropped after decoding) and `@namespace url(...)` (rewritten to the equivalent string form while preserving the optional prefix and selectors). Namespace URIs remain non-resource identifiers; ordinary CSS without these at-rules keeps the byte-identical fast path.
 

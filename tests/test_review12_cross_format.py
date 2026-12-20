@@ -1227,7 +1227,7 @@ def test_no_new_default_dependencies():
         "typing", "urllib", "email", "fcntl", "msvcrt",
     }
     default_deps = {"dotenv", "requests", "urllib3", "playwright", "bs4",
-                    "markdownify", "tqdm", "tinycss2"}
+                    "markdownify", "tqdm", "tinycss2", "lxml"}
     optional_deps = {"ebooklib"}
     allowed = system | default_deps | optional_deps
 

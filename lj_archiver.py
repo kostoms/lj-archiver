@@ -70,6 +70,7 @@ from urllib.parse import unquote, urljoin, urlparse, urlsplit, urlunsplit
 import requests
 import urllib3
 import tinycss2
+from lxml import etree
 from tinycss2.ast import (
     AtRule, Comment, Declaration, FunctionBlock, ParseError,
     QualifiedRule, StringToken, URLToken, WhitespaceToken,
@@ -1741,12 +1742,13 @@ def _image_ext(local_name: str, mime_type: str) -> str:
 _IMAGE_MIME_BY_EXT = {
     ".jpg": "image/jpeg", ".png": "image/png", ".gif": "image/gif",
     ".webp": "image/webp", ".bmp": "image/bmp",
+    ".svg": "image/svg+xml",
 }
 _IMAGE_EXTS_BY_MIME = {
     "image/jpeg": {".jpg"}, "image/jpg": {".jpg"},
     "image/png": {".png"}, "image/gif": {".gif"},
     "image/webp": {".webp"}, "image/bmp": {".bmp"},
-    "image/x-bmp": {".bmp"},
+    "image/x-bmp": {".bmp"}, "image/svg+xml": {".svg"},
 }
 
 
@@ -1773,10 +1775,10 @@ def _validate_image_content(data, declared_mime=None):
     """
     if not data:
         return (False, None, "empty image content")
-    if data.lstrip()[:1] == b"<":
-        return (False, None, "HTML payload, not an image")
     ext = _sniff_image_ext(data)
     if ext is None:
+        if data.lstrip()[:1] == b"<":
+            return (False, None, "HTML/XML payload, not a supported image")
         return (False, None, "unrecognized image signature")
     mime = _IMAGE_MIME_BY_EXT[ext]
     if declared_mime:
@@ -1788,6 +1790,285 @@ def _validate_image_content(data, declared_mime=None):
                         f"declared mime {declared} does not match "
                         f"sniffed {mime}")
     return (True, mime, "")
+
+
+MAX_SVG_BYTES = 2 * 1024 * 1024
+MAX_SVG_NODES = 20_000
+MAX_SVG_DEPTH = 64
+_SVG_NS = "http://www.w3.org/2000/svg"
+_XLINK_NS = "http://www.w3.org/1999/xlink"
+_SVG_ALLOWED_ELEMENTS = frozenset({
+    "svg", "g", "defs", "symbol", "use", "image", "rect", "circle",
+    "ellipse", "line", "polyline", "polygon", "path", "text", "tspan",
+    "textPath", "linearGradient", "radialGradient", "stop", "pattern",
+    "clipPath", "mask", "filter", "feBlend", "feColorMatrix",
+    "feComponentTransfer", "feComposite", "feConvolveMatrix",
+    "feDiffuseLighting", "feDisplacementMap", "feDistantLight",
+    "feDropShadow", "feFlood", "feFuncA", "feFuncB", "feFuncG",
+    "feFuncR", "feGaussianBlur", "feMerge", "feMergeNode",
+    "feMorphology", "feOffset", "fePointLight", "feSpecularLighting",
+    "feSpotLight", "feTile", "feTurbulence", "marker", "view",
+    "style", "title", "desc",
+})
+_SVG_ALLOWED_ATTRIBUTES = frozenset({
+    "id", "class", "role", "tabindex", "xml:space", "xmlns",
+    "xmlns:xlink", "width", "height", "x", "y", "x1", "x2", "y1",
+    "y2", "cx", "cy", "r", "rx", "ry", "d", "points", "transform",
+    "viewBox", "preserveAspectRatio", "fill", "fill-opacity",
+    "fill-rule", "stroke", "stroke-width", "stroke-linecap",
+    "stroke-linejoin", "stroke-dasharray", "stroke-dashoffset",
+    "stroke-opacity", "stroke-miterlimit", "opacity", "color",
+    "display", "visibility", "overflow", "clip", "clip-rule",
+    "clip-path", "mask", "filter", "marker-start", "marker-mid",
+    "marker-end", "stop-color", "stop-opacity", "offset",
+    "gradientUnits", "gradientTransform", "spreadMethod", "fx", "fy",
+    "fr", "patternUnits", "patternContentUnits", "patternTransform",
+    "clipPathUnits", "maskUnits", "maskContentUnits", "filterUnits",
+    "primitiveUnits", "markerWidth", "markerHeight", "refX", "refY",
+    "orient", "markerUnits", "href", "preserveAlpha", "in", "in2",
+    "result", "mode", "type", "values", "tableValues", "slope",
+    "intercept", "amplitude", "exponent", "operator", "k1", "k2",
+    "k3", "k4", "stdDeviation", "edgeMode", "dx", "dy", "radius",
+    "scale", "baseFrequency", "numOctaves", "seed", "stitchTiles",
+    "surfaceScale", "specularConstant", "specularExponent",
+    "diffuseConstant", "kernelMatrix", "kernelUnitLength", "order",
+    "divisor", "bias", "targetX", "targetY", "textLength",
+    "lengthAdjust", "rotate", "startOffset", "method", "spacing",
+    "side", "dominant-baseline", "text-anchor", "font-family",
+    "font-size", "font-style", "font-weight", "letter-spacing",
+    "word-spacing", "direction", "unicode-bidi", "writing-mode",
+    "shape-rendering", "text-rendering", "image-rendering",
+    "color-interpolation", "color-interpolation-filters",
+    "paint-order", "vector-effect", "mix-blend-mode", "isolation",
+    "pointer-events", "color-profile", "stroke-linejoin",
+})
+_SVG_PAINT_ATTRIBUTES = frozenset({
+    "fill", "stroke", "clip-path", "mask", "filter", "marker-start",
+    "marker-mid", "marker-end", "color-profile",
+})
+_SVG_DISALLOWED_ELEMENTS = frozenset({
+    "script", "foreignObject", "handler", "listener", "prefetch",
+    "animate", "animateMotion", "animateTransform", "set", "discard",
+})
+
+
+class _SvgLimitError(Exception):
+    pass
+
+
+def _svg_parser():
+    return etree.XMLParser(
+        resolve_entities=False, no_network=True, load_dtd=False,
+        huge_tree=False, recover=False)
+
+
+def _svg_local_name(name):
+    if not isinstance(name, str):
+        return ""
+    if "}" in name:
+        name = name.rsplit("}", 1)[-1]
+    if ":" in name:
+        name = name.rsplit(":", 1)[-1]
+    return name
+
+
+def _svg_has_doctype_or_entity(data):
+    lowered = bytes(data or b"").lower()
+    return b"<!doctype" in lowered or b"<!entity" in lowered
+
+
+def _svg_root_kind(data: bytes):
+    """Return '.svg' only for an exact SVG-namespace <svg> root."""
+    raw = bytes(data or b"")
+    if not raw or len(raw) > MAX_SVG_BYTES \
+            or _svg_has_doctype_or_entity(raw):
+        return None
+    if raw.lstrip()[:1] != b"<":
+        return None
+    try:
+        root = etree.fromstring(raw, _svg_parser())
+    except Exception:
+        return None
+    if not isinstance(root.tag, str):
+        return None
+    if root.tag != "{" + _SVG_NS + "}svg":
+        return None
+    return ".svg"
+
+
+def _epub_data_uri_raster_is_safe(value):
+    text = str(value or "").strip()
+    if not _is_data_uri(text) or not _epub_data_uri_is_safe(text):
+        return False
+    meta = text[5:].split(",", 1)[0].strip().lower()
+    mime = meta.split(";", 1)[0].strip()
+    return mime in {
+        "image/png", "image/jpeg", "image/jpg", "image/gif",
+        "image/webp",
+    }
+
+
+def _svg_safe_href(value):
+    text = str(value or "").strip()
+    if not text:
+        return False
+    if text.startswith("#") and len(text) > 1 \
+            and not any(ch.isspace() or ord(ch) < 0x20
+                        or ord(ch) == 0x7F for ch in text):
+        return True
+    return _epub_data_uri_raster_is_safe(text)
+
+
+def _svg_css_text(text, declarations_only=False):
+    """tinycss2 pass removing every non-fragment url() and @import."""
+    if declarations_only:
+        return _epub_sanitize_style_attribute(
+            str(text or ""), member_paths=frozenset(),
+            fragment_only=True)
+    return _safe_epub_css(
+        str(text or ""), member_paths=frozenset(),
+        allow_import=False, fragment_only=True)
+
+
+def _svg_paint_is_safe(value):
+    text = str(value or "").strip()
+    if not text:
+        return False
+    sanitized = _svg_css_text("x:" + text, declarations_only=True)
+    return bool(sanitized.strip())
+
+
+def sanitize_svg_bytes(data: bytes):
+    """Strict static SVG sanitizer for EPUB packaging.
+
+    Returns sanitized UTF-8 bytes, the original bytes when nothing
+    needed changing, or None for a non-SVG/unparseable/over-limit or
+    actively unsafe document that cannot be reduced safely.
+    """
+    raw = bytes(data or b"")
+    if not raw or len(raw) > MAX_SVG_BYTES \
+            or _svg_root_kind(raw) != ".svg":
+        return None
+    try:
+        root = etree.fromstring(raw, _svg_parser())
+    except Exception:
+        return None
+    changed = False
+    counter = [0]
+
+    def clean(node, depth):
+        nonlocal changed
+        if depth > MAX_SVG_DEPTH:
+            raise _SvgLimitError("svg depth limit")
+        counter[0] += 1
+        if counter[0] > MAX_SVG_NODES:
+            raise _SvgLimitError("svg node limit")
+        if not isinstance(node.tag, str):
+            return False
+        local = _svg_local_name(node.tag)
+        if local in _SVG_DISALLOWED_ELEMENTS \
+                or local not in _SVG_ALLOWED_ELEMENTS:
+            return False
+        if node.tag.startswith("{") \
+                and not node.tag.startswith("{" + _SVG_NS + "}"):
+            return False
+        if local == "style":
+            text = node.text or ""
+            safe = _svg_css_text(text, declarations_only=False)
+            if not safe.strip():
+                return False
+            if safe != text:
+                node.text = safe
+                changed = True
+            for child in list(node):
+                node.remove(child)
+                changed = True
+            return True
+        for attr in list(node.attrib):
+            attr_name = str(attr)
+            local_attr = _svg_local_name(attr_name)
+            value = node.get(attr)
+            lower_name = attr_name.lower()
+            if lower_name.startswith("on") or lower_name == "xml:base" \
+                    or local_attr.startswith("on"):
+                del node.attrib[attr]
+                changed = True
+                continue
+            if attr_name == "{" + _XLINK_NS + "}href":
+                if not _svg_safe_href(value):
+                    del node.attrib[attr]
+                    changed = True
+                continue
+            if local_attr == "href":
+                if not _svg_safe_href(value):
+                    del node.attrib[attr]
+                    changed = True
+                continue
+            if local_attr == "style":
+                safe = _svg_css_text(value, declarations_only=True)
+                if not safe.strip():
+                    del node.attrib[attr]
+                    changed = True
+                elif safe != value:
+                    node.set(attr, safe)
+                    changed = True
+                continue
+            if local_attr in _SVG_PAINT_ATTRIBUTES:
+                if not _svg_paint_is_safe(value):
+                    del node.attrib[attr]
+                    changed = True
+                continue
+            if local_attr.startswith("aria-"):
+                continue
+            if local_attr not in _SVG_ALLOWED_ATTRIBUTES:
+                del node.attrib[attr]
+                changed = True
+        for child in list(node):
+            if not clean(child, depth + 1):
+                node.remove(child)
+                changed = True
+        return True
+
+    try:
+        if not clean(root, 0):
+            return None
+    except _SvgLimitError:
+        return None
+    except Exception:
+        return None
+    if not changed and counter[0] == 1 and not list(root):
+        # Root-only safe SVG still returns its original bytes below.
+        pass
+    if not changed:
+        return raw
+    try:
+        return etree.tostring(
+            root, encoding="utf-8", xml_declaration=False)
+    except Exception:
+        return None
+
+
+def _epub_book_image_member(sha, relative_path, data, mime):
+    """Normalize one image to (images/<sha>.<ext>, book_bytes, mime).
+
+    SVG gets its strict sanitized variant under the same .svg member;
+    other images pass through unchanged. None means the image is not
+    packageable for EPUB.
+    """
+    name = Path(str(relative_path or "")).name
+    text = str(relative_path or "").strip()
+    if "/" in text and not text.startswith("images/"):
+        return None
+    if not name or not str(sha or "").strip():
+        return None
+    member = f"images/{name}"
+    declared = str(mime or "").split(";")[0].strip().lower()
+    if declared == "image/svg+xml" or name.lower().endswith(".svg"):
+        sanitized = sanitize_svg_bytes(data)
+        if sanitized is None:
+            return None
+        return member, sanitized, "image/svg+xml"
+    return member, bytes(data or b""), declared or mime
 
 
 def _pick_srcset_candidate(srcset):
@@ -2034,6 +2315,9 @@ def _sniff_image_ext(data: bytes) -> str | None:
         return ".webp"
     if data[:2] == b"BM":
         return ".bmp"
+    if data.lstrip()[:1] == b"<":
+        if _svg_root_kind(data) == ".svg":
+            return ".svg"
     return None
 
 
@@ -6051,7 +6335,8 @@ def _css_declaration_findings(node, classify, safe_classes):
 
 
 def _css_policy_scan(source, *, mode, available_stems, member_paths,
-                     source_member, allow_local_members, allow_import):
+                     source_member, allow_local_members, allow_import,
+                     fragment_only=False):
     document = _css_parse(
         source, declarations_only=mode == "declarations")
     references = tuple(_css_collect_references(document))
@@ -6060,9 +6345,12 @@ def _css_policy_scan(source, *, mode, available_stems, member_paths,
         # No member context: a local-looking ``images/...`` reference
         # must not inherit the legacy "any stem" acceptance.
         stems = frozenset()
-    safe_classes = set(_CSS_POLICY_SAFE_REF_CLASSES)
-    if allow_local_members:
-        safe_classes.add("embedded")
+    if fragment_only:
+        safe_classes = {"absent", "internal"}
+    else:
+        safe_classes = set(_CSS_POLICY_SAFE_REF_CLASSES)
+        if allow_local_members:
+            safe_classes.add("embedded")
     findings = []
     declarations = []
 
@@ -6215,7 +6503,7 @@ def _css_policy_scan(source, *, mode, available_stems, member_paths,
 def _css_policy_analyze(css_text, *, mode="stylesheet",
                         available_stems=None, member_paths=None,
                         source_member=None, allow_local_members=False,
-                        allow_import=False):
+                        allow_import=False, fragment_only=False):
     """Single shared policy pass over tinycss2's parsed structure."""
     source = str(css_text or "")
     try:
@@ -6223,7 +6511,7 @@ def _css_policy_analyze(css_text, *, mode="stylesheet",
             source, mode=mode, available_stems=available_stems,
             member_paths=member_paths, source_member=source_member,
             allow_local_members=allow_local_members,
-            allow_import=allow_import)
+            allow_import=allow_import, fragment_only=fragment_only)
     except Exception:
         document = _CssDocument(source, (), 0, "malformed css")
         finding = _css_finding("malformed", "malformed css")
@@ -6486,7 +6774,7 @@ def _css_normalize_inert_at_rules(nodes):
 
 
 def _safe_epub_css(css_text, *, member_paths=None, source_member=None,
-                   allow_import=False) -> str:
+                   allow_import=False, fragment_only=False) -> str:
     """Sanitized stylesheet built from tinycss2's parsed structure.
 
     A stylesheet with no finding is returned byte-identically. Otherwise
@@ -6528,7 +6816,8 @@ def _safe_epub_css(css_text, *, member_paths=None, source_member=None,
     analysis = _css_policy_analyze(
         source, mode="stylesheet", member_paths=member_paths,
         source_member=source_member,
-        allow_local_members=allow_local, allow_import=import_ok)
+        allow_local_members=allow_local, allow_import=import_ok,
+        fragment_only=fragment_only)
     if not analysis.findings:
         return source
     unsafe_ids = {id(finding.node) for finding in analysis.findings
@@ -6586,7 +6875,8 @@ def _epub_css_declaration_is_safe(declaration, available_stems=None,
 
 
 def _epub_sanitize_style_attribute(value, available_stems=None,
-                                   member_paths=None, source_member=None):
+                                   member_paths=None, source_member=None,
+                                   fragment_only=False):
     """Style attribute text with every unsafe declaration removed.
 
     tinycss2 parses the declaration list; unsafe declarations are
@@ -6609,7 +6899,7 @@ def _epub_sanitize_style_attribute(value, available_stems=None,
     analysis = _css_policy_analyze(
         source, mode="declarations", available_stems=available_stems,
         member_paths=member_paths, source_member=source_member,
-        allow_local_members=True)
+        allow_local_members=True, fragment_only=fragment_only)
     unsafe_ids = {id(finding.node) for finding in analysis.findings
                   if finding.node is not None}
     kept = []
@@ -6775,7 +7065,7 @@ def _epub_package_stylesheet(css_text, *, base_url, url_members,
 _EPUB_FONT_MEMBER_EXTS = ("woff2", "woff", "otf", "ttf")
 # #26: CSS-only images join the book only with a signature-backed
 # extension; the packager never names an opaque binary.
-_EPUB_IMAGE_MEMBER_EXTS = ("jpg", "png", "gif", "webp", "bmp")
+_EPUB_IMAGE_MEMBER_EXTS = ("jpg", "png", "gif", "webp", "bmp", "svg")
 
 
 def _epub_resource_member_name(resource_sha256, relative_path,
@@ -6922,9 +7212,25 @@ def _epub_resource_catalog(store, posts) -> dict:
                         "mime_type": declared, "data": None,
                         "packageable": False, "reason": detail}
             else:
-                info = {"role": role, "relative_path": member,
-                        "mime_type": detail, "data": data,
-                        "packageable": True, "reason": ""}
+                if role == _RESOURCE_ROLE_IMAGE:
+                    book = _epub_book_image_member(
+                        sha, member, data, detail)
+                    if book is None:
+                        info = {"role": role, "relative_path": member,
+                                "mime_type": detail, "data": None,
+                                "packageable": False,
+                                "reason": "image is not packageable "
+                                          "for EPUB"}
+                    else:
+                        member, data, detail = book
+                        info = {"role": role,
+                                "relative_path": member,
+                                "mime_type": detail, "data": data,
+                                "packageable": True, "reason": ""}
+                else:
+                    info = {"role": role, "relative_path": member,
+                            "mime_type": detail, "data": data,
+                            "packageable": True, "reason": ""}
         cache[(role, sha, rel)] = info
         return info
 
@@ -6937,7 +7243,19 @@ def _epub_resource_catalog(store, posts) -> dict:
             rel = img.get("relative_path")
             if not rel:
                 continue
-            member = f"images/{Path(str(rel)).name}"
+            raw_name = Path(str(rel)).name
+            member = f"images/{raw_name}"
+            if raw_name.lower().endswith(".svg"):
+                try:
+                    raw = (store.media_dir / raw_name).read_bytes()
+                except OSError:
+                    raw = b""
+                book = _epub_book_image_member(
+                    img.get("image_sha256") or "", rel, raw,
+                    img.get("mime_type") or "image/svg+xml")
+                if book is None:
+                    continue
+                member = book[0]
             catalog["member_paths"].add("EPUB/" + member)
             remember(img.get("source_url"), member)
         rows = []
@@ -9165,17 +9483,29 @@ def build_year_epub(base_dir, username, year, expected_post_ids) -> dict:
                                     and img.get("relative_path")):
                                 stored = Path(img["relative_path"]).name
                                 stem = stored.rsplit(".", 1)[0]
-                                available_by_stem[stem] = stored
-                                book_name = f"images/{stored}"
+                                raw = (
+                                    store.media_dir / stored).read_bytes()
+                                image_sha = img.get("image_sha256") \
+                                    or stem
+                                image_book = _epub_book_image_member(
+                                    image_sha, img["relative_path"], raw,
+                                    img.get("mime_type") or "")
+                                if image_book is None:
+                                    unavailable += 1
+                                    if img.get("source_url"):
+                                        failed_refs.append(
+                                            img["source_url"])
+                                    continue
+                                book_name, book_bytes, book_mime = \
+                                    image_book
+                                available_by_stem[stem] = Path(
+                                    book_name).name
                                 if book_name not in added_images \
                                         and book_name not in added_resources:
                                     item = epub.EpubImage()
                                     item.file_name = book_name
-                                    if img.get("mime_type"):
-                                        item.media_type = img["mime_type"]
-                                    item.content = (
-                                        store.media_dir / stored
-                                    ).read_bytes()
+                                    item.media_type = book_mime
+                                    item.content = book_bytes
                                     book.add_item(item)
                                 added_images.add(book_name)
                             else:

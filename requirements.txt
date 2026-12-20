@@ -7,3 +7,4 @@ tqdm>=4.66.0
 ebooklib>=0.18
 python-dotenv>=1.0.0
 tinycss2==1.4.0
+lxml>=5.0
