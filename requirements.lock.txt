@@ -57,7 +57,9 @@ typing-extensions==4.16.0
     # via
     #   beautifulsoup4
     #   pyee
-webencodings==0.6.1
+webencodings==0.5.1 ; python_full_version < '3.10'
+    # via tinycss2
+webencodings==0.6.1 ; python_full_version >= '3.10'
     # via tinycss2
 urllib3==2.6.3 ; python_full_version < '3.10'
     # via
