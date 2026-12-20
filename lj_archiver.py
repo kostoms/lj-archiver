@@ -6448,6 +6448,43 @@ def _css_filter_tree(nodes, unsafe_ids, *, allow_import,
     return out
 
 
+def _css_normalize_inert_at_rules(nodes):
+    """Drop @charset and stringify @namespace url(...) preludes.
+
+    Works on top-level tinycss2 nodes; returns ``(nodes, changed)``.
+    String-form ``@namespace "uri";`` is left untouched. Namespace URIs
+    remain identifiers, not discovered resources.
+    """
+    out = []
+    changed = False
+    for node in nodes or ():
+        if isinstance(node, AtRule) \
+                and node.lower_at_keyword == "charset":
+            changed = True
+            continue
+        if isinstance(node, AtRule) \
+                and node.lower_at_keyword == "namespace":
+            prelude = list(node.prelude or ())
+            for index, token in enumerate(prelude):
+                value = None
+                if isinstance(token, URLToken):
+                    value = token.value
+                elif isinstance(token, FunctionBlock) \
+                        and token.lower_name == "url":
+                    value, _inner, _quote = _css_function_url_value(token)
+                if value is None:
+                    continue
+                representation = (
+                    '"' + serialize_string_value(str(value)) + '"')
+                prelude[index] = StringToken(
+                    0, 0, str(value), representation)
+                node.prelude = prelude
+                changed = True
+                break
+        out.append(node)
+    return tuple(out), changed
+
+
 def _safe_epub_css(css_text, *, member_paths=None, source_member=None,
                    allow_import=False) -> str:
     """Sanitized stylesheet built from tinycss2's parsed structure.
@@ -6473,9 +6510,21 @@ def _safe_epub_css(css_text, *, member_paths=None, source_member=None,
         source = _css_safe_prefix(source, document.malformed_at)
         if not source:
             return ""
+        document = _css_parse(source)
     if not any(isinstance(node, (AtRule, QualifiedRule, Declaration))
                for node in document.children):
         return ""
+    normalized, normalized_changed = _css_normalize_inert_at_rules(
+        document.children)
+    if normalized_changed:
+        source = _css_serialize(
+            [node for node in normalized
+             if not isinstance(node, ParseError)])
+        if not any(
+                isinstance(node, (AtRule, QualifiedRule, Declaration))
+                for node in normalized):
+            return ""
+        document = _css_parse(source)
     analysis = _css_policy_analyze(
         source, mode="stylesheet", member_paths=member_paths,
         source_member=source_member,

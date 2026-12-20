@@ -76,7 +76,9 @@ def test_namespace_uri_is_not_a_resource_reference():
            '.a{color:red}')
     assert lj_archiver._css_discover_references(css) == []
     assert lj_archiver._css_policy_problem(css) is None
-    assert lj_archiver._safe_epub_css(css) == css
+    out = lj_archiver._safe_epub_css(css)
+    assert "url(" not in out
+    assert '@namespace "http://www.w3.org/1999/xhtml";' in out
 
 
 def test_malformed_css_never_returns_original_unprocessed_bytes():

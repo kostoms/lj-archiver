@@ -371,7 +371,9 @@ def test_css_corpus_preserves_valid_modern_css():
         '  & > .inner { color: blue }\n'
         '}\n')
     assert lj_archiver._css_policy_problem(css) is None
-    assert lj_archiver._safe_epub_css(css) == css
+    safe = lj_archiver._safe_epub_css(css)
+    assert "@charset" not in safe
+    assert "@layer base" in safe and "color: red" in safe
     members = {"EPUB/styles/a.css"}
     assert lj_archiver._epub_css_reference_problem(
         "EPUB/styles/a.css", css, members, "EPUB/styles/a.css") is None

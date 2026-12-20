@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed (review14 R14-6 — inert CSS at-rule hygiene)
+- `_safe_epub_css` normalises top-level `@charset` (dropped after decoding) and `@namespace url(...)` (rewritten to the equivalent string form while preserving the optional prefix and selectors). Namespace URIs remain non-resource identifiers; ordinary CSS without these at-rules keeps the byte-identical fast path.
+
 ### Added (review14 R14-5 — Linux-only Forgejo Actions CI)
 - Added `.forgejo/workflows/ci.yml` for Forgejo `docker` runners: Python 3.9/3.12 lock install + `pip check`, no-browser `--collect-only`, full offline suite, a separate Chromium job with `LJ_REQUIRE_BROWSER=1` for the real localhost Playwright test, and a static checks job. No artifact upload; Windows/macOS are explicitly out of scope.
 

@@ -104,8 +104,8 @@ def test_safe_epub_css_removes_dangerous_css_and_imports():
     assert "expression(" not in out and "javascript:" not in out
     assert "@import" not in out
     assert "https://c/" not in out and "//c/" not in out
-    # @charset does not reference anything, so it stays.
-    assert '@charset "utf-8";' in out
+    # @charset is inert encoding metadata and is dropped from packaged CSS.
+    assert "@charset" not in out
 
 
 def test_safe_epub_css_removes_nested_and_font_face_external_sources():

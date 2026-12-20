@@ -299,7 +299,6 @@ def test_policy_preserves_safe_modern_css_and_at_rules():
 
 def test_safe_epub_css_preserves_valid_css_verbatim():
     css = (
-        '@charset "utf-8";\n'
         '/* keep this comment */\n'
         '@media screen { .a { color: red; margin: 0 auto } }\n'
         '@supports (display: grid) { .g { display: grid; '
