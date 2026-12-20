@@ -714,6 +714,7 @@ def test_run_skips_post_claimed_by_peer_then_processes_after_unlock(
         tmp_path, monkeypatch, [post1, post2], {url1: True, url2: True})
     identity1 = lj_archiver.post_identity_key(post1)
     claim1, peer_fh = _flock_claim(tmp_path, identity1)
+    monkeypatch.setattr(lj_archiver, "LJ_CLAIM_WAIT_SECONDS", 0)
     try:
         # M4: the reclaim pass retries the skipped post, finds it
         # still claimed, and counts it as failed -> exit 1.
