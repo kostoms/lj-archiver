@@ -13,6 +13,7 @@ These pin the findings of the read-only review of the uncommitted
 
 import hashlib
 import zipfile
+from pathlib import Path
 
 import lj_archiver
 
@@ -20,7 +21,7 @@ URL = "https://alice.livejournal.com/2024/01/01/1.html"
 CSS_URL = "https://alice.livejournal.com/css/main.css"
 IMG_URL = "https://alice.livejournal.com/img/bg.png"
 PNG = b"\x89PNG\r\n\x1a\n" + b"shared-review-fixture"
-BMP = b"BM" + b"review-bmp-fixture"
+BMP = (Path(__file__).parent / "fixtures" / "tiny_24bit.bmp").read_bytes()
 
 
 def _entry(html="<p>hi</p>"):
@@ -70,7 +71,8 @@ def test_css_image_sharing_a_post_image_member_is_packaged_once(tmp_path):
         report["path"], [pid])[0]
 
 
-def test_bmp_resource_image_declares_image_bmp_in_the_manifest(tmp_path):
+def test_bmp_resource_image_is_converted_to_png_in_the_manifest(
+        tmp_path):
     css = b".bg{background:url(https://alice.livejournal.com/img/bg.bmp)}"
     bmp_url = "https://alice.livejournal.com/img/bg.bmp"
     pid = _seed(tmp_path, [],
@@ -80,19 +82,28 @@ def test_bmp_resource_image_declares_image_bmp_in_the_manifest(tmp_path):
     assert report["status"] == "SUCCESS", report["error"]
     sha = hashlib.sha256(BMP).hexdigest()
     with zipfile.ZipFile(report["path"]) as zf:
+        names = zf.namelist()
         opf = zf.read("EPUB/content.opf").decode()
-    assert f'<item href="images/{sha}.bmp"' in opf
-    assert 'media-type="image/bmp"' in opf
+    assert f"EPUB/images/{sha}.png" in names
+    assert f"EPUB/images/{sha}.bmp" not in names
+    assert f'href="images/{sha}.png"' in opf
+    assert 'media-type="image/png"' in opf
+    raw = (tmp_path / "epub/2024/epub-data/images" / f"{sha}.bmp")
+    assert raw.read_bytes() == BMP
 
 
-def test_post_image_bmp_declares_image_bmp_in_the_manifest(tmp_path):
+def test_post_image_bmp_is_converted_to_png_in_the_manifest(tmp_path):
     bmp_url = "https://alice.livejournal.com/img/post.bmp"
     pid = _seed(tmp_path, [_img(1, url=bmp_url, data=BMP)], [])
     report = lj_archiver.build_year_epub(tmp_path, "alice", 2024, [pid])
     assert report["status"] == "SUCCESS", report["error"]
+    sha = hashlib.sha256(BMP).hexdigest()
     with zipfile.ZipFile(report["path"]) as zf:
+        names = zf.namelist()
         opf = zf.read("EPUB/content.opf").decode()
-    assert 'media-type="image/bmp"' in opf
+    assert f"EPUB/images/{sha}.png" in names
+    assert 'media-type="image/png"' in opf
+    assert 'media-type="image/bmp"' not in opf
 
 
 def test_downloaded_post_image_url_change_bumps_generation(tmp_path):

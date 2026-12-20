@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added (review14 R14-8 — AVIF recognition and EPUB-safe AVIF/BMP conversion)
+- Recognises AVIF from the bounded ISO-BMFF `ftyp` avif/avis brand, validates `image/avif`, and stores raw bytes unchanged for Markdown. EPUB packaging converts AVIF/BMP via mandatory `Pillow>=11.3.0` (`_epub_safe_raster`): alpha AVIF and BMP become PNG, non-alpha AVIF becomes JPEG, animated input uses frame 0 only, and the 40 MP pixel cap/decode failure returns None so the image is counted unavailable and the chapter falls back to the placeholder. Post and CSS-only image member mapping uses the converted `images/<sha>.png|jpg` member; no AVIF/BMP survives in EPUB 3.3 target books. Added committed AVIF/BMP fixtures, lock entries (Pillow 11.3.0 on 3.9, 12.3.0 on 3.10, 13.0.0 on 3.11+), and conversion/failure tests.
+
 ### Added (review14 R14-7 — SVG image resources)
 - SVG is recognised via its exact XML namespace root with a hardened `lxml` parser (DTD/entity/XInclude/network disabled), accepted as an image resource and sanitized at EPUB packaging with an allowlist (no script/event/foreignObject/SMIL/external refs; fragment paint and bounded raster data hrefs remain). Raw archive/Markdown SVG bytes are unchanged; CSS-only and post-image SVG paths share `_epub_book_image_member`; fail-closed unpackageable SVG uses the placeholder. Added `lxml>=5.0` directly, `MAX_SVG_BYTES=2 MiB`, `MAX_SVG_NODES=20,000`, `MAX_SVG_DEPTH=64`, and security/limit/build tests.
 

@@ -46,6 +46,7 @@ import hashlib
 import html
 from html import unescape as html_unescape
 import inspect
+import io
 import ipaddress
 import json
 import logging
@@ -71,6 +72,7 @@ import requests
 import urllib3
 import tinycss2
 from lxml import etree
+from PIL import Image
 from tinycss2.ast import (
     AtRule, Comment, Declaration, FunctionBlock, ParseError,
     QualifiedRule, StringToken, URLToken, WhitespaceToken,
@@ -1742,13 +1744,14 @@ def _image_ext(local_name: str, mime_type: str) -> str:
 _IMAGE_MIME_BY_EXT = {
     ".jpg": "image/jpeg", ".png": "image/png", ".gif": "image/gif",
     ".webp": "image/webp", ".bmp": "image/bmp",
-    ".svg": "image/svg+xml",
+    ".svg": "image/svg+xml", ".avif": "image/avif",
 }
 _IMAGE_EXTS_BY_MIME = {
     "image/jpeg": {".jpg"}, "image/jpg": {".jpg"},
     "image/png": {".png"}, "image/gif": {".gif"},
     "image/webp": {".webp"}, "image/bmp": {".bmp"},
     "image/x-bmp": {".bmp"}, "image/svg+xml": {".svg"},
+    "image/avif": {".avif"},
 }
 
 
@@ -2048,12 +2051,56 @@ def sanitize_svg_bytes(data: bytes):
         return None
 
 
+MAX_EPUB_IMAGE_PIXELS = 40_000_000
+
+
+def _epub_safe_raster(data, mime):
+    """Decode one AVIF/BMP image and re-encode for EPUB 3.3 readers.
+
+    Returns ``(bytes, mime, ext)`` (ext ``png`` or ``jpg``), or None
+    on decode failure/pixel-cap violation. Animated inputs use frame 0
+    only; BMP always becomes lossless PNG; AVIF keeps alpha via PNG and
+    otherwise becomes JPEG.
+    """
+    declared = str(mime or "").split(";")[0].strip().lower()
+    if declared not in ("image/avif", "image/bmp", "image/x-bmp"):
+        return None
+    try:
+        image = Image.open(io.BytesIO(bytes(data or b"")))
+        image.seek(0)
+        width, height = image.size
+        if width * height > MAX_EPUB_IMAGE_PIXELS:
+            return None
+        image.load()
+    except (Image.UnidentifiedImageError,
+            Image.DecompressionBombError, OSError, ValueError):
+        return None
+    try:
+        alpha = (
+            "A" in image.getbands()
+            or image.mode in ("RGBA", "LA")
+            or (image.mode == "P"
+                and "transparency" in image.info)
+        )
+        buf = io.BytesIO()
+        if declared != "image/avif" or alpha:
+            mode = "RGBA" if alpha else "RGB"
+            image.convert(mode).save(buf, "PNG", optimize=True)
+            return bytes(buf.getvalue()), "image/png", "png"
+        image.convert("RGB").save(
+            buf, "JPEG", quality=85, optimize=True)
+        return bytes(buf.getvalue()), "image/jpeg", "jpg"
+    except (OSError, ValueError):
+        return None
+
+
 def _epub_book_image_member(sha, relative_path, data, mime):
     """Normalize one image to (images/<sha>.<ext>, book_bytes, mime).
 
     SVG gets its strict sanitized variant under the same .svg member;
-    other images pass through unchanged. None means the image is not
-    packageable for EPUB.
+    AVIF/BMP are re-encoded to PNG/JPEG under images/<sha>.<ext>;
+    other images pass through unchanged. None means unavailable for
+    EPUB.
     """
     name = Path(str(relative_path or "")).name
     text = str(relative_path or "").strip()
@@ -2068,6 +2115,14 @@ def _epub_book_image_member(sha, relative_path, data, mime):
         if sanitized is None:
             return None
         return member, sanitized, "image/svg+xml"
+    if declared in ("image/avif", "image/bmp", "image/x-bmp") \
+            or name.lower().endswith((".avif", ".bmp")):
+        raster = _epub_safe_raster(data, declared or mime)
+        if raster is None:
+            return None
+        raster_bytes, raster_mime, ext = raster
+        stem = str(sha or "").strip().lower() or Path(name).stem
+        return f"images/{stem}.{ext}", raster_bytes, raster_mime
     return member, bytes(data or b""), declared or mime
 
 
@@ -2315,6 +2370,15 @@ def _sniff_image_ext(data: bytes) -> str | None:
         return ".webp"
     if data[:2] == b"BM":
         return ".bmp"
+    if data[4:8] == b"ftyp":
+        try:
+            box = int.from_bytes(data[:4], "big")
+        except Exception:
+            box = 0
+        end = min(len(data), box if box >= 12 else min(len(data), 64))
+        brands = data[8:end]
+        if b"avif" in brands or b"avis" in brands:
+            return ".avif"
     if data.lstrip()[:1] == b"<":
         if _svg_root_kind(data) == ".svg":
             return ".svg"
@@ -7065,7 +7129,7 @@ def _epub_package_stylesheet(css_text, *, base_url, url_members,
 _EPUB_FONT_MEMBER_EXTS = ("woff2", "woff", "otf", "ttf")
 # #26: CSS-only images join the book only with a signature-backed
 # extension; the packager never names an opaque binary.
-_EPUB_IMAGE_MEMBER_EXTS = ("jpg", "png", "gif", "webp", "bmp", "svg")
+_EPUB_IMAGE_MEMBER_EXTS = ("jpg", "png", "gif", "webp", "bmp", "svg", "avif")
 
 
 def _epub_resource_member_name(resource_sha256, relative_path,
@@ -7245,14 +7309,20 @@ def _epub_resource_catalog(store, posts) -> dict:
                 continue
             raw_name = Path(str(rel)).name
             member = f"images/{raw_name}"
-            if raw_name.lower().endswith(".svg"):
+            declared = str(
+                img.get("mime_type") or "").split(";")[0].strip().lower()
+            if raw_name.lower().endswith(
+                    (".svg", ".avif", ".bmp")) \
+                    or declared in (
+                        "image/svg+xml", "image/avif", "image/bmp",
+                        "image/x-bmp"):
                 try:
                     raw = (store.media_dir / raw_name).read_bytes()
                 except OSError:
                     raw = b""
                 book = _epub_book_image_member(
                     img.get("image_sha256") or "", rel, raw,
-                    img.get("mime_type") or "image/svg+xml")
+                    declared or img.get("mime_type") or "")
                 if book is None:
                     continue
                 member = book[0]

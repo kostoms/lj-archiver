@@ -29,6 +29,12 @@ lxml==6.2.1
     #   ebooklib
 markdownify==1.2.4
     # via -r requirements.txt
+pillow==11.3.0 ; python_full_version < '3.10'
+    # via -r requirements.txt
+pillow==12.3.0 ; python_full_version == '3.10.*'
+    # via -r requirements.txt
+pillow==13.0.0 ; python_full_version >= '3.11'
+    # via -r requirements.txt
 playwright==1.60.0 ; python_full_version < '3.10'
     # via -r requirements.txt
 playwright==1.66.0 ; python_full_version >= '3.10'
