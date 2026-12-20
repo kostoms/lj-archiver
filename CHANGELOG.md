@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed (review14 R14-1 — dependency-free PDF validation)
+- Removed the optional `pypdf` integration, its test manifest, conftest hider, fake-parser tests and current documentation. `validate_pdf_bytes` is now a dependency-free structural check: `%PDF-`, `%%EOF` in the final 1024 bytes, visible `/Type /Page`, positive `/Count`, or `/ObjStm`/`/XRef` evidence for compressed pages. The optional `LJ_PDF_CHECK=auto` path uses host `pdfinfo` or `qpdf --check`; tests force `none`. A committed real object-stream one-page fixture covers the compressed-page path; structural-only page-count limits are documented.
+
 ### Changed (review13 #29 — tinycss2 CSS foundation)
 - The in-repo CSS tokenizer/parser, span splicer, escape/serialization helpers and regex URL discovery are removed. `tinycss2==1.4.0` (Python >=3.8, so the Python 3.9 floor is unchanged) is the only production CSS syntax parser; `webencodings==0.6.1` is its declared runtime dependency. `requirements.txt` and `requirements.lock.txt` are updated.
 - CSS references are discovered and rewritten through tinycss2's component-value tree (URLToken, `url()` function blocks, quoted/unquoted/escaped values, `@font-face src`, nested at-rules and `@import`) and serialized by tinycss2. A stylesheet with no findings is returned byte-identically; unsafe declarations/rules are dropped from the parsed tree, malformed tails are truncated or dropped, and bounded base64 data URLs/internal fragments remain allowed. The final validator uses the same parser/policy and fails closed on malformed or uninspectable CSS.

@@ -46,7 +46,6 @@ import hashlib
 import html
 from html import unescape as html_unescape
 import inspect
-import io
 import ipaddress
 import json
 import logging
@@ -2225,40 +2224,82 @@ async def commit_artifact_async(path, write_fn, validator=None) -> str:
     return _commit_replace(path, tmp, validator)
 
 
+PDF_EOF_WINDOW = 1024
+_PDF_CHECK_TIMEOUT = 30
+
+
 def validate_pdf_bytes(data: bytes) -> bool:
-    """Structural PDF check: %PDF- header, %%EOF in the last 1024
-    bytes, and at least one page (/Type /Page or /Count >= 1). When
-    the optional pypdf package is importable, also deep-parse with
-    pypdf.PdfReader (valid iff >= 1 page and no exception); without
-    pypdf only the structural checks above apply."""
+    """Structural, dependency-free PDF validation.
+
+    Requires a ``%PDF-`` header, ``%%EOF`` in the final
+    :data:`PDF_EOF_WINDOW` bytes, and page evidence: a visible
+    ``/Type /Page``, a positive ``/Count``, or a `/ObjStm`/`/XRef`
+    stream (the page dictionary may be compressed there). No optional
+    Python parser is imported.
+    """
     if not data or not data.startswith(b"%PDF-"):
         return False
-    if b"%%EOF" not in data[-1024:]:
+    if b"%%EOF" not in data[-PDF_EOF_WINDOW:]:
         return False
     if re.search(rb"/Type\s*/Page[^s]", data):
-        structural = True
-    else:
-        match = re.search(rb"/Count\s+(\d+)", data)
-        structural = bool(match and int(match.group(1)) >= 1)
-    if not structural:
-        return False
-    try:
-        import pypdf
-    except ImportError:
         return True
+    if b"/ObjStm" in data or b"/XRef" in data:
+        return True
+    match = re.search(rb"/Count\s+(\d+)", data)
+    return bool(match and int(match.group(1)) >= 1)
+
+
+def _pdf_external_check(path):
+    """Optional ``pdfinfo``/``qpdf --check`` verdict.
+
+    Returns ``None`` when ``LJ_PDF_CHECK=none`` or neither external
+    tool is installed, otherwise the tool's boolean verdict. This is
+    optional host tooling, never a test dependency.
+    """
+    mode = str(os.getenv("LJ_PDF_CHECK", "auto")).strip().lower()
+    if mode == "none":
+        return None
+    pdfinfo = shutil.which("pdfinfo")
+    if pdfinfo:
+        try:
+            result = subprocess.run(
+                [pdfinfo, str(path)], capture_output=True, text=True,
+                timeout=_PDF_CHECK_TIMEOUT)
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        if getattr(result, "returncode", 1) != 0:
+            return False
+        match = re.search(
+            r"^Pages:\s*(\d+)", getattr(result, "stdout", "") or "",
+            re.MULTILINE)
+        return bool(match and int(match.group(1)) >= 1)
+    qpdf = shutil.which("qpdf")
+    if qpdf:
+        try:
+            result = subprocess.run(
+                [qpdf, "--check", str(path)], capture_output=True,
+                text=True, timeout=_PDF_CHECK_TIMEOUT)
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return getattr(result, "returncode", 1) == 0
+    return None
+
+
+def validate_pdf_file(path) -> bool:
+    """Structural file validation plus the optional external check."""
     try:
-        reader = pypdf.PdfReader(io.BytesIO(data), strict=False)
-        return len(reader.pages) >= 1
-    except Exception:
+        data = Path(path).read_bytes()
+    except OSError:
         return False
+    if not validate_pdf_bytes(data):
+        return False
+    external = _pdf_external_check(path)
+    return True if external is None else external
 
 
 def _pdf_bytes_present(path) -> bool:
-    """True when the file at path passes validate_pdf_bytes."""
-    try:
-        return validate_pdf_bytes(Path(path).read_bytes())
-    except OSError:
-        return False
+    """True when the file at path passes validate_pdf_file."""
+    return validate_pdf_file(path)
 
 
 _UNSET_SENTINEL = object()

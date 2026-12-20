@@ -1,12 +1,10 @@
 """G5 (review7 P2-5 partial ruling + §9.3): PDF/A validated vs
-unverified split in the manifest/statistics, and optional pypdf
-deep validation in validate_pdf_bytes.
+unverified split in the manifest/statistics, plus structural PDF
+validation.
 """
 import argparse
 import asyncio
 import subprocess
-import sys
-import types
 from pathlib import Path
 
 import pytest
@@ -16,11 +14,6 @@ from test_archive_post import FakeContext, POST_INFO, _embed_stub, run_archive
 from test_run import _make_args, _post, _setup_with_posts
 
 VALID_PDF = b"%PDF-1.4\n<</Type /Page>>\n%%EOF"
-
-
-def _no_pypdf(monkeypatch):
-    # sys.modules['pypdf'] = None makes `import pypdf` raise ImportError.
-    monkeypatch.setitem(sys.modules, "pypdf", None)
 
 
 def _patch_tools(monkeypatch, vera=False):
@@ -77,7 +70,6 @@ def _pdfa_stats(created=1, reused=0, total=1):
 
 def test_validate_pdfa_level_unverified_without_verapdf(
         tmp_path, monkeypatch):
-    _no_pypdf(monkeypatch)
     _patch_tools(monkeypatch, vera=False)
     path = tmp_path / "a.pdf"
     path.write_bytes(VALID_PDF)
@@ -87,7 +79,6 @@ def test_validate_pdfa_level_unverified_without_verapdf(
 
 def test_validate_pdfa_level_validated_with_verapdf_pass(
         tmp_path, monkeypatch):
-    _no_pypdf(monkeypatch)
     _patch_tools(monkeypatch, vera=True)
     monkeypatch.setattr(lj_archiver.subprocess, "run",
                         _fake_run(vera_code=0))
@@ -99,7 +90,6 @@ def test_validate_pdfa_level_validated_with_verapdf_pass(
 
 def test_validate_pdfa_level_none_on_verapdf_fail_and_junk(
         tmp_path, monkeypatch):
-    _no_pypdf(monkeypatch)
     _patch_tools(monkeypatch, vera=True)
     monkeypatch.setattr(lj_archiver.subprocess, "run",
                         _fake_run(vera_code=1))
@@ -128,7 +118,6 @@ def test_record_artifact_validation_kwarg_only_when_given():
 
 def test_archive_post_pdfa_unverified_manifest_and_summary_split(
         tmp_path, monkeypatch):
-    _no_pypdf(monkeypatch)
     monkeypatch.setattr(lj_archiver, "embed_images_and_save", _embed_stub)
     _patch_tools(monkeypatch, vera=False)
     monkeypatch.setattr(lj_archiver.subprocess, "run", _fake_run())
@@ -154,7 +143,6 @@ def test_archive_post_pdfa_unverified_manifest_and_summary_split(
 
 def test_archive_post_pdfa_validated_manifest_keeps_summary_line(
         tmp_path, monkeypatch):
-    _no_pypdf(monkeypatch)
     monkeypatch.setattr(lj_archiver, "embed_images_and_save", _embed_stub)
     _patch_tools(monkeypatch, vera=True)
     monkeypatch.setattr(lj_archiver.subprocess, "run",
@@ -179,7 +167,6 @@ def test_archive_post_pdfa_validated_manifest_keeps_summary_line(
 
 def test_archive_post_pdfa_invalid_output_no_manifest_entry(
         tmp_path, monkeypatch):
-    _no_pypdf(monkeypatch)
     monkeypatch.setattr(lj_archiver, "embed_images_and_save", _embed_stub)
     _patch_tools(monkeypatch, vera=False)
     monkeypatch.setattr(lj_archiver.subprocess, "run",
@@ -196,7 +183,6 @@ def test_archive_post_pdfa_invalid_output_no_manifest_entry(
 
 
 def test_attempt_local_pdfa_records_validation(tmp_path, monkeypatch):
-    _no_pypdf(monkeypatch)
     _patch_tools(monkeypatch, vera=False)
     monkeypatch.setattr(lj_archiver.subprocess, "run", _fake_run())
     cp = lj_archiver._empty_checkpoint()
@@ -236,7 +222,6 @@ def _fake_local_browser():
 def test_attempt_local_generated_pdfa_records_validation(
         tmp_path, monkeypatch):
     # fmt='pdfa' without an existing PDF: generate, then convert.
-    _no_pypdf(monkeypatch)
     _patch_tools(monkeypatch, vera=True)
     monkeypatch.setattr(lj_archiver.subprocess, "run",
                         _fake_run(vera_code=0))
@@ -325,55 +310,3 @@ def test_run_summary_splits_pdfa_and_unverified_exit_ok(
     text = "\n".join(infos)
     assert "0 validated" in text
     assert "1 unverified" in text
-
-
-# ---------------------------------------------------------------- pypdf
-
-def _fake_pypdf(monkeypatch, pages=1, raises=False, captured=None):
-    module = types.ModuleType("pypdf")
-
-    class FakeReader:
-        def __init__(self, stream, strict=False):
-            if captured is not None:
-                captured["stream"] = stream
-                captured["strict"] = strict
-                try:
-                    captured["data"] = stream.read()
-                except Exception:
-                    captured["data"] = None
-            if raises:
-                raise ValueError("not a pdf")
-            self.pages = [object()] * pages
-
-    module.PdfReader = FakeReader
-    monkeypatch.setitem(sys.modules, "pypdf", module)
-    return module
-
-
-def test_validate_pdf_bytes_with_pypdf_valid(monkeypatch):
-    captured = {}
-    _fake_pypdf(monkeypatch, pages=2, captured=captured)
-    assert lj_archiver.validate_pdf_bytes(VALID_PDF) is True
-    assert captured["strict"] is False
-    assert captured["data"] == VALID_PDF
-
-
-def test_validate_pdf_bytes_with_pypdf_raising_is_false(monkeypatch):
-    _fake_pypdf(monkeypatch, raises=True)
-    # Structural checks pass, but the pypdf parse fails -> invalid.
-    assert lj_archiver.validate_pdf_bytes(VALID_PDF) is False
-
-
-def test_validate_pdf_bytes_with_pypdf_zero_pages_is_false(monkeypatch):
-    _fake_pypdf(monkeypatch, pages=0)
-    assert lj_archiver.validate_pdf_bytes(VALID_PDF) is False
-
-
-def test_validate_pdf_bytes_without_pypdf_structural_only(monkeypatch):
-    _no_pypdf(monkeypatch)
-    with pytest.raises(ImportError):
-        import pypdf  # noqa: F401  (None in sys.modules -> ImportError)
-    assert lj_archiver.validate_pdf_bytes(VALID_PDF) is True
-    assert lj_archiver.validate_pdf_bytes(b"junk") is False
-    assert lj_archiver.validate_pdf_bytes(
-        b"%PDF-1.4\nno pages here\n%%EOF") is False

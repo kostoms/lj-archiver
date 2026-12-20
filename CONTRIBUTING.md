@@ -74,11 +74,9 @@ venv/bin/python -m pytest -q
 venv/bin/python -m pyflakes lj_archiver.py
 ```
 
-Optional real-parser PDF tests are opt-in: install `requirements-test-pdf.txt`
-(pinned `pypdf==6.21.4`, Python >= 3.9) into a separate environment and run
-pytest with that interpreter to exercise `tests/test_review12_pdf_real.py`
-against the real `pypdf`; in the default suite those tests skip with a reason
-because `pypdf` is deliberately hidden.
+PDF validation is dependency-free and structural. The suite sets
+`LJ_PDF_CHECK=none`, so tests never require `pdfinfo` or `qpdf`; a committed
+real object-stream one-page fixture covers compressed page dictionaries.
 
 ## Coding Standards
 

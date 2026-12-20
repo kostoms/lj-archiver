@@ -3,9 +3,7 @@ WARC and cross-format consistency.
 
 Everything here is offline and deterministic: no network, no Chromium,
 no LiveJournal. A controlled fake Playwright page feeds the production
-paths, the optional ``pypdf`` deep parse stays hidden (conftest) so
-PDF validation is structural-only unless a test un-hides it itself, and
-external tools (Ghostscript, veraPDF) are faked through
+paths, PDF validation is dependency-free and structural, and external tools (Ghostscript, veraPDF) are faked through
 ``shutil.which``/``subprocess.run`` so the tests never depend on what
 happens to be installed on the machine.
 
@@ -36,7 +34,6 @@ Gaps this file adds (all already-passing behaviour, not new logic):
 import asyncio
 import base64
 import hashlib
-import importlib
 import json
 import subprocess
 import uuid
@@ -49,9 +46,8 @@ import lj_archiver
 
 FIXTURE_DIR = Path(__file__).resolve().parent / "fixtures"
 # A genuine one-page PDF 1.4 document (catalog, page tree, content
-# stream, font, xref, trailer) — the same real bytes the optional
-# real-pypdf integration environment validates. Used as the "browser"
-# output so the commit/validate path sees real PDF bytes.
+# stream, font, xref, trailer). Used as the "browser" output so the
+# commit/validate path sees real PDF bytes.
 REAL_PDF_BYTES = (FIXTURE_DIR / "minimal_one_page.pdf").read_bytes()
 # Structurally broken but header-valid: rejected by validate_pdf_bytes.
 NOT_A_PDF = b"%PDF-1.4\ntruncated before the trailer\n"
@@ -1232,7 +1228,7 @@ def test_no_new_default_dependencies():
     }
     default_deps = {"dotenv", "requests", "urllib3", "playwright", "bs4",
                     "markdownify", "tqdm", "tinycss2"}
-    optional_deps = {"ebooklib", "pypdf"}
+    optional_deps = {"ebooklib"}
     allowed = system | default_deps | optional_deps
 
     top_level = set()
@@ -1257,16 +1253,6 @@ def test_no_new_default_dependencies():
         "{}".format(sorted(unexpected)))
 
 
-def test_optional_pypdf_is_not_required_in_the_default_suite(monkeypatch):
-    # The conftest hides pypdf (sys.modules entry set to None);
-    # production validation must stay structural-only and deterministic
-    # with or without it.
-    with pytest.raises(ImportError):
-        importlib.import_module("pypdf")
-    assert lj_archiver.validate_pdf_bytes(REAL_PDF_BYTES) is True
-    assert lj_archiver.validate_pdf_bytes(NOT_A_PDF) is False
-
-
 def test_fixture_pdf_is_a_real_multi_object_document():
     # Guard the fixture used as "browser output" in this module.
     data = REAL_PDF_BYTES
@@ -1278,13 +1264,10 @@ def test_fixture_pdf_is_a_real_multi_object_document():
 
 
 def test_fixture_is_the_shared_minimal_pdf():
-    """Same fixture bytes as the optional real-pypdf environment.
+    """The shared real minimal one-page fixture.
 
-    ``tests/test_review12_pdf_real.py`` runs the real parser against
-    ``tests/fixtures/minimal_one_page.pdf`` in its own optional
-    environment; this module reuses those exact bytes as the fake
-    browser's output. No import is attempted here (the default offline
-    suite hides ``pypdf``), only the structural verdict is asserted.
+    This module reuses those exact bytes as the fake browser's output;
+    validation is dependency-free and structural only.
     """
     assert REAL_PDF_BYTES == (
         FIXTURE_DIR / "minimal_one_page.pdf").read_bytes()
