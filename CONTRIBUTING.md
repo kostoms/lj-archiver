@@ -78,6 +78,23 @@ PDF validation is dependency-free and structural. The suite sets
 `LJ_PDF_CHECK=none`, so tests never require `pdfinfo` or `qpdf`; a committed
 real object-stream one-page fixture covers compressed page dictionaries.
 
+### Continuous integration (Forgejo Actions, Linux only)
+
+`.forgejo/workflows/ci.yml` runs on Forgejo's Linux `docker` runner:
+Python 3.9 and 3.12 install the universal lock, collect tests with
+`PLAYWRIGHT_BROWSERS_PATH=/nonexistent`, check the lock with `pip check`
+and run the full offline suite; a separate job installs Chromium and runs
+the real localhost Playwright integration with `LJ_REQUIRE_BROWSER=1`;
+a static job runs `pyflakes`, `py_compile`, `--help` and
+`git diff --check`. CI installs dependencies over the network, while the
+tests themselves remain offline. Windows and macOS are out of scope for
+this CI (no runners are available) and are not claimed as covered.
+Local equivalents are the commands above plus:
+```bash
+PLAYWRIGHT_BROWSERS_PATH=/nonexistent venv/bin/python -m pytest -q --collect-only
+venv/bin/python -m pytest -q tests/test_review13_playwright_integration.py
+```
+
 ## Coding Standards
 
 ### Python Style

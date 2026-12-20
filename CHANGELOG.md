@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added (review14 R14-5 — Linux-only Forgejo Actions CI)
+- Added `.forgejo/workflows/ci.yml` for Forgejo `docker` runners: Python 3.9/3.12 lock install + `pip check`, no-browser `--collect-only`, full offline suite, a separate Chromium job with `LJ_REQUIRE_BROWSER=1` for the real localhost Playwright test, and a static checks job. No artifact upload; Windows/macOS are explicitly out of scope.
+
 ### Fixed (review14 R14-4 — claim wait on any held lock)
 - `acquire_post_claim` and `acquire_post_claim_async` now poll while the kernel `flock` is held by any process, using the recorded PID only as diagnostic text. Empty, missing or dead-PID diagnostics no longer shortcut a bounded wait; `wait_seconds=0` keeps the immediate `busy` contract and waiting never records a checkpoint failure.
 

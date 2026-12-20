@@ -627,6 +627,8 @@ PDF tests are deterministic and host-independent: `tests/conftest.py` sets `LJ_P
 
 Cross-format behavior (PDF, PDF/A, Markdown, WARC and their mutual consistency) is pinned by `tests/test_review12_cross_format.py`, which uses a controlled fake Playwright page and faked Ghostscript/veraPDF invocations so it never depends on installed tools, the network or the machine clock. It is a regression suite for existing behavior, not a compliance guarantee: PDF/A output is `validated` only where veraPDF is on PATH, and WARC files are a WARC 1.0 HTML snapshot rather than a replayable network capture.
 
+Forgejo Actions CI (`.forgejo/workflows/ci.yml`) covers Linux runners only: Python 3.9/3.12 lock installs and the offline suite, no-browser collection, a Chromium localhost integration job, and static checks. Windows and macOS are not covered because no such CI runners are available.
+
 ## License
 
 GNU Affero General Public License v3.0 (or later) - see LICENSE file for details.
