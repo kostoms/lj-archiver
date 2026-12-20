@@ -9,6 +9,8 @@ import multiprocessing
 import os
 import time
 
+import pytest
+
 import lj_archiver
 
 
@@ -75,6 +77,76 @@ def test_owner_death_is_recovered_by_wait(tmp_path):
         tmp_path, "post:dead", wait_seconds=1,
         poll_seconds=2) == "acquired"
     lj_archiver.release_post_claim(tmp_path, "post:dead")
+
+
+def _hold_with_bad_diagnostic(base, identity, ready, diagnostic):
+    la = lj_archiver
+    assert la.acquire_post_claim(base, identity) == "acquired"
+    la._claim_path(base, identity).write_text(
+        diagnostic, encoding="utf-8")
+    ready.set()
+    time.sleep(1.2)
+    la.release_post_claim(base, identity)
+
+
+@pytest.mark.parametrize("diagnostic", [
+    "", '{"pid": 999999}', "not-json",
+])
+def test_wait_ignores_a_missing_or_dead_diagnostic(tmp_path, diagnostic):
+    ctx = multiprocessing.get_context("fork")
+    ready = ctx.Event()
+    proc = ctx.Process(
+        target=_hold_with_bad_diagnostic,
+        args=(str(tmp_path), "post:diag", ready, diagnostic))
+    proc.start()
+    assert ready.wait(10)
+    started = time.monotonic()
+    result = lj_archiver.acquire_post_claim(
+        tmp_path, "post:diag", wait_seconds=5, poll_seconds=2)
+    elapsed = time.monotonic() - started
+    proc.join(10)
+    assert proc.exitcode == 0
+    assert result == "acquired"
+    assert elapsed >= 1.0
+    lj_archiver.release_post_claim(tmp_path, "post:diag")
+
+
+def test_zero_wait_keeps_the_immediate_busy_contract(tmp_path):
+    ctx = multiprocessing.get_context("fork")
+    ready = ctx.Event()
+    proc = ctx.Process(
+        target=_hold_with_bad_diagnostic,
+        args=(str(tmp_path), "post:immediate", ready, ""))
+    proc.start()
+    assert ready.wait(10)
+    started = time.monotonic()
+    result = lj_archiver.acquire_post_claim(
+        tmp_path, "post:immediate", wait_seconds=0)
+    elapsed = time.monotonic() - started
+    proc.join(10)
+    assert proc.exitcode == 0
+    assert result == "busy"
+    assert elapsed < 0.5
+
+
+def test_async_wait_ignores_an_empty_diagnostic(tmp_path):
+    ctx = multiprocessing.get_context("fork")
+    ready = ctx.Event()
+    proc = ctx.Process(
+        target=_hold_with_bad_diagnostic,
+        args=(str(tmp_path), "post:async-diag", ready, ""))
+    proc.start()
+    assert ready.wait(10)
+    started = time.monotonic()
+    result = asyncio.run(lj_archiver.acquire_post_claim_async(
+        tmp_path, "post:async-diag", wait_seconds=5,
+        poll_seconds=2))
+    elapsed = time.monotonic() - started
+    proc.join(10)
+    assert proc.exitcode == 0
+    assert result == "acquired"
+    assert elapsed >= 1.0
+    lj_archiver.release_post_claim(tmp_path, "post:async-diag")
 
 
 def test_logs_are_per_process_and_carry_pid(tmp_path):

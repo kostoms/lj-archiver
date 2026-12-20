@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed (review14 R14-4 — claim wait on any held lock)
+- `acquire_post_claim` and `acquire_post_claim_async` now poll while the kernel `flock` is held by any process, using the recorded PID only as diagnostic text. Empty, missing or dead-PID diagnostics no longer shortcut a bounded wait; `wait_seconds=0` keeps the immediate `busy` contract and waiting never records a checkpoint failure.
+
 ### Changed (review14 R14-1 — dependency-free PDF validation)
 - Removed the optional `pypdf` integration, its test manifest, conftest hider, fake-parser tests and current documentation. `validate_pdf_bytes` is now a dependency-free structural check: `%PDF-`, `%%EOF` in the final 1024 bytes, visible `/Type /Page`, positive `/Count`, or `/ObjStm`/`/XRef` evidence for compressed pages. The optional `LJ_PDF_CHECK=auto` path uses host `pdfinfo` or `qpdf --check`; tests force `none`. A committed real object-stream one-page fixture covers the compressed-page path; structural-only page-count limits are documented.
 

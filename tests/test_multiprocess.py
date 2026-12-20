@@ -1523,6 +1523,7 @@ def test_run_reclaim_processes_post_released_after_first_pass(
         tmp_path, monkeypatch, [post1, post2], {url1: True, url2: True})
     fake, _counts, _order = _counting_acquire("busy-then-real")
     monkeypatch.setattr(lj_archiver, "acquire_post_claim", fake)
+    monkeypatch.setattr(lj_archiver, "LJ_CLAIM_WAIT_SECONDS", 0.1)
 
     assert asyncio.run(lj_archiver.run(_make_args(tmp_path))) == 0
     # Main pass archived nothing (both busy); reclaim pass got both,
@@ -1540,6 +1541,7 @@ def test_run_reclaim_still_busy_counts_failed_exit1(tmp_path, monkeypatch):
                               {url: True})
     fake, _counts, _order = _counting_acquire("busy")
     monkeypatch.setattr(lj_archiver, "acquire_post_claim", fake)
+    monkeypatch.setattr(lj_archiver, "LJ_CLAIM_WAIT_SECONDS", 0)
 
     assert asyncio.run(lj_archiver.run(_make_args(tmp_path))) == 1
     assert calls == []  # archive_post never attempted
@@ -1559,6 +1561,7 @@ def test_run_reclaim_strict_still_busy_stops_second_pass(
         tmp_path, monkeypatch, [post1, post2], {url1: True, url2: True})
     fake, _counts, order = _counting_acquire("busy")
     monkeypatch.setattr(lj_archiver, "acquire_post_claim", fake)
+    monkeypatch.setattr(lj_archiver, "LJ_CLAIM_WAIT_SECONDS", 0)
     args = _make_args(tmp_path)
     args.strict = True
 
@@ -1579,6 +1582,7 @@ def test_run_reclaim_acquire_oserror_counts_failed(tmp_path, monkeypatch):
                               {url: True})
     fake, _counts, _order = _counting_acquire("err2")
     monkeypatch.setattr(lj_archiver, "acquire_post_claim", fake)
+    monkeypatch.setattr(lj_archiver, "LJ_CLAIM_WAIT_SECONDS", 0.1)
 
     assert asyncio.run(lj_archiver.run(_make_args(tmp_path))) == 1
     assert calls == []

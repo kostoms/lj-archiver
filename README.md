@@ -413,7 +413,7 @@ All options can be set via environment variables:
 | `LJ_PAGE_PAUSE` | Page load pause (seconds) | `1.5` |
 | `LJ_SCROLL_PAUSE` | Scroll pause (seconds) | `0.8` |
 | `LJ_RENDER_PAUSE` | Render pause (seconds) | `2.0` |
-| `LJ_CLAIM_WAIT_SECONDS` | Reclaim-pass wait for a live neighbouring post claim (seconds; `0` disables) | `900` |
+| `LJ_CLAIM_WAIT_SECONDS` | Reclaim-pass wait for any held neighbouring post claim (seconds; `0` disables; empty/stale PID diagnostic does not shorten it) | `900` |
 | `LJ_CLAIM_POLL_SECONDS` | Claim poll interval, clamped to 2–5 seconds | `3` |
 | `LJ_TOMBSTONE_MAX_PER_SECTION` | Newest checkpoint tombstones retained per section | `2000` |
 | `LJ_MAX_RETRIES` | Max retries for failed operations | `3` |

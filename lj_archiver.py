@@ -10429,17 +10429,14 @@ def acquire_post_claim(base_dir, identity, pid=None,
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return "busy"
-        # Only wait for a neighbouring *live* owner with a recorded
-        # PID. A mock/unknown owner (no diagnostic) keeps the immediate
-        # historical "busy" contract, and a dead PID is one honest
-        # failure after a single retry, never a full timeout.
+        # busy means the kernel flock is held; the PID diagnostic is
+        # informational only (empty/stale diagnostics must not shorten
+        # a bounded wait, review14 #36).
         owner = _claim_owner_pid(base_dir, identity)
-        if owner is None:
-            # Unknown/dead owner: honest immediate failure, never a
-            # full timeout and never a duplicate archive attempt.
-            return "busy"
+        label = f"owned by {owner}" if owner is not None \
+            else "with unknown/dead diagnostic"
         _claims_logger().debug(
-            f"Waiting for post claim {identity} owned by {owner} "
+            f"Waiting for post claim {identity} {label} "
             f"({remaining:.0f}s left)")
         time.sleep(min(poll, remaining))
 
@@ -10471,10 +10468,10 @@ async def acquire_post_claim_async(base_dir, identity, pid=None,
         if remaining <= 0:
             return "busy"
         owner = _claim_owner_pid(base_dir, identity)
-        if owner is None:
-            return "busy"
+        label = f"owned by {owner}" if owner is not None \
+            else "with unknown/dead diagnostic"
         _claims_logger().debug(
-            f"Waiting for post claim {identity} owned by {owner} "
+            f"Waiting for post claim {identity} {label} "
             f"({remaining:.0f}s left)")
         await asyncio.sleep(min(poll, remaining))
 
